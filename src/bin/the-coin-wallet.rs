@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use the_coin::balance::{sum_balances, wallet_balances};
 use the_coin::block::{Block, BlockHeader};
 use the_coin::blockchain::Blockchain;
 use the_coin::constants::{block_subsidy, format_coins, parse_coins, Network};
@@ -40,7 +41,7 @@ use the_coin::ledger::psbt_signer::{
 };
 use the_coin::ledger::psbt_v2::PsbtV2;
 use the_coin::merkle::compute_witness_commitment;
-use the_coin::network::{broadcast_block, broadcast_tx, sync_from_peer};
+use the_coin::network::{broadcast_block, broadcast_tx, sync_from_peer, sync_mempool_from_peer};
 use the_coin::script::Script;
 use the_coin::standalone_wallet::{
     combine_and_finalize_psbts, create_psbt_for_account, encode_wif, ledger_device_info,
@@ -1533,16 +1534,19 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             match ctx.storage.load_chain() {
                 Ok(mut chain) => match sync_from_peer(peer, &mut chain) {
                     Ok(updated) => {
-                        if updated {
+                        let mp_added = sync_mempool_from_peer(peer, &mut chain).unwrap_or(0);
+                        if updated || mp_added > 0 {
                             let _ = ctx.storage.save_chain(&chain);
                         }
                         let msg = if updated {
-                            format!("Synced new blocks from {peer} -> height #{}", chain.height())
+                            format!("Synced new blocks from {peer} -> height #{} (+{mp_added} pending tx)", chain.height())
+                        } else if mp_added > 0 {
+                            format!("Up to date at height #{} (+{mp_added} pending tx)", chain.height())
                         } else {
                             format!("Already up to date with {peer} (height #{})", chain.height())
                         };
                         ctx.miner.log(msg.clone());
-                        send_json(stream, "200 OK", &json!({ "updated": updated, "height": chain.height(), "message": msg }));
+                        send_json(stream, "200 OK", &json!({ "updated": updated, "mempool_added": mp_added, "height": chain.height(), "message": msg }));
                     }
                     Err(e) => send_json(stream, "502 Bad Gateway", &json!({ "error": e })),
                 },
@@ -1562,8 +1566,22 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 *ctx.passphrase.lock().unwrap() = Some(req.passphrase);
                 send_json(stream, "200 OK", &json!({ "unlocked": true }));
             } else {
-                send_json(stream, "401 Unauthorized", &json!({ "error": "Wrong passphrase" }));
+                send_json(stream, "401 Unauthorized", &json!({ "error": "Wrong passphrase — please try again" }));
             }
+        }
+        ("POST", "/api/wallets/lock") => {
+            let encrypted =
+                ctx.storage.is_wallet_encrypted() || StandaloneVault::is_encrypted(&ctx.wallet_dir);
+            if !encrypted {
+                send_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "error": "Encrypt your vault with a passphrase first before locking" }),
+                );
+                return;
+            }
+            *ctx.passphrase.lock().unwrap() = None;
+            send_json(stream, "200 OK", &json!({ "locked": true }));
         }
         ("POST", "/api/wallets/encrypt") => {
             let Ok(req) = serde_json::from_str::<PassphraseReq>(&body) else {
@@ -1783,6 +1801,12 @@ fn run_miner_loop(ctx: Arc<AppContext>) {
                     let _ = ctx.storage.save_chain(&c);
                     ctx.miner.log(format!("Synced newer tip #{} from {peer}", c.height()));
                 }
+                if let Ok(n) = sync_mempool_from_peer(peer, &mut c) {
+                    if n > 0 {
+                        let _ = ctx.storage.save_chain(&c);
+                        ctx.miner.log(format!("Pulled {n} pending tx(s) from {peer} mempool"));
+                    }
+                }
             }
             c
         };
@@ -1939,47 +1963,70 @@ fn build_state(ctx: &AppContext) -> Value {
         None => (0, 1.0, String::new(), 0),
     };
 
-    let (hd_enabled, wallets_json) = if unlocked {
+    let (hd_enabled, wallets_json, portfolio_json) = if unlocked {
         match ctx.storage.load_wallets(pass.as_deref()) {
             Ok(store) => {
-                let list: Vec<Value> = store
-                    .wallets
-                    .values()
-                    .map(|w| {
-                        let (total, spendable, utxos) = match &chain {
-                            Some(c) => {
-                                let t = c.utxo_set.balance_of(&w.address, ctx.network).unwrap_or(0);
-                                let s = c
-                                    .utxo_set
-                                    .spendable_balance_of(&w.address, ctx.network, c.height() + 1)
-                                    .unwrap_or(0);
-                                let u = Script::from_address(&w.address, ctx.network)
-                                    .map(|sc| c.utxo_set.find_by_script(&sc).len())
-                                    .unwrap_or(0);
-                                (t, s, u)
-                            }
-                            None => (0, 0, 0),
-                        };
+                let wallets_vec: Vec<_> = store.wallets.values().collect();
+                let scripts: Vec<Script> = wallets_vec
+                    .iter()
+                    .map(|w| w.script_pubkey().unwrap_or_default())
+                    .collect();
+                let breakdowns = match &chain {
+                    Some(c) => wallet_balances(c, &scripts),
+                    None => vec![Default::default(); wallets_vec.len()],
+                };
+                let portfolio = sum_balances(&breakdowns);
+                let list: Vec<Value> = wallets_vec
+                    .iter()
+                    .zip(breakdowns.iter())
+                    .map(|(w, b)| {
                         json!({
                             "label": w.label.clone().unwrap_or_else(|| "unnamed".into()),
                             "address": w.address,
                             "address_type": format!("{:?}", w.address_type),
                             "derivation_path": w.derivation_path,
-                            "total_units": total,
-                            "spendable_units": spendable,
-                            "total_formatted": format_coins(total),
-                            "spendable_formatted": format_coins(spendable),
-                            "immature_formatted": format_coins(total.saturating_sub(spendable)),
-                            "utxo_count": utxos,
+                            "total_units": b.confirmed,
+                            "confirmed_units": b.confirmed,
+                            "spendable_units": b.spendable,
+                            "available_units": b.available,
+                            "immature_units": b.immature,
+                            "pending_in_units": b.pending_in,
+                            "pending_out_units": b.pending_out,
+                            "projected_units": b.projected,
+                            "total_formatted": format_coins(b.confirmed),
+                            "confirmed_formatted": format_coins(b.confirmed),
+                            "spendable_formatted": format_coins(b.spendable),
+                            "available_formatted": format_coins(b.available),
+                            "immature_formatted": format_coins(b.immature),
+                            "pending_in_formatted": format_coins(b.pending_in),
+                            "pending_out_formatted": format_coins(b.pending_out),
+                            "projected_formatted": format_coins(b.projected),
+                            "next_maturity_blocks": b.next_maturity_blocks,
+                            "utxo_count": b.utxo_count,
                         })
                     })
                     .collect();
-                (store.hd_mnemonic.is_some(), list)
+                let pjson = json!({
+                    "confirmed_units": portfolio.confirmed,
+                    "confirmed_formatted": format_coins(portfolio.confirmed),
+                    "available_units": portfolio.available,
+                    "available_formatted": format_coins(portfolio.available),
+                    "immature_units": portfolio.immature,
+                    "immature_formatted": format_coins(portfolio.immature),
+                    "pending_in_units": portfolio.pending_in,
+                    "pending_in_formatted": format_coins(portfolio.pending_in),
+                    "pending_out_units": portfolio.pending_out,
+                    "pending_out_formatted": format_coins(portfolio.pending_out),
+                    "projected_units": portfolio.projected,
+                    "projected_formatted": format_coins(portfolio.projected),
+                    "next_maturity_blocks": portfolio.next_maturity_blocks,
+                });
+                (store.hd_mnemonic.is_some(), list, pjson)
             }
-            Err(_) => (false, Vec::new()),
+            Err(_) => (false, Vec::new(), json!({})),
         }
     } else {
-        (false, Vec::new())
+        (false, Vec::new(), json!({}))
     };
 
     let (standalone_hd, standalone_fpr, standalone_accounts) = if unlocked {
@@ -2027,6 +2074,7 @@ fn build_state(ctx: &AppContext) -> Value {
         "wallet_encrypted": encrypted,
         "wallet_unlocked": unlocked,
         "hd_enabled": hd_enabled,
+        "portfolio": portfolio_json,
         "wallets": wallets_json,
         "standalone": {
             "hd_initialized": standalone_hd,

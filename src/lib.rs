@@ -1,5 +1,6 @@
 //! The Coin (COIN) — A full-featured Bitcoin-architecture cryptocurrency built from scratch in Rust.
 
+pub mod balance;
 pub mod block;
 pub mod blockchain;
 pub mod constants;

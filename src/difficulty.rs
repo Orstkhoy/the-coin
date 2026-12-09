@@ -157,6 +157,17 @@ impl U256 {
     pub fn to_hex(self) -> String {
         hex::encode(self.to_be_bytes())
     }
+
+    /// Parse the big-endian hex form produced by [`U256::to_hex`].
+    pub fn from_hex(s: &str) -> Option<Self> {
+        let raw = hex::decode(s.trim().trim_start_matches("0x")).ok()?;
+        if raw.len() > 32 {
+            return None;
+        }
+        let mut padded = [0u8; 32];
+        padded[32 - raw.len()..].copy_from_slice(&raw);
+        Some(Self::from_be_bytes(&padded))
+    }
 }
 
 /// Expand Bitcoin's compact `nBits` representation into a full 256-bit target.

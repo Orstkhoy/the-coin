@@ -1,0 +1,784 @@
+//! Wallet balance & activity engine.
+//!
+//! A single UTXO total is not enough to explain what a wallet owns. This module separates:
+//!
+//! * **confirmed**  – everything on-chain that is locked to the wallet (mature + immature)
+//! * **immature**   – coinbase (mining) rewards still waiting for `coinbase_maturity` confirmations
+//! * **spendable**  – mature confirmed coins (`confirmed - immature`)
+//! * **pending out** – confirmed coins already consumed by unconfirmed (mempool) sends
+//! * **pending in**  – unconfirmed outputs paying the wallet (incoming payments and change)
+//! * **available**  – what can actually be sent *right now* (`spendable - pending_out`)
+//! * **projected**  – the balance once every pending transaction confirms
+//!
+//! It also reconstructs a per-wallet transaction history (mined / received / sent / moved) with
+//! confirmations, fees and counterparties, including pending mempool transactions.
+
+use std::collections::HashMap;
+
+use serde::Serialize;
+
+use crate::blockchain::Blockchain;
+use crate::constants::Network;
+use crate::crypto::{encode_p2pkh, encode_p2sh, encode_p2tr, encode_p2wpkh};
+use crate::script::{Opcode, Script};
+use crate::transaction::{OutPoint, Transaction};
+
+/// Full breakdown of one wallet's (or a whole portfolio's) balance. All amounts are base units.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BalanceBreakdown {
+    pub confirmed: u64,
+    pub spendable: u64,
+    pub immature: u64,
+    pub pending_out: u64,
+    pub pending_in: u64,
+    pub available: u64,
+    pub projected: u64,
+    pub utxo_count: usize,
+    pub spendable_utxo_count: usize,
+    pub available_utxo_count: usize,
+    pub pending_out_utxo_count: usize,
+    pub immature_utxo_count: usize,
+    /// Blocks until the *next* immature reward becomes spendable (`None` if nothing is maturing).
+    pub next_maturity_blocks: Option<u64>,
+    /// Total value that matures at `next_maturity_blocks`.
+    pub next_maturity_amount: u64,
+}
+
+/// Compute balance breakdowns for several wallets in a single pass over the UTXO set and mempool.
+/// `result[i]` corresponds to `scripts[i]`.
+pub fn wallet_balances(chain: &Blockchain, scripts: &[Script]) -> Vec<BalanceBreakdown> {
+    let mut out = vec![BalanceBreakdown::default(); scripts.len()];
+    if scripts.is_empty() {
+        return out;
+    }
+    let maturity = chain.network.params().coinbase_maturity;
+    let next_height = chain.height() + 1;
+    let owner = |s: &Script| scripts.iter().position(|w| w == s);
+
+    for (_, entry) in chain.utxo_set.utxos.iter() {
+        let Some(i) = owner(&entry.output.script_pubkey) else {
+            continue;
+        };
+        let value = entry.output.value;
+        let b = &mut out[i];
+        b.confirmed = b.confirmed.saturating_add(value);
+        b.utxo_count += 1;
+        let confirmations = next_height.saturating_sub(entry.height);
+        if entry.is_coinbase && confirmations < maturity {
+            b.immature = b.immature.saturating_add(value);
+            b.immature_utxo_count += 1;
+            let remaining = maturity - confirmations;
+            match b.next_maturity_blocks {
+                Some(cur) if cur < remaining => {}
+                Some(cur) if cur == remaining => {
+                    b.next_maturity_amount = b.next_maturity_amount.saturating_add(value);
+                }
+                _ => {
+                    b.next_maturity_blocks = Some(remaining);
+                    b.next_maturity_amount = value;
+                }
+            }
+        } else {
+            b.spendable = b.spendable.saturating_add(value);
+            b.spendable_utxo_count += 1;
+        }
+    }
+
+    // Pending (mempool) effects.
+    let mut pending_outputs: HashMap<OutPoint, (u64, usize)> = HashMap::new();
+    for entry in chain.mempool.entries.values() {
+        let txid = entry.tx.txid();
+        for (vout, o) in entry.tx.outputs.iter().enumerate() {
+            if o.script_pubkey.is_op_return() {
+                continue;
+            }
+            if let Some(i) = owner(&o.script_pubkey) {
+                out[i].pending_in = out[i].pending_in.saturating_add(o.value);
+                pending_outputs.insert(OutPoint::new(txid, vout as u32), (o.value, i));
+            }
+        }
+    }
+    for entry in chain.mempool.entries.values() {
+        for inp in &entry.tx.inputs {
+            let op = OutPoint::new(inp.prev_txid, inp.prev_vout);
+            if let Some(utxo) = chain.utxo_set.get(&op) {
+                if let Some(i) = owner(&utxo.output.script_pubkey) {
+                    out[i].pending_out = out[i].pending_out.saturating_add(utxo.output.value);
+                    out[i].pending_out_utxo_count += 1;
+                }
+            } else if let Some((value, i)) = pending_outputs.get(&op) {
+                // Spending an unconfirmed incoming output: it will never become confirmed balance.
+                out[*i].pending_in = out[*i].pending_in.saturating_sub(*value);
+            }
+        }
+    }
+
+    for b in &mut out {
+        b.available = b.spendable.saturating_sub(b.pending_out);
+        b.available_utxo_count = b
+            .spendable_utxo_count
+            .saturating_sub(b.pending_out_utxo_count);
+        b.projected = b
+            .confirmed
+            .saturating_sub(b.pending_out)
+            .saturating_add(b.pending_in);
+    }
+    out
+}
+
+/// Convenience wrapper for a single wallet script.
+pub fn wallet_balance(chain: &Blockchain, script: &Script) -> BalanceBreakdown {
+    wallet_balances(chain, std::slice::from_ref(script))
+        .pop()
+        .unwrap_or_default()
+}
+
+/// Combine several wallet breakdowns into one portfolio-level breakdown.
+pub fn sum_balances(items: &[BalanceBreakdown]) -> BalanceBreakdown {
+    let mut total = BalanceBreakdown::default();
+    for b in items {
+        total.confirmed = total.confirmed.saturating_add(b.confirmed);
+        total.spendable = total.spendable.saturating_add(b.spendable);
+        total.immature = total.immature.saturating_add(b.immature);
+        total.pending_out = total.pending_out.saturating_add(b.pending_out);
+        total.pending_in = total.pending_in.saturating_add(b.pending_in);
+        total.available = total.available.saturating_add(b.available);
+        total.projected = total.projected.saturating_add(b.projected);
+        total.utxo_count += b.utxo_count;
+        total.spendable_utxo_count += b.spendable_utxo_count;
+        total.available_utxo_count += b.available_utxo_count;
+        total.pending_out_utxo_count += b.pending_out_utxo_count;
+        total.immature_utxo_count += b.immature_utxo_count;
+        if let Some(blocks) = b.next_maturity_blocks {
+            match total.next_maturity_blocks {
+                Some(cur) if cur < blocks => {}
+                Some(cur) if cur == blocks => {
+                    total.next_maturity_amount =
+                        total.next_maturity_amount.saturating_add(b.next_maturity_amount);
+                }
+                _ => {
+                    total.next_maturity_blocks = Some(blocks);
+                    total.next_maturity_amount = b.next_maturity_amount;
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Best-effort conversion of a standard `script_pubkey` back into a human-readable address.
+pub fn script_to_address(script: &Script, network: Network) -> Option<String> {
+    if let Some(h) = script.is_p2pkh() {
+        return Some(encode_p2pkh(&h, network));
+    }
+    if let Some(h) = script.is_p2sh() {
+        return Some(encode_p2sh(&h, network));
+    }
+    if script.ops.len() == 2 {
+        if let Opcode::PushBytes(data) = &script.ops[1] {
+            match (&script.ops[0], data.len()) {
+                (Opcode::OpFalse, 20) => {
+                    let mut h = [0u8; 20];
+                    h.copy_from_slice(data);
+                    return encode_p2wpkh(&h, network).ok();
+                }
+                (Opcode::Op1, 32) => {
+                    let mut k = [0u8; 32];
+                    k.copy_from_slice(data);
+                    return encode_p2tr(&k, network).ok();
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivityKind {
+    /// A coinbase reward paid to the wallet.
+    Mined,
+    /// Funds received from someone else.
+    Received,
+    /// Funds sent to someone else (net includes the miner fee).
+    Sent,
+    /// Wallet-to-wallet transfer between the wallet's own addresses (only the fee leaves).
+    Moved,
+}
+
+/// One wallet-relevant transaction (confirmed or pending).
+#[derive(Debug, Clone, Serialize)]
+pub struct Activity {
+    pub txid: String,
+    pub kind: ActivityKind,
+    /// `None` while the transaction is still in the mempool.
+    pub height: Option<u64>,
+    pub timestamp: Option<u64>,
+    /// 0 = pending in the mempool.
+    pub confirmations: u64,
+    /// Net effect on the wallet: positive = received/mined, negative = sent (fee included).
+    pub net_units: i64,
+    /// Value that moved to (sent) or from (received/mined) the counterparty.
+    pub amount_units: u64,
+    pub fee_units: Option<u64>,
+    pub counterparty: Option<String>,
+    /// The wallet address involved (first match).
+    pub wallet_address: Option<String>,
+    pub memo: Option<String>,
+    /// Mined rewards only: blocks until the reward becomes spendable (`None` once mature).
+    pub maturing_in: Option<u64>,
+    pub rbf: bool,
+}
+
+type LiveOutputs = HashMap<OutPoint, (u64, Option<usize>, Script)>;
+
+struct Classified {
+    kind: ActivityKind,
+    net_units: i64,
+    amount_units: u64,
+    fee_units: Option<u64>,
+    counterparty: Option<String>,
+    wallet_idx: Option<usize>,
+    memo: Option<String>,
+}
+
+/// Apply `tx` to the running output map and, if it touches the wallet, describe it.
+fn apply_and_classify(
+    tx: &Transaction,
+    live: &mut LiveOutputs,
+    wallets: &[(String, Script)],
+    network: Network,
+) -> Option<Classified> {
+    let owner = |s: &Script| wallets.iter().position(|(_, ws)| ws == s);
+    let coinbase = tx.is_coinbase();
+
+    let mut in_total = 0u64;
+    let mut in_ours = 0u64;
+    let mut in_known = true;
+    let mut first_in_wallet: Option<usize> = None;
+    let mut first_in_script: Option<Script> = None;
+    if !coinbase {
+        for inp in &tx.inputs {
+            match live.remove(&OutPoint::new(inp.prev_txid, inp.prev_vout)) {
+                Some((value, own, script)) => {
+                    in_total = in_total.saturating_add(value);
+                    if own.is_some() {
+                        in_ours = in_ours.saturating_add(value);
+                        first_in_wallet.get_or_insert(own.unwrap());
+                    }
+                    if first_in_script.is_none() {
+                        first_in_script = Some(script);
+                    }
+                }
+                None => in_known = false,
+            }
+        }
+    }
+
+    let txid = tx.txid();
+    let mut out_total = 0u64;
+    let mut out_ours = 0u64;
+    let mut first_out_wallet: Option<usize> = None;
+    let mut first_external: Option<Script> = None;
+    let mut memo: Option<String> = None;
+    for (vout, o) in tx.outputs.iter().enumerate() {
+        if o.script_pubkey.is_op_return() {
+            if !coinbase && memo.is_none() {
+                if let Some(Opcode::PushBytes(data)) = o.script_pubkey.ops.get(1) {
+                    let text = String::from_utf8_lossy(data).into_owned();
+                    if !text.trim().is_empty() {
+                        memo = Some(text);
+                    }
+                }
+            }
+            continue;
+        }
+        out_total = out_total.saturating_add(o.value);
+        let own = owner(&o.script_pubkey);
+        match own {
+            Some(i) => {
+                out_ours = out_ours.saturating_add(o.value);
+                first_out_wallet.get_or_insert(i);
+            }
+            None => {
+                if first_external.is_none() {
+                    first_external = Some(o.script_pubkey.clone());
+                }
+            }
+        }
+        live.insert(
+            OutPoint::new(txid, vout as u32),
+            (o.value, own, o.script_pubkey.clone()),
+        );
+    }
+
+    if in_ours == 0 && out_ours == 0 {
+        return None;
+    }
+
+    if coinbase {
+        return Some(Classified {
+            kind: ActivityKind::Mined,
+            net_units: out_ours as i64,
+            amount_units: out_ours,
+            fee_units: None,
+            counterparty: None,
+            wallet_idx: first_out_wallet,
+            memo: None,
+        });
+    }
+
+    let fee = in_known.then(|| in_total.saturating_sub(out_total));
+    if in_ours > 0 {
+        let to_others = out_total.saturating_sub(out_ours);
+        if first_external.is_none() {
+            return Some(Classified {
+                kind: ActivityKind::Moved,
+                net_units: out_ours as i64 - in_ours as i64,
+                amount_units: out_ours,
+                fee_units: fee,
+                counterparty: None,
+                wallet_idx: first_in_wallet,
+                memo,
+            });
+        }
+        return Some(Classified {
+            kind: ActivityKind::Sent,
+            net_units: out_ours as i64 - in_ours as i64,
+            amount_units: to_others,
+            fee_units: fee,
+            counterparty: first_external.and_then(|s| script_to_address(&s, network)),
+            wallet_idx: first_in_wallet,
+            memo,
+        });
+    }
+
+    Some(Classified {
+        kind: ActivityKind::Received,
+        net_units: out_ours as i64,
+        amount_units: out_ours,
+        fee_units: None,
+        counterparty: first_in_script.and_then(|s| script_to_address(&s, network)),
+        wallet_idx: first_out_wallet,
+        memo,
+    })
+}
+
+/// Reconstruct the wallet's transaction history, newest first, with pending (mempool) transactions on top.
+/// `wallets` is a list of `(address, script_pubkey)` pairs.
+pub fn wallet_activity(chain: &Blockchain, wallets: &[(String, Script)]) -> Vec<Activity> {
+    let network = chain.network;
+    let maturity = network.params().coinbase_maturity;
+    let tip_height = chain.height();
+    let mut live: LiveOutputs = HashMap::new();
+    let mut confirmed: Vec<Activity> = Vec::new();
+
+    for block in &chain.blocks {
+        for tx in &block.transactions {
+            let Some(c) = apply_and_classify(tx, &mut live, wallets, network) else {
+                continue;
+            };
+            let confirmations = tip_height.saturating_sub(block.height) + 1;
+            let maturing_in = (c.kind == ActivityKind::Mined && confirmations < maturity)
+                .then(|| maturity - confirmations);
+            confirmed.push(Activity {
+                txid: tx.txid_hex(),
+                kind: c.kind,
+                height: Some(block.height),
+                timestamp: Some(block.header.timestamp),
+                confirmations,
+                net_units: c.net_units,
+                amount_units: c.amount_units,
+                fee_units: c.fee_units,
+                counterparty: c.counterparty,
+                wallet_address: c.wallet_idx.map(|i| wallets[i].0.clone()),
+                memo: c.memo,
+                maturing_in,
+                rbf: tx.signals_rbf(),
+            });
+        }
+    }
+
+    // Pending transactions: apply parents before children so unconfirmed chains resolve their inputs.
+    let mut pending: Vec<Activity> = Vec::new();
+    let mut queue: Vec<Transaction> = chain.mempool.transactions();
+    loop {
+        let before = queue.len();
+        let mut deferred = Vec::new();
+        for tx in queue {
+            let ready = tx.inputs.iter().all(|i| {
+                live.contains_key(&OutPoint::new(i.prev_txid, i.prev_vout))
+            });
+            if !ready {
+                deferred.push(tx);
+                continue;
+            }
+            if let Some(c) = apply_and_classify(&tx, &mut live, wallets, network) {
+                pending.push(Activity {
+                    txid: tx.txid_hex(),
+                    kind: c.kind,
+                    height: None,
+                    timestamp: None,
+                    confirmations: 0,
+                    net_units: c.net_units,
+                    amount_units: c.amount_units,
+                    fee_units: c.fee_units,
+                    counterparty: c.counterparty,
+                    wallet_address: c.wallet_idx.map(|i| wallets[i].0.clone()),
+                    memo: c.memo,
+                    maturing_in: None,
+                    rbf: tx.signals_rbf(),
+                });
+            }
+        }
+        if deferred.is_empty() || deferred.len() == before {
+            break;
+        }
+        queue = deferred;
+    }
+
+    pending.reverse();
+    confirmed.reverse();
+    pending.extend(confirmed);
+    pending
+}
+
+/// Scan BIP84 (SegWit), BIP86 (Taproot), and BIP44 (Legacy) derivation paths from a `WalletStore`'s
+/// BIP39 HD mnemonic against the blockchain & mempool (up to `gap_limit` consecutive unused indices
+/// per address type). Every discovered address is inserted into `store.wallets`, and if none had
+/// on-chain activity yet, index `0` SegWit (`m/84'/...`) is derived so the user is ready to mine/receive.
+///
+/// Returns `(discovered_used_count, total_wallets_in_store)`.
+pub fn discover_hd_wallets(
+    store: &mut crate::wallet::WalletStore,
+    chain: &Blockchain,
+    gap_limit: u32,
+) -> Result<(usize, usize), String> {
+    use crate::crypto::AddressType;
+    use crate::hd_wallet::{mnemonic_to_seed, ExtendedPrivateKey};
+    use crate::wallet::Wallet;
+    use std::collections::HashSet;
+
+    let phrase = store
+        .hd_mnemonic
+        .as_deref()
+        .ok_or_else(|| "no HD mnemonic initialized".to_string())?;
+    let seed = mnemonic_to_seed(phrase, "").map_err(|e| e.to_string())?;
+    let master = ExtendedPrivateKey::from_seed(&seed).map_err(|e| e.to_string())?;
+
+    // Collect every script_pubkey that has ever appeared on chain or in mempool (encoded as bytes).
+    let mut active_scripts: HashSet<Vec<u8>> = HashSet::new();
+    for b in &chain.blocks {
+        for tx in &b.transactions {
+            for o in &tx.outputs {
+                if !o.script_pubkey.is_op_return() {
+                    active_scripts.insert(o.script_pubkey.to_bytes());
+                }
+            }
+        }
+    }
+    for entry in chain.mempool.entries.values() {
+        for o in &entry.tx.outputs {
+            if !o.script_pubkey.is_op_return() {
+                active_scripts.insert(o.script_pubkey.to_bytes());
+            }
+        }
+    }
+
+    let network = chain.network;
+    let coin_type = match network {
+        Network::Mainnet => 0,
+        Network::Testnet | Network::Regtest => 1,
+    };
+    let gap = gap_limit.clamp(1, 50);
+    let mut discovered = 0usize;
+    let mut highest_index: Option<u32> = None;
+
+    for (addr_type, purpose, kind_label) in [
+        (AddressType::Segwit, 84u32, "SegWit"),
+        (AddressType::Taproot, 86u32, "Taproot"),
+        (AddressType::Legacy, 44u32, "Legacy"),
+    ] {
+        let mut consecutive_unused = 0u32;
+        let mut idx = 0u32;
+        while consecutive_unused < gap {
+            let path = format!("m/{purpose}'/{coin_type}'/0'/0/{idx}");
+            let child = master.derive_path(&path).map_err(|e| e.to_string())?;
+            let w = Wallet::from_private_key(
+                child.key,
+                Some(format!("Recovered {kind_label} #{idx}")),
+                addr_type,
+                network,
+                Some(path),
+            )
+            .map_err(|e| e.to_string())?;
+            let spk_bytes = w
+                .script_pubkey()
+                .map_err(|e| e.to_string())?
+                .to_bytes();
+            if active_scripts.contains(&spk_bytes) {
+                if !store.wallets.contains_key(&w.address) {
+                    store.wallets.insert(w.address.clone(), w);
+                }
+                discovered += 1;
+                highest_index = Some(highest_index.map_or(idx, |h| h.max(idx)));
+                consecutive_unused = 0;
+            } else {
+                consecutive_unused += 1;
+            }
+            idx += 1;
+        }
+    }
+
+    if let Some(max_i) = highest_index {
+        store.next_hd_index = store.next_hd_index.max(max_i + 1);
+    }
+    if store.wallets.is_empty() {
+        let _ = store.derive_next_hd_wallet(
+            Some("Main Wallet #0".into()),
+            AddressType::Segwit,
+            network,
+        );
+    }
+
+    Ok((discovered, store.wallets.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::{parse_coins, UNITS_PER_COIN};
+    use crate::crypto::AddressType;
+    use crate::wallet::Wallet;
+
+    fn wallet(label: &str) -> Wallet {
+        Wallet::generate(Some(label.into()), AddressType::Segwit, Network::Mainnet)
+    }
+
+    /// Mainnet parameters (6-block coinbase maturity) with `n` blocks mined to `miner`.
+    fn mainnet_chain(miner: &Wallet, n: usize) -> Blockchain {
+        let mut chain = Blockchain::init_canonical_genesis(Network::Mainnet);
+        for _ in 0..n {
+            chain.mine_block(&miner.address).unwrap();
+        }
+        chain
+    }
+
+    #[test]
+    fn balance_separates_mature_immature_and_pending() {
+        let alice = wallet("alice");
+        let bob = wallet("bob");
+        let mut chain = mainnet_chain(&alice, 8); // heights 1..=8; maturity 6
+        let scripts = [alice.script_pubkey().unwrap(), bob.script_pubkey().unwrap()];
+
+        let b = wallet_balances(&chain, &scripts);
+        let coin = UNITS_PER_COIN;
+        assert_eq!(b[0].confirmed, 400 * coin);
+        assert_eq!(b[0].spendable, 150 * coin); // blocks 1..=3 are mature
+        assert_eq!(b[0].immature, 250 * coin); // blocks 4..=8 still maturing
+        assert_eq!(b[0].immature_utxo_count, 5);
+        assert_eq!(b[0].next_maturity_blocks, Some(1));
+        assert_eq!(b[0].next_maturity_amount, 50 * coin);
+        assert_eq!(b[0].available, 150 * coin);
+        assert_eq!(b[0].pending_out + b[0].pending_in, 0);
+        assert_eq!(b[1], BalanceBreakdown::default());
+
+        // Alice pays Bob 20 COIN; the transaction sits in the mempool.
+        let fee = 1_000;
+        let tx = chain
+            .create_and_queue_tx(&alice, &bob.address, parse_coins("20").unwrap(), fee, true, 0, None)
+            .unwrap();
+        let b = wallet_balances(&chain, &scripts);
+        let change = 50 * coin - 20 * coin - fee;
+        assert_eq!(b[0].pending_out, 50 * coin, "one 50 COIN input is reserved");
+        assert_eq!(b[0].pending_in, change);
+        assert_eq!(b[0].available, 100 * coin, "reserved input is no longer sendable");
+        assert_eq!(b[0].projected, 400 * coin - 50 * coin + change);
+        assert_eq!(b[0].confirmed, 400 * coin, "chain state is unchanged until mined");
+        assert_eq!(b[1].pending_in, 20 * coin);
+        assert_eq!(b[1].confirmed, 0);
+        assert_eq!(b[1].projected, 20 * coin);
+
+        // A second payment must not reuse the reserved input.
+        let tx2 = chain
+            .create_and_queue_tx(&alice, &bob.address, parse_coins("60").unwrap(), fee, true, 0, None)
+            .unwrap();
+        let spent1: Vec<_> = tx.inputs.iter().map(|i| (i.prev_txid, i.prev_vout)).collect();
+        assert!(tx2.inputs.iter().all(|i| !spent1.contains(&(i.prev_txid, i.prev_vout))));
+
+        // Mining confirms both; Bob now has confirmed (spendable-after-maturity irrelevant: not coinbase).
+        chain.mine_block(&alice.address).unwrap();
+        let b = wallet_balances(&chain, &scripts);
+        assert_eq!(b[1].confirmed, 80 * coin);
+        assert_eq!(b[1].spendable, 80 * coin);
+        assert_eq!(b[1].pending_in, 0);
+        assert_eq!(b[0].pending_out, 0);
+    }
+
+    #[test]
+    fn activity_reports_mined_sent_received_and_pending() {
+        let alice = wallet("alice");
+        let bob = wallet("bob");
+        let mut chain = mainnet_chain(&alice, 8);
+        let wallets_a = [(alice.address.clone(), alice.script_pubkey().unwrap())];
+        let wallets_b = [(bob.address.clone(), bob.script_pubkey().unwrap())];
+
+        let fee = 2_500;
+        chain
+            .create_and_queue_tx(
+                &alice,
+                &bob.address,
+                parse_coins("7.5").unwrap(),
+                fee,
+                true,
+                0,
+                Some(b"rent".to_vec()),
+            )
+            .unwrap();
+
+        // Pending first.
+        let a = wallet_activity(&chain, &wallets_a);
+        assert_eq!(a[0].kind, ActivityKind::Sent);
+        assert_eq!(a[0].confirmations, 0);
+        assert!(a[0].height.is_none());
+        assert_eq!(a[0].amount_units, parse_coins("7.5").unwrap());
+        assert_eq!(a[0].fee_units, Some(fee));
+        assert_eq!(a[0].net_units, -((parse_coins("7.5").unwrap() + fee) as i64));
+        assert_eq!(a[0].counterparty.as_deref(), Some(bob.address.as_str()));
+        assert_eq!(a[0].memo.as_deref(), Some("rent"));
+        assert_eq!(a.iter().filter(|x| x.kind == ActivityKind::Mined).count(), 8);
+
+        chain.mine_block(&alice.address).unwrap();
+        let a = wallet_activity(&chain, &wallets_a);
+        let mined9 = a
+            .iter()
+            .find(|x| x.kind == ActivityKind::Mined && x.height == Some(9))
+            .unwrap();
+        assert_eq!(mined9.maturing_in, Some(5));
+        let sent = a.iter().find(|x| x.kind == ActivityKind::Sent).unwrap();
+        assert_eq!(sent.confirmations, 1);
+        assert_eq!(sent.height, Some(9));
+
+        let b = wallet_activity(&chain, &wallets_b);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].kind, ActivityKind::Received);
+        assert_eq!(b[0].net_units, parse_coins("7.5").unwrap() as i64);
+        assert_eq!(b[0].counterparty.as_deref(), Some(alice.address.as_str()));
+    }
+
+    #[test]
+    fn transfers_between_own_addresses_are_classified_as_moved() {
+        let a1 = wallet("a1");
+        let a2 = wallet("a2");
+        let mut chain = mainnet_chain(&a1, 8);
+        let fee = 1_234;
+        chain
+            .create_and_queue_tx(&a1, &a2.address, parse_coins("5").unwrap(), fee, true, 0, None)
+            .unwrap();
+        let both = [
+            (a1.address.clone(), a1.script_pubkey().unwrap()),
+            (a2.address.clone(), a2.script_pubkey().unwrap()),
+        ];
+        let a = wallet_activity(&chain, &both);
+        assert_eq!(a[0].kind, ActivityKind::Moved);
+        assert_eq!(a[0].net_units, -(fee as i64));
+        assert_eq!(a[0].counterparty, None);
+    }
+
+    #[test]
+    fn script_to_address_round_trips_all_standard_types() {
+        for t in [AddressType::Legacy, AddressType::Segwit, AddressType::Taproot] {
+            let w = Wallet::generate(None, t, Network::Mainnet);
+            let script = w.script_pubkey().unwrap();
+            assert_eq!(script_to_address(&script, Network::Mainnet), Some(w.address));
+        }
+    }
+
+    #[test]
+    fn sum_balances_aggregates_and_keeps_earliest_maturity() {
+        let a = BalanceBreakdown {
+            confirmed: 10,
+            immature: 4,
+            spendable: 6,
+            available: 6,
+            projected: 10,
+            next_maturity_blocks: Some(3),
+            next_maturity_amount: 4,
+            ..Default::default()
+        };
+        let b = BalanceBreakdown {
+            confirmed: 5,
+            immature: 5,
+            spendable: 0,
+            available: 0,
+            projected: 5,
+            next_maturity_blocks: Some(1),
+            next_maturity_amount: 5,
+            ..Default::default()
+        };
+        let s = sum_balances(&[a, b]);
+        assert_eq!(s.confirmed, 15);
+        assert_eq!(s.immature, 9);
+        assert_eq!(s.next_maturity_blocks, Some(1));
+        assert_eq!(s.next_maturity_amount, 5);
+    }
+
+    #[test]
+    fn hd_discovery_recovers_segwit_and_taproot_wallets_from_mnemonic() {
+        use crate::wallet::WalletStore;
+        let mut orig = WalletStore::new();
+        let phrase = orig.init_hd_seed(None, 12).unwrap();
+        let w0 = orig
+            .derive_next_hd_wallet(Some("w0".into()), AddressType::Segwit, Network::Mainnet)
+            .unwrap();
+        let w1 = orig
+            .derive_next_hd_wallet(Some("w1".into()), AddressType::Taproot, Network::Mainnet)
+            .unwrap();
+
+        let mut chain = Blockchain::init_canonical_genesis(Network::Mainnet);
+        chain.mine_block(&w0.address).unwrap();
+        chain.mine_block(&w1.address).unwrap();
+
+        // Simulate logging in on a brand-new PC with only the 12-word recovery phrase.
+        let mut fresh = WalletStore::new();
+        fresh.init_hd_seed(Some(phrase), 12).unwrap();
+        let (discovered, total) = discover_hd_wallets(&mut fresh, &chain, 5).unwrap();
+        assert_eq!(discovered, 2);
+        assert_eq!(total, 2);
+        assert!(fresh.get(&w0.address).is_some());
+        assert!(fresh.get(&w1.address).is_some());
+        assert!(fresh.next_hd_index >= 2);
+    }
+
+    #[test]
+    fn fee_rate_and_sweep_transactions_work_cleanly() {
+        let alice = wallet("alice");
+        let bob = wallet("bob");
+        let mut chain = mainnet_chain(&alice, 8); // 3 mature UTXOs = 150 COIN
+
+        // Fee-rate payment (20 sat/vB)
+        let tx = chain
+            .create_and_queue_tx_with_fee_rate(
+                &alice,
+                &bob.address,
+                parse_coins("10").unwrap(),
+                20,
+                true,
+                0,
+                None,
+            )
+            .unwrap();
+        let fee = chain.mempool.entries[&tx.txid()].fee;
+        assert!(fee >= (tx.vsize() as u64) * 20);
+        chain.mine_block(&alice.address).unwrap();
+
+        // Sweep remaining mature UTXOs of alice to bob at 10 sat/vB (zero change output!)
+        let sweep = chain
+            .create_and_queue_sweep_tx(&alice, &bob.address, 10, true, 0, None)
+            .unwrap();
+        assert_eq!(sweep.outputs.len(), 1, "sweep should have no change output");
+        let sweep_fee = chain.mempool.entries[&sweep.txid()].fee;
+        assert!(sweep_fee >= (sweep.vsize() as u64) * 10);
+    }
+}

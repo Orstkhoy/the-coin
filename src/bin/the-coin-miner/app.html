@@ -1,35 +1,39 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="color-scheme" content="dark" />
-  <title>The Coin Miner &amp; Wallet — Mainnet Desktop App</title>
+  <meta name="color-scheme" content="dark light" />
+  <title>The Coin Miner &amp; Wallet — Desktop App</title>
   <style>
-    /* Liner Desktop (tryliner/desktop) inspired OLED Dark + Apple Light tokens */
+    /* Liner Desktop inspired OLED Dark + Apple Light tokens */
     :root, :root[data-theme="dark"] {
       color-scheme: dark;
       --bg: #000000;
       --elev: #0a0a0a;
       --card: #141414;
       --card-hover: #1a1a1a;
-      --border: rgba(255, 255, 255, 0.08);
-      --border-strong: rgba(255, 255, 255, 0.18);
+      --input-bg: #070709;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.2);
       --text: #ffffff;
-      --soft: rgba(255, 255, 255, 0.72);
-      --muted: rgba(255, 255, 255, 0.45);
+      --soft: rgba(255, 255, 255, 0.74);
+      --muted: rgba(255, 255, 255, 0.46);
       --accent: #dcf4ca;
       --accent-hi: #eefbe4;
+      --accent-ink: #10140d;
       --accent-dim: rgba(220, 244, 202, 0.13);
+      --amber: #f59e0b;
+      --amber-dim: rgba(245, 158, 11, 0.16);
       --green: #4ade80;
-      --green-dim: rgba(74, 222, 128, 0.13);
+      --green-dim: rgba(74, 222, 128, 0.14);
       --sky: #7dd3fc;
-      --sky-dim: rgba(125, 211, 252, 0.13);
+      --sky-dim: rgba(125, 211, 252, 0.14);
       --violet: #c4b5fd;
-      --violet-dim: rgba(196, 181, 253, 0.13);
-      --red: #ff4d4d;
-      --red-dim: rgba(255, 77, 77, 0.14);
-      --scrollbar-thumb: rgba(255, 255, 255, 0.16);
+      --violet-dim: rgba(196, 181, 253, 0.14);
+      --red: #ff5c5c;
+      --red-dim: rgba(255, 92, 92, 0.15);
+      --scrollbar-thumb: rgba(255, 255, 255, 0.18);
       --scrollbar-track: #0a0a0a;
       --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI Variable", system-ui, sans-serif;
@@ -38,18 +42,22 @@
     }
     :root[data-theme="light"] {
       color-scheme: light;
-      --bg: #e4e4e7;
-      --elev: #f5f5f7;
+      --bg: #ebebf0;
+      --elev: #f6f6f9;
       --card: #ffffff;
-      --card-hover: #f2f2f5;
-      --border: rgba(0, 0, 0, 0.08);
-      --border-strong: rgba(0, 0, 0, 0.16);
+      --card-hover: #f3f3f7;
+      --input-bg: #f8f8fb;
+      --border: rgba(0, 0, 0, 0.09);
+      --border-strong: rgba(0, 0, 0, 0.18);
       --text: #18181b;
-      --soft: rgba(0, 0, 0, 0.65);
-      --muted: rgba(0, 0, 0, 0.45);
-      --accent: #c4e8a8;
-      --accent-hi: #4c7c32;
-      --accent-dim: rgba(196, 232, 168, 0.25);
+      --soft: rgba(0, 0, 0, 0.68);
+      --muted: rgba(0, 0, 0, 0.48);
+      --accent: #3f6d24;
+      --accent-hi: #2f541a;
+      --accent-ink: #ffffff;
+      --accent-dim: rgba(63, 109, 36, 0.12);
+      --amber: #b45309;
+      --amber-dim: rgba(180, 83, 9, 0.12);
       --green: #15803d;
       --green-dim: rgba(21, 128, 61, 0.12);
       --sky: #0369a1;
@@ -58,7 +66,7 @@
       --violet-dim: rgba(109, 40, 217, 0.12);
       --red: #dc2626;
       --red-dim: rgba(220, 38, 38, 0.12);
-      --scrollbar-thumb: rgba(0, 0, 0, 0.18);
+      --scrollbar-thumb: rgba(0, 0, 0, 0.2);
       --scrollbar-track: #f5f5f7;
     }
 
@@ -94,15 +102,14 @@
       border-bottom: 1px solid var(--border);
     }
     .topbar-inner {
-      max-width: 1280px; margin: 0 auto; padding: 12px 22px;
+      max-width: 1300px; margin: 0 auto; padding: 12px 22px;
       display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
     }
     .brand { display: flex; align-items: center; gap: 11px; }
     .brand-icon {
       width: 34px; height: 34px; border-radius: 10px;
-      background: var(--accent);
-      color: #10140d; font-weight: 900; font-size: 1.15rem;
-      display: grid; place-items: center;
+      background: var(--accent); color: var(--accent-ink);
+      font-weight: 900; font-size: 1.15rem; display: grid; place-items: center;
     }
     .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
     .brand-title { font-weight: 800; font-size: 1.02rem; letter-spacing: -0.01em; }
@@ -114,52 +121,57 @@
       padding: 5px 11px; border-radius: 999px; font-size: 0.76rem; font-weight: 700;
       border: 1px solid var(--border); background: var(--elev); color: var(--soft);
     }
-    .pill-amber { background: var(--accent-dim); border-color: rgba(247, 147, 26, 0.42); color: var(--accent-hi); }
-    .pill-green { background: var(--green-dim); border-color: rgba(34, 197, 94, 0.42); color: #86efac; }
-    .pill-red { background: var(--red-dim); border-color: rgba(248, 113, 113, 0.42); color: #fca5a5; }
+    .pill-accent { background: var(--accent-dim); border-color: color-mix(in srgb, var(--accent) 45%, transparent); color: var(--accent-hi); }
+    .pill-amber { background: var(--amber-dim); border-color: color-mix(in srgb, var(--amber) 45%, transparent); color: var(--amber); }
+    .pill-green { background: var(--green-dim); border-color: color-mix(in srgb, var(--green) 45%, transparent); color: var(--green); }
+    .pill-sky { background: var(--sky-dim); border-color: color-mix(in srgb, var(--sky) 45%, transparent); color: var(--sky); }
+    .pill-red { background: var(--red-dim); border-color: color-mix(in srgb, var(--red) 45%, transparent); color: var(--red); }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-    .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(34, 197, 94, 0.7); }
-    .dot.warn { background: var(--accent); }
+    .dot.on { background: var(--green); box-shadow: 0 0 8px color-mix(in srgb, var(--green) 70%, transparent); }
+    .dot.warn { background: var(--amber); }
 
-    /* Navigation Tabs */
+    /* Tabs */
     .nav-bar {
-      max-width: 1280px; margin: 0 auto; padding: 16px 22px 0;
+      max-width: 1300px; margin: 0 auto; padding: 14px 22px 0;
       display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
     }
-    .tabs { display: flex; gap: 6px; flex-wrap: wrap; border-bottom: 1px solid var(--border); flex: 1; }
+    .tabs { display: flex; gap: 4px; flex-wrap: wrap; border-bottom: 1px solid var(--border); flex: 1; }
     .tab-btn {
       position: relative; background: transparent; border: none; color: var(--soft);
       padding: 10px 16px; font-size: 0.9rem; font-weight: 700; cursor: pointer;
       border-bottom: 2px solid transparent; margin-bottom: -1px;
-      transition: color 0.15s, border-color 0.15s;
+      display: inline-flex; align-items: center; gap: 7px;
     }
     .tab-btn:hover { color: var(--text); }
     .tab-btn[aria-selected="true"] { color: var(--accent-hi); border-bottom-color: var(--accent); }
+    .tab-badge {
+      font-size: 0.7rem; padding: 1px 7px; border-radius: 999px;
+      background: var(--accent-dim); color: var(--accent-hi); font-weight: 800;
+    }
 
-    main { max-width: 1280px; margin: 0 auto; padding: 20px 22px 54px; display: flex; flex-direction: column; gap: 18px; }
+    main { max-width: 1300px; margin: 0 auto; padding: 20px 22px 54px; display: flex; flex-direction: column; gap: 18px; }
     .panel[hidden] { display: none; }
 
     /* Buttons */
     .btn {
       display: inline-flex; align-items: center; justify-content: center; gap: 7px;
       padding: 9px 14px; min-height: 38px; border-radius: 9px;
-      font: inherit; font-size: 0.86rem; font-weight: 600;
+      font: inherit; font-size: 0.85rem; font-weight: 600;
       border: 1px solid var(--border-strong); background: var(--card); color: var(--text);
       cursor: pointer; text-decoration: none;
-      transition: background 0.15s, border-color 0.15s, transform 0.08s;
+      transition: transform 0.08s;
     }
-    .btn:hover:not(:disabled) { background: var(--card-hover); border-color: #46659e; }
+    .btn:hover:not(:disabled) { background: var(--card-hover); border-color: var(--soft); }
     .btn:active:not(:disabled) { transform: translateY(1px); }
-    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn:disabled { opacity: 0.52; cursor: not-allowed; }
     .btn:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, .tab-btn:focus-visible {
       outline: 2px solid var(--accent-hi); outline-offset: 2px;
     }
-    .btn-sm { padding: 6px 11px; min-height: 32px; font-size: 0.78rem; }
+    .btn-sm { padding: 5px 11px; min-height: 32px; font-size: 0.78rem; }
     .btn-primary {
-      background: linear-gradient(135deg, var(--accent-hi), var(--accent));
-      color: #090d16; border-color: transparent; font-weight: 800;
+      background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 800;
     }
-    .btn-primary:hover:not(:disabled) { filter: brightness(1.06); }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.06); background: var(--accent); }
     .btn-start {
       background: linear-gradient(135deg, #22c55e, #16a34a);
       color: #041309; border-color: transparent; font-weight: 800;
@@ -170,8 +182,11 @@
       color: #ffffff; border-color: transparent; font-weight: 800;
       padding: 12px 24px; min-height: 46px; font-size: 0.95rem;
     }
+    .btn-pill-active {
+      background: var(--accent-dim); border-color: var(--accent); color: var(--accent-hi);
+    }
 
-    /* Cards & Layout */
+    /* Cards & Banners */
     .card {
       background: var(--card); border: 1px solid var(--border);
       border-radius: 14px; padding: 20px;
@@ -181,28 +196,69 @@
       gap: 12px; flex-wrap: wrap; margin-bottom: 14px;
     }
     .card h2 { margin: 0; font-size: 1.04rem; font-weight: 800; letter-spacing: -0.01em; }
-    .card-sub { font-size: 0.82rem; color: var(--soft); margin: 4px 0 0; }
+    .card-sub { font-size: 0.82rem; color: var(--soft); margin: 3px 0 0; }
 
     .banner {
-      background: linear-gradient(135deg, rgba(247, 147, 26, 0.14), rgba(56, 189, 248, 0.08));
-      border: 1px solid rgba(247, 147, 26, 0.45);
+      background: color-mix(in srgb, var(--accent-dim) 75%, var(--card));
+      border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
       border-radius: 14px; padding: 18px 20px;
       display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
     }
-    .banner h2 { margin: 0 0 4px; font-size: 1.02rem; color: var(--accent-hi); }
-    .banner p { margin: 0; font-size: 0.86rem; color: var(--soft); }
+    .banner-danger {
+      background: var(--red-dim);
+      border-color: color-mix(in srgb, var(--red) 55%, transparent);
+    }
+    .banner h2 { margin: 0 0 4px; font-size: 1.02rem; }
+    .banner p { margin: 0; font-size: 0.85rem; color: var(--soft); }
+    .banner-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+    /* Balance Hero System */
+    .balance-hero {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 22px;
+      display: flex; flex-direction: column; gap: 16px;
+    }
+    .balance-hero-top {
+      display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap;
+    }
+    .balance-primary-label {
+      font-size: 0.74rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+    }
+    .balance-primary-num {
+      font-size: 2.05rem; font-weight: 900; letter-spacing: -0.02em; line-height: 1.15; margin-top: 4px;
+      color: var(--green);
+    }
+    .balance-hero-sub { font-size: 0.82rem; color: var(--soft); margin-top: 4px; }
+    .balance-bar-track {
+      height: 10px; border-radius: 999px; background: var(--elev);
+      border: 1px solid var(--border); overflow: hidden; display: flex; gap: 2px;
+    }
+    .balance-seg-avail { background: var(--green); transition: width 0.25s ease; }
+    .balance-seg-immature { background: var(--amber); transition: width 0.25s ease; }
+    .balance-seg-pending-in { background: var(--sky); transition: width 0.25s ease; }
+    .balance-seg-pending-out { background: var(--red); transition: width 0.25s ease; }
+
+    .balance-legend {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px;
+    }
+    @media (max-width: 900px) { .balance-legend { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .bal-tile {
+      background: var(--elev); border: 1px solid var(--border); border-radius: 11px; padding: 12px 14px;
+    }
+    .bal-tile-head { display: flex; align-items: center; gap: 7px; font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    .bal-swatch { width: 9px; height: 9px; border-radius: 3px; flex-shrink: 0; }
+    .bal-tile-val { margin-top: 5px; font-size: 1.05rem; font-weight: 800; }
+    .bal-tile-sub { margin-top: 3px; font-size: 0.74rem; color: var(--soft); }
 
     .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
     @media (max-width: 900px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .kpi {
-      background: var(--elev); border: 1px solid var(--border);
-      border-radius: 12px; padding: 14px 16px;
+      background: var(--elev); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
     }
     .kpi-label { font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
-    .kpi-val { margin-top: 6px; font-size: 1.35rem; font-weight: 800; letter-spacing: -0.01em; }
+    .kpi-val { margin-top: 6px; font-size: 1.32rem; font-weight: 800; letter-spacing: -0.01em; }
     .kpi-sub { margin-top: 4px; font-size: 0.76rem; color: var(--soft); }
 
-    .grid-2 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 18px; align-items: start; }
+    .grid-2 { display: grid; grid-template-columns: 1.18fr 0.82fr; gap: 18px; align-items: start; }
     @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
 
     /* Forms */
@@ -213,33 +269,32 @@
     .field label { font-size: 0.78rem; font-weight: 700; color: var(--soft); }
     .field .hint { font-size: 0.75rem; color: var(--muted); }
     input[type="text"], input[type="password"], select, textarea {
-      width: 100%; background: #060a13; border: 1px solid var(--border-strong);
-      border-radius: 9px; color: var(--text); font: inherit; font-size: 0.92rem;
+      width: 100%; background: var(--input-bg); border: 1px solid var(--border-strong);
+      border-radius: 9px; color: var(--text); font: inherit; font-size: 0.9rem;
       padding: 10px 12px; min-height: 42px;
     }
     textarea { min-height: 82px; resize: vertical; }
     input:user-invalid, select:user-invalid, textarea:user-invalid { border-color: var(--red); }
 
-    fieldset {
-      border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin: 0;
-    }
+    fieldset { border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin: 0; }
     legend { font-size: 0.76rem; font-weight: 700; color: var(--soft); padding: 0 6px; }
     .radio-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-    @media (max-width: 640px) { .radio-cards { grid-template-columns: 1fr; } }
+    .radio-cards-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+    @media (max-width: 680px) { .radio-cards, .radio-cards-4 { grid-template-columns: 1fr 1fr; } }
     .radio-card {
       display: flex; align-items: flex-start; gap: 8px; cursor: pointer;
-      background: var(--elev); border: 1px solid var(--border); border-radius: 9px; padding: 10px;
+      background: var(--elev); border: 1px solid var(--border); border-radius: 9px; padding: 9px 10px;
     }
-    .radio-card:has(input:checked) { border-color: var(--accent); background: rgba(247, 147, 26, 0.08); }
+    .radio-card:has(input:checked) { border-color: var(--accent); background: var(--accent-dim); }
     .radio-card input { margin-top: 3px; }
-    .radio-title { font-size: 0.84rem; font-weight: 700; display: block; }
-    .radio-desc { font-size: 0.72rem; color: var(--muted); display: block; }
+    .radio-title { font-size: 0.82rem; font-weight: 700; display: block; }
+    .radio-desc { font-size: 0.71rem; color: var(--muted); display: block; }
 
-    .checkbox-row { display: flex; align-items: center; gap: 8px; font-size: 0.86rem; color: var(--soft); }
+    .checkbox-row { display: flex; align-items: center; gap: 8px; font-size: 0.86rem; color: var(--soft); cursor: pointer; }
     .checkbox-row input { width: 17px; height: 17px; }
 
-    /* Miner Controls & Sparkline */
-    .miner-panel { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 18px; align-items: stretch; }
+    /* Miner & Telemetry */
+    .miner-panel { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 18px; align-items: stretch; }
     @media (max-width: 960px) { .miner-panel { grid-template-columns: 1fr; } }
     .thread-box {
       background: var(--elev); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
@@ -249,52 +304,75 @@
     input[type="range"] { width: 100%; cursor: pointer; }
 
     .spark-wrap {
-      background: #05080f; border: 1px solid var(--border); border-radius: 10px;
-      padding: 12px; display: flex; flex-direction: column; justify-content: space-between; min-height: 155px;
+      background: var(--input-bg); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px; display: flex; flex-direction: column; justify-content: space-between; min-height: 150px;
     }
-    .spark-svg { width: 100%; height: 96px; display: block; }
+    .spark-svg { width: 100%; height: 92px; display: block; }
 
     .log-box {
-      background: #05080f; border: 1px solid var(--border); border-radius: 10px;
-      padding: 12px 14px; height: 220px; overflow-y: auto;
-      font-family: var(--mono); font-size: 0.78rem;
-      display: flex; flex-direction: column; gap: 4px;
+      background: var(--input-bg); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px; height: 210px; overflow-y: auto;
+      font-family: var(--mono); font-size: 0.78rem; display: flex; flex-direction: column; gap: 4px;
     }
     .log-row { display: flex; gap: 10px; line-height: 1.4; word-break: break-word; }
     .log-ts { color: var(--muted); flex-shrink: 0; }
-    .log-mined { color: #86efac; font-weight: 700; }
+    .log-mined { color: var(--green); font-weight: 700; }
     .log-sync { color: var(--sky); }
-    .log-warn { color: var(--accent-hi); }
+    .log-warn { color: var(--amber); }
     .log-err { color: var(--red); }
-    .log-info { color: #c7d6ee; }
+    .log-info { color: var(--soft); }
 
     /* Wallets */
     .wallet-list { display: flex; flex-direction: column; gap: 12px; }
     .wallet-card {
       background: var(--elev); border: 1px solid var(--border); border-radius: 12px;
-      padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+      padding: 15px 16px; display: flex; flex-direction: column; gap: 10px;
     }
-    .wallet-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .wallet-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .wallet-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+    .wallet-meta { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
     .tag { display: inline-flex; padding: 2px 8px; border-radius: 6px; font-size: 0.72rem; font-weight: 700; }
     .tag-segwit { background: var(--sky-dim); color: var(--sky); }
     .tag-taproot { background: var(--violet-dim); color: var(--violet); }
-    .tag-legacy { background: var(--accent-dim); color: var(--accent-hi); }
-    .tag-path { background: rgba(148, 163, 184, 0.14); color: var(--soft); }
+    .tag-legacy { background: var(--amber-dim); color: var(--amber); }
+    .tag-path { background: var(--border); color: var(--soft); }
     .addr-box {
-      background: #05080f; border: 1px solid var(--border); border-radius: 8px;
+      background: var(--input-bg); border: 1px solid var(--border); border-radius: 8px;
       padding: 8px 11px; font-size: 0.8rem; word-break: break-all;
       display: flex; justify-content: space-between; align-items: center; gap: 10px;
     }
+    .wallet-metrics { display: flex; gap: 8px; flex-wrap: wrap; font-size: 0.76rem; color: var(--soft); }
     .wallet-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+
+    /* Activity List */
+    .filter-row { display: flex; gap: 6px; flex-wrap: wrap; }
+    .activity-list { display: flex; flex-direction: column; gap: 10px; }
+    .act-item {
+      background: var(--elev); border: 1px solid var(--border); border-radius: 12px;
+      padding: 13px 15px; display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap;
+    }
+    .act-left { display: flex; flex-direction: column; gap: 5px; min-width: 220px; flex: 1; }
+    .act-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .act-sub { font-size: 0.77rem; color: var(--soft); display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .act-right { text-align: right; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+    .act-net { font-size: 1.02rem; font-weight: 800; }
+    .act-net.pos { color: var(--green); }
+    .act-net.neg { color: var(--red); }
+
+    /* Send Preview */
+    .preview-box {
+      background: var(--elev); border: 1px solid var(--border-strong); border-radius: 11px;
+      padding: 14px 16px; display: flex; flex-direction: column; gap: 7px; font-size: 0.84rem;
+    }
+    .preview-row { display: flex; justify-content: space-between; gap: 12px; }
+    .preview-row strong { font-family: var(--mono); }
 
     /* Blocks Table */
     .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
     th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
     th { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
-    tr:hover td { background: rgba(255, 255, 255, 0.02); }
-    a.link { color: var(--sky); text-decoration: none; }
+    tr:hover td { background: color-mix(in srgb, var(--text) 3%, transparent); }
+    a.link { color: var(--sky); text-decoration: none; font-weight: 600; }
     a.link:hover { text-decoration: underline; }
 
     /* Native Modal Dialogs */
@@ -306,36 +384,39 @@
     }
     dialog:modal { overscroll-behavior: contain; }
     dialog::backdrop {
-      background: rgba(3, 6, 14, 0.76); backdrop-filter: blur(4px);
+      background: rgba(0, 0, 0, 0.72); backdrop-filter: blur(4px);
       overflow: hidden; overscroll-behavior: contain;
     }
     .dlg-body { padding: 22px; display: flex; flex-direction: column; gap: 14px; }
     .dlg-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
     .dlg-head h1 { margin: 0; font-size: 1.12rem; font-weight: 800; }
     .secret-box {
-      background: rgba(247, 147, 26, 0.08); border: 1px solid rgba(247, 147, 26, 0.45);
+      background: var(--amber-dim); border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
       border-radius: 10px; padding: 14px; font-family: var(--mono); font-size: 0.88rem;
-      word-break: break-word; line-height: 1.65; color: #ffe0b2;
+      word-break: break-word; line-height: 1.65; color: var(--text);
+    }
+    .inline-err {
+      background: var(--red-dim); border: 1px solid color-mix(in srgb, var(--red) 55%, transparent);
+      color: var(--red); border-radius: 9px; padding: 9px 12px; font-size: 0.83rem; font-weight: 600;
     }
     .dlg-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
 
-    /* Status Toast */
     #toast-region {
       position: fixed; right: 20px; bottom: 20px; z-index: 40;
-      display: flex; flex-direction: column; gap: 8px; max-width: 420px;
+      display: flex; flex-direction: column; gap: 8px; max-width: 440px;
     }
     .toast {
-      background: #101a30; border: 1px solid var(--border-strong); color: var(--text);
+      background: var(--card); border: 1px solid var(--border-strong); color: var(--text);
       padding: 11px 15px; border-radius: 10px; font-size: 0.85rem; font-weight: 600;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
     }
-    .toast.ok { border-color: rgba(34, 197, 94, 0.6); color: #bbf7d0; }
-    .toast.err { border-color: rgba(248, 113, 113, 0.65); color: #fecaca; }
+    .toast.ok { border-color: var(--green); color: var(--green); }
+    .toast.err { border-color: var(--red); color: var(--red); }
 
     .password-wrap { display: flex; gap: 8px; }
     .password-wrap input { flex: 1; }
     .footer-bar {
-      max-width: 1280px; margin: 0 auto; padding: 0 22px 24px;
+      max-width: 1300px; margin: 0 auto; padding: 0 22px 24px;
       display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
       font-size: 0.76rem; color: var(--muted);
     }
@@ -351,11 +432,12 @@
           <span class="brand-sub">Standalone Non-Custodial Desktop App &middot; SHA-256d Midstate Engine</span>
         </div>
       </div>
-      <div class="status-strip"><button type="button" class="pill" id="miner-theme-btn" style="cursor:pointer;" onclick="toggleMinerTheme()">Light</button>
-        <span id="badge-network" class="pill pill-amber">MAINNET</span>
+      <div class="status-strip">
+        <span id="badge-network" class="pill pill-accent">MAINNET</span>
         <span id="badge-height" class="pill mono">Height #0</span>
         <span id="badge-peer" class="pill"><span id="peer-dot" class="dot"></span><span id="peer-text">Connecting...</span></span>
         <button id="btn-sync" type="button" class="btn btn-sm">Sync Now</button>
+        <button id="btn-theme" type="button" class="btn btn-sm" aria-label="Switch color theme">Light</button>
         <a id="link-explorer" class="btn btn-sm" href="https://the-coin-mainnet-production.up.railway.app/" target="_blank" rel="noopener">Explorer</a>
         <button id="btn-open-dir" type="button" class="btn btn-sm">Data Folder</button>
         <button id="btn-quit" type="button" class="btn btn-sm" title="Stop miner and exit app">Quit</button>
@@ -366,7 +448,8 @@
   <nav class="nav-bar" aria-label="Primary Sections">
     <div class="tabs" role="tablist">
       <button id="tab-miner" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-miner">Mining Rig</button>
-      <button id="tab-wallet" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-wallet">Wallets &amp; Keys</button>
+      <button id="tab-wallet" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-wallet">Wallets &amp; Balance</button>
+      <button id="tab-activity" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-activity">Activity <span id="tab-activity-badge" class="tab-badge" hidden>0</span></button>
       <button id="tab-send" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-send">Send COIN</button>
       <button id="tab-blocks" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-blocks">Recent Blocks</button>
     </div>
@@ -374,9 +457,9 @@
 
   <main>
     <!-- Disconnected Banner -->
-    <section id="disconnected-banner" class="banner" style="border-color: rgba(248, 113, 113, 0.55); background: rgba(248, 113, 113, 0.12);" hidden>
+    <section id="disconnected-banner" class="banner banner-danger" hidden>
       <div>
-        <h2 style="color: #fca5a5;">Local Miner Engine Disconnected</h2>
+        <h2 style="color: var(--red);">Local Miner Engine Disconnected</h2>
         <p>This window lost connection to <code>the-coin-miner</code> (likely an old window from a previous launch). Close this window and double-click <code>the-coin-miner.exe</code> again.</p>
       </div>
     </section>
@@ -385,18 +468,23 @@
     <section id="locked-banner" class="banner" hidden>
       <div>
         <h2>Wallet Vault Locked</h2>
-        <p>Your local wallet keys are encrypted with ChaCha20-Poly1305. Unlock your vault to view wallets, mine to saved addresses, or send COIN.</p>
+        <p>Your local keys are encrypted with ChaCha20-Poly1305. Unlock with your passphrase to view balances, mine to saved addresses, or send COIN.</p>
       </div>
-      <button id="btn-banner-unlock" type="button" class="btn btn-primary">Unlock Vault</button>
+      <div class="banner-actions">
+        <button id="btn-banner-unlock" type="button" class="btn btn-primary">Unlock Vault</button>
+      </div>
     </section>
 
-    <!-- First-Run Quick Setup Banner -->
+    <!-- First-Run Onboarding Banner -->
     <section id="onboarding-banner" class="banner" hidden>
       <div>
-        <h2>Welcome! Ready to Mine The Coin (COIN)?</h2>
-        <p>Create your local 12-word BIP39 HD wallet &amp; Native SegWit (<code>coin1q...</code>) mining address in one click. Private keys never leave your PC.</p>
+        <h2>Welcome! Create a New Wallet or Log In with an Existing One</h2>
+        <p>Generate a fresh 12-word BIP39 HD wallet in one click, or log in using your existing recovery phrase or private key — private keys never leave your PC.</p>
       </div>
-      <button id="btn-quick-setup" type="button" class="btn btn-primary">Create Wallet &amp; Mining Address</button>
+      <div class="banner-actions">
+        <button id="btn-quick-setup" type="button" class="btn btn-primary">Create Wallet &amp; Mining Address</button>
+        <button id="btn-onboarding-login" type="button" class="btn">Log In / Restore Existing Wallet</button>
+      </div>
     </section>
 
     <!-- PANEL 1: MINING RIG -->
@@ -429,7 +517,7 @@
           <div class="card-header">
             <div>
               <h2>Multi-Threaded CPU Miner</h2>
-              <p class="card-sub">Zero-allocation SHA-256d midstate engine with automatic stale-tip switching &amp; Mainnet broadcast.</p>
+              <p class="card-sub">SHA-256d midstate engine with automatic stale-tip switching, mempool tx inclusion &amp; P2P broadcast.</p>
             </div>
             <span id="miner-status-pill" class="pill">IDLE</span>
           </div>
@@ -445,14 +533,14 @@
               <label for="miner-payout-input">Payout Address (coin1q..., coin1p..., or C...)</label>
               <input id="miner-payout-input" name="to" type="text" class="mono" required
                      autocorrect="off" autocapitalize="none" spellcheck="false"
-                     placeholder="Create a wallet or paste your Mainnet address" />
-              <span id="miner-payout-hint" class="hint">Block rewards (currently 50 COIN) mature after 6 confirmations on Mainnet.</span>
+                     placeholder="Create/log in to a wallet or paste your address" />
+              <span id="miner-payout-hint" class="hint">Block rewards (currently 50.00000000 COIN) mature after 6 confirmations on Mainnet.</span>
             </div>
 
             <div class="thread-box">
               <div class="thread-head">
                 <label for="miner-threads" style="font-size: 0.8rem; font-weight: 700; color: var(--soft);">CPU Worker Threads</label>
-                <span id="miner-threads-val" class="pill pill-amber mono">4 / 8 threads</span>
+                <span id="miner-threads-val" class="pill pill-accent mono">4 / 8 threads</span>
               </div>
               <input id="miner-threads" name="threads" type="range" min="1" max="16" value="4" />
               <div class="preset-row">
@@ -479,15 +567,15 @@
             <span id="spark-latest" class="mono" style="font-weight: 800; color: var(--accent-hi);">0 H/s</span>
           </div>
           <div class="spark-wrap">
-            <svg id="spark-svg" class="spark-svg" viewBox="0 0 360 96" preserveAspectRatio="none" aria-label="Live hashrate sparkline">
+            <svg id="spark-svg" class="spark-svg" viewBox="0 0 360 92" preserveAspectRatio="none" aria-label="Live hashrate sparkline">
               <defs>
                 <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="#f7931a" stop-opacity="0.38" />
-                  <stop offset="100%" stop-color="#f7931a" stop-opacity="0.0" />
+                  <stop offset="0%" stop-color="#4ade80" stop-opacity="0.35" />
+                  <stop offset="100%" stop-color="#4ade80" stop-opacity="0.0" />
                 </linearGradient>
               </defs>
               <path id="spark-area" d="" fill="url(#sparkFill)" />
-              <path id="spark-line" d="" fill="none" stroke="#f7931a" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" />
+              <path id="spark-line" d="" fill="none" stroke="#4ade80" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" />
             </svg>
             <div style="display: flex; justify-content: space-between; font-size: 0.74rem; color: var(--muted);">
               <span>30s ago</span>
@@ -495,10 +583,15 @@
               <span>Now</span>
             </div>
           </div>
-          <div class="kpi" style="margin-top: auto;">
-            <div class="kpi-label">Wallet Total Balance</div>
-            <div id="miner-portfolio-total" class="kpi-val mono">0.00000000 COIN</div>
-            <div id="miner-portfolio-split" class="kpi-sub mono">Spendable: 0.00000000 &middot; Immature: 0.00000000</div>
+
+          <div class="kpi" style="margin-top: auto; display: flex; flex-direction: column; gap: 6px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+              <span class="kpi-label">Available to Send</span>
+              <span id="miner-bal-projected" class="pill pill-accent mono" style="font-size: 0.7rem;">Projected: 0.00000000</span>
+            </div>
+            <div id="miner-portfolio-avail" class="kpi-val mono" style="margin-top: 0; color: var(--green);">0.00000000 COIN</div>
+            <div id="miner-portfolio-split" class="kpi-sub mono" style="margin-top: 0;">Confirmed: 0.00000000 &middot; Maturing: 0.00000000</div>
+            <div id="miner-maturity-next" class="kpi-sub" style="margin-top: 0; color: var(--amber);" hidden></div>
           </div>
         </div>
       </div>
@@ -507,7 +600,7 @@
         <div class="card-header">
           <div>
             <h2>Live Miner &amp; Network Log</h2>
-            <p class="card-sub">Real-time block discovery, P2P sync, and broadcast acknowledgements</p>
+            <p class="card-sub">Real-time block discovery, mempool sync, and broadcast acknowledgements</p>
           </div>
           <span id="log-count" class="pill mono">0 events</span>
         </div>
@@ -515,28 +608,54 @@
       </div>
     </section>
 
-    <!-- PANEL 2: WALLETS & KEYS -->
+    <!-- PANEL 2: WALLETS & BALANCE -->
     <section id="panel-wallet" class="panel" role="tabpanel" aria-labelledby="tab-wallet" hidden>
-      <div class="kpi-grid" style="margin-bottom: 18px;">
-        <div class="kpi">
-          <div class="kpi-label">Total Balance</div>
-          <div id="w-kpi-total" class="kpi-val mono">0.00000000 COIN</div>
-          <div class="kpi-sub">Across all local addresses</div>
+      <!-- Hero Balance Breakdown -->
+      <div class="balance-hero" style="margin-bottom: 18px;">
+        <div class="balance-hero-top">
+          <div>
+            <div class="balance-primary-label">Available to Send Now</div>
+            <div id="bal-hero-avail" class="balance-primary-num mono">0.00000000 COIN</div>
+            <div id="bal-hero-sub" class="balance-hero-sub mono">Confirmed: 0.00000000 COIN &middot; Projected after pending: 0.00000000 COIN</div>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+            <span id="w-vault-pill" class="pill">Vault: Unencrypted</span>
+            <span id="w-hd-pill" class="pill">HD Seed: Off</span>
+            <button id="btn-backup-mnemonic" type="button" class="btn btn-sm">Backup Seed Phrase</button>
+            <button id="btn-open-import" type="button" class="btn btn-sm">Log In / Import</button>
+            <button id="btn-open-encrypt" type="button" class="btn btn-sm">Encrypt Vault</button>
+            <button id="btn-lock-vault" type="button" class="btn btn-sm" hidden>Lock Vault</button>
+          </div>
         </div>
-        <div class="kpi">
-          <div class="kpi-label">Spendable Now</div>
-          <div id="w-kpi-spendable" class="kpi-val mono" style="color: #86efac;">0.00000000 COIN</div>
-          <div class="kpi-sub">Confirmed &amp; mature UTXOs</div>
+
+        <div class="balance-bar-track" aria-label="Balance allocation bar">
+          <div id="seg-avail" class="balance-seg-avail" style="width: 0%;"></div>
+          <div id="seg-immature" class="balance-seg-immature" style="width: 0%;"></div>
+          <div id="seg-pending-in" class="balance-seg-pending-in" style="width: 0%;"></div>
+          <div id="seg-pending-out" class="balance-seg-pending-out" style="width: 0%;"></div>
         </div>
-        <div class="kpi">
-          <div class="kpi-label">Immature Coinbase</div>
-          <div id="w-kpi-immature" class="kpi-val mono" style="color: var(--accent-hi);">0.00000000 COIN</div>
-          <div id="w-kpi-maturity" class="kpi-sub">Needs 6 confirmations</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">Vault Security</div>
-          <div id="w-kpi-security" class="kpi-val">Plaintext</div>
-          <div id="w-kpi-hd" class="kpi-sub">HD Seed: Not initialized</div>
+
+        <div class="balance-legend">
+          <div class="bal-tile">
+            <div class="bal-tile-head"><span class="bal-swatch" style="background: var(--green);"></span>Available</div>
+            <div id="w-kpi-avail" class="bal-tile-val mono" style="color: var(--green);">0.00000000 COIN</div>
+            <div id="w-kpi-utxos-spend" class="bal-tile-sub">0 mature UTXOs</div>
+          </div>
+          <div class="bal-tile">
+            <div class="bal-tile-head"><span class="bal-swatch" style="background: var(--amber);"></span>Maturing Rewards</div>
+            <div id="w-kpi-immature" class="bal-tile-val mono" style="color: var(--amber);">0.00000000 COIN</div>
+            <div id="w-kpi-maturity" class="bal-tile-sub">None maturing</div>
+          </div>
+          <div class="bal-tile">
+            <div class="bal-tile-head"><span class="bal-swatch" style="background: var(--sky);"></span>Pending Incoming</div>
+            <div id="w-kpi-pending-in" class="bal-tile-val mono" style="color: var(--sky);">+0.00000000 COIN</div>
+            <div class="bal-tile-sub">Unconfirmed mempool in / change</div>
+          </div>
+          <div class="bal-tile">
+            <div class="bal-tile-head"><span class="bal-swatch" style="background: var(--red);"></span>Pending Outgoing</div>
+            <div id="w-kpi-pending-out" class="bal-tile-val mono" style="color: var(--red);">-0.00000000 COIN</div>
+            <div id="w-kpi-projected" class="bal-tile-sub mono">Projected: 0.00000000</div>
+          </div>
         </div>
       </div>
 
@@ -545,13 +664,7 @@
           <div class="card-header">
             <div>
               <h2>Your Local Wallets</h2>
-              <p class="card-sub">100% non-custodial. Stored locally in your data folder.</p>
-            </div>
-            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-              <button id="btn-backup-mnemonic" type="button" class="btn btn-sm">Backup Seed Phrase</button>
-              <button id="btn-open-import" type="button" class="btn btn-sm">Import / Restore</button>
-              <button id="btn-open-encrypt" type="button" class="btn btn-sm">Encrypt Vault</button>
-              <button id="btn-lock-vault" type="button" class="btn btn-sm" hidden>Lock Vault</button>
+              <p class="card-sub">100% non-custodial. Per-address confirmed, available, maturing, and pending balances.</p>
             </div>
           </div>
           <div id="wallet-list" class="wallet-list"></div>
@@ -567,7 +680,7 @@
           <form id="new-wallet-form" class="form-stack" action="/api/wallets/new" method="POST">
             <div class="field">
               <label for="new-wallet-name">Wallet Label (optional)</label>
-              <input id="new-wallet-name" name="name" type="text" placeholder="e.g., Main Miner, Cold Savings, Trading" />
+              <input id="new-wallet-name" name="name" type="text" placeholder="e.g., Main Miner, Cold Savings, Spending" />
             </div>
 
             <fieldset>
@@ -606,62 +719,146 @@
       </div>
     </section>
 
-    <!-- PANEL 3: SEND COIN -->
-    <section id="panel-send" class="panel" role="tabpanel" aria-labelledby="tab-send" hidden>
-      <div class="card" style="max-width: 740px;">
+    <!-- PANEL 3: ACTIVITY & TRANSACTIONS -->
+    <section id="panel-activity" class="panel" role="tabpanel" aria-labelledby="tab-activity" hidden>
+      <div class="card">
         <div class="card-header">
           <div>
-            <h2>Send COIN Transaction</h2>
-            <p class="card-sub">Locally signed (ECDSA or BIP340 Schnorr) and broadcast directly to the Mainnet P2P network.</p>
+            <h2>Wallet Transaction Activity</h2>
+            <p class="card-sub">Confirmed and pending mempool transactions across all your local addresses (newest first).</p>
+          </div>
+          <div class="filter-row" role="group" aria-label="Filter transactions">
+            <button id="flt-all" type="button" class="btn btn-sm btn-pill-active" data-filter="all">All</button>
+            <button id="flt-payments" type="button" class="btn btn-sm" data-filter="payments">Payments</button>
+            <button id="flt-mined" type="button" class="btn btn-sm" data-filter="mined">Mined</button>
+            <button id="flt-pending" type="button" class="btn btn-sm" data-filter="pending">Pending</button>
           </div>
         </div>
-        <form id="send-form" class="form-stack" action="/api/send" method="POST">
-          <div class="field">
-            <label for="send-from">From Wallet</label>
-            <select id="send-from" name="from" required></select>
-          </div>
-          <div class="field">
-            <label for="send-to">Recipient Address</label>
-            <input id="send-to" name="to" type="text" class="mono" required
-                   autocorrect="off" autocapitalize="none" spellcheck="false"
-                   placeholder="coin1q..., coin1p..., or C..." />
-          </div>
-          <div class="form-row">
-            <div class="field">
-              <label for="send-amount">Amount (COIN)</label>
-              <div style="display: flex; gap: 8px;">
-                <input id="send-amount" name="amount" type="text" class="mono" required inputmode="decimal" placeholder="10.0" />
-                <button id="btn-send-max" type="button" class="btn btn-sm">Max</button>
-              </div>
-            </div>
-            <div class="field">
-              <label for="send-fee">Network Fee (COIN)</label>
-              <input id="send-fee" name="fee" type="text" class="mono" required inputmode="decimal" value="0.001" />
-            </div>
-          </div>
-          <div class="field">
-            <label for="send-memo">Optional OP_RETURN Memo</label>
-            <input id="send-memo" name="memo" type="text" maxlength="80" placeholder="Optional on-chain note (max 80 bytes)" />
-          </div>
-          <label class="checkbox-row">
-            <input id="send-rbf" name="rbf" type="checkbox" checked />
-            <span>Enable BIP125 Replace-By-Fee (RBF)</span>
-          </label>
-          <div>
-            <button id="btn-send-submit" type="submit" class="btn btn-primary">Sign &amp; Broadcast Transaction</button>
-          </div>
-          <div id="send-result" class="secret-box" hidden></div>
-        </form>
+        <div id="activity-list" class="activity-list"></div>
       </div>
     </section>
 
-    <!-- PANEL 4: RECENT BLOCKS -->
+    <!-- PANEL 4: SEND COIN -->
+    <section id="panel-send" class="panel" role="tabpanel" aria-labelledby="tab-send" hidden>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Send COIN Transaction</h2>
+              <p class="card-sub">Locally signed (ECDSA or BIP340 Schnorr), auto-synced, and broadcast directly to the P2P network.</p>
+            </div>
+          </div>
+          <form id="send-form" class="form-stack" action="/api/send" method="POST">
+            <div class="field">
+              <label for="send-from">From Wallet</label>
+              <select id="send-from" name="from" required></select>
+              <span id="send-from-hint" class="hint mono">Available to send: 0.00000000 COIN</span>
+            </div>
+            <div class="field">
+              <label for="send-to">Recipient Address</label>
+              <input id="send-to" name="to" type="text" class="mono" required
+                     autocorrect="off" autocapitalize="none" spellcheck="false"
+                     placeholder="coin1q..., coin1p..., or C..." />
+            </div>
+
+            <div class="field">
+              <label for="send-amount">Amount (COIN)</label>
+              <input id="send-amount" name="amount" type="text" class="mono" inputmode="decimal" placeholder="10.0" />
+              <label class="checkbox-row" style="margin-top: 4px;">
+                <input id="send-sweep" name="sweep" type="checkbox" />
+                <span>Send Max (Sweep 100% of mature available UTXOs — no leftover dust)</span>
+              </label>
+            </div>
+
+            <fieldset>
+              <legend>Fee Speed</legend>
+              <div class="radio-cards-4">
+                <label class="radio-card">
+                  <input type="radio" name="fee_preset" value="5" />
+                  <span>
+                    <span class="radio-title">Economy</span>
+                    <span class="radio-desc mono">5 sat/vB</span>
+                  </span>
+                </label>
+                <label class="radio-card">
+                  <input type="radio" name="fee_preset" value="20" checked />
+                  <span>
+                    <span class="radio-title">Standard</span>
+                    <span class="radio-desc mono">20 sat/vB</span>
+                  </span>
+                </label>
+                <label class="radio-card">
+                  <input type="radio" name="fee_preset" value="50" />
+                  <span>
+                    <span class="radio-title">Priority</span>
+                    <span class="radio-desc mono">50 sat/vB</span>
+                  </span>
+                </label>
+                <label class="radio-card">
+                  <input type="radio" name="fee_preset" value="fixed" />
+                  <span>
+                    <span class="radio-title">Custom</span>
+                    <span class="radio-desc mono">Fixed COIN</span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
+            <div id="send-fixed-fee-wrap" class="field" hidden>
+              <label for="send-fee">Fixed Network Fee (COIN)</label>
+              <input id="send-fee" name="fee" type="text" class="mono" inputmode="decimal" value="0.001" />
+            </div>
+
+            <div class="field">
+              <label for="send-memo">Optional OP_RETURN Memo (max 80 bytes)</label>
+              <input id="send-memo" name="memo" type="text" maxlength="80" placeholder="Optional on-chain note" />
+            </div>
+
+            <label class="checkbox-row">
+              <input id="send-rbf" name="rbf" type="checkbox" checked />
+              <span>Enable BIP125 Replace-By-Fee (RBF)</span>
+            </label>
+
+            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+              <button id="btn-send-preview" type="button" class="btn">Preview Fee &amp; Size</button>
+              <button id="btn-send-submit" type="submit" class="btn btn-primary">Sign &amp; Broadcast Transaction</button>
+            </div>
+            <div id="send-error" class="inline-err" role="alert" hidden></div>
+            <div id="send-result" class="secret-box" hidden></div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Transaction Preview</h2>
+              <p class="card-sub">Dry-run summary built against your live UTXO set before broadcasting.</p>
+            </div>
+          </div>
+          <div id="send-preview-empty" class="card-sub">
+            Fill in the recipient and amount (or toggle Send Max) and click <strong>Preview Fee &amp; Size</strong> to inspect exact inputs, fee rate, vsize, and change.
+          </div>
+          <div id="send-preview-box" class="preview-box" hidden>
+            <div class="preview-row"><span>Recipient Receives</span><strong id="pv-sent">—</strong></div>
+            <div class="preview-row"><span>Miner Fee</span><strong id="pv-fee">—</strong></div>
+            <div class="preview-row"><span>Effective Fee Rate</span><strong id="pv-rate">—</strong></div>
+            <div class="preview-row"><span>Virtual Size / Inputs</span><strong id="pv-size">—</strong></div>
+            <div class="preview-row"><span>Change Returned</span><strong id="pv-change">—</strong></div>
+            <div class="preview-row" style="border-top: 1px solid var(--border); padding-top: 7px;">
+              <span>Total Spend (Sent + Fee)</span><strong id="pv-total">—</strong>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PANEL 5: RECENT BLOCKS -->
     <section id="panel-blocks" class="panel" role="tabpanel" aria-labelledby="tab-blocks" hidden>
       <div class="card">
         <div class="card-header">
           <div>
             <h2>Synced Blockchain Tip (Latest 20 Blocks)</h2>
-            <p class="card-sub">Stored locally in ACID <code>chain.redb</code> and synchronized with the Mainnet seed node.</p>
+            <p class="card-sub">Stored locally in ACID <code>chain.redb</code> and synchronized incrementally with the seed node.</p>
           </div>
           <span id="blocks-circulating" class="pill mono">0 COIN circulating</span>
         </div>
@@ -698,11 +895,11 @@
         <h1 id="dlg-secret-title">Secret Backup</h1>
         <form method="dialog"><button type="submit" class="btn btn-sm">Close</button></form>
       </div>
-      <p id="dlg-secret-warn" class="card-sub" style="margin: 0; color: #fca5a5;">
+      <p id="dlg-secret-warn" class="card-sub" style="margin: 0; color: var(--red);">
         Keep this secret completely private and write it down offline. Anyone with it controls your COIN.
       </p>
       <div id="dlg-secret-value" class="secret-box"></div>
-      <div id="dlg-secret-meta" class="mono" style="font-size: 0.78rem; color: var(--soft);"></div>
+      <div id="dlg-secret-meta" class="mono" style="font-size: 0.78rem; color: var(--soft); white-space: pre-line;"></div>
       <div class="dlg-actions">
         <button id="btn-copy-secret" type="button" class="btn btn-primary" autofocus>Copy Secret</button>
         <form method="dialog"><button type="submit" class="btn">Done</button></form>
@@ -710,31 +907,32 @@
     </div>
   </dialog>
 
-  <!-- MODAL 2: Import Private Key / Restore BIP39 Mnemonic -->
+  <!-- MODAL 2: Log In / Restore Seed or Import Key -->
   <dialog id="dlg-import" aria-labelledby="dlg-import-title" closedby="any">
     <div class="dlg-body">
       <div class="dlg-head">
-        <h1 id="dlg-import-title">Import Key or Restore HD Seed</h1>
+        <h1 id="dlg-import-title">Log In / Restore Existing Wallet</h1>
         <form method="dialog"><button type="submit" class="btn btn-sm">Close</button></form>
       </div>
+      <div id="import-error" class="inline-err" role="alert" hidden></div>
 
       <form id="restore-hd-form" class="form-stack" action="/api/wallets/init-hd" method="POST">
         <div class="field">
-          <label for="restore-mnemonic">Restore 12 or 24-Word BIP39 Recovery Phrase</label>
+          <label for="restore-mnemonic">Log In with 12 or 24-Word BIP39 Recovery Phrase</label>
           <textarea id="restore-mnemonic" name="mnemonic" required autocorrect="off" autocapitalize="none" spellcheck="false"
-                    placeholder="word1 word2 word3 ..."></textarea>
+                    placeholder="word1 word2 word3 ... (automatically scans SegWit, Taproot & Legacy addresses on-chain)"></textarea>
         </div>
-        <button type="submit" class="btn btn-primary">Restore HD Seed</button>
+        <button id="btn-restore-submit" type="submit" class="btn btn-primary">Log In &amp; Recover Balances</button>
       </form>
 
       <hr style="width: 100%; border: 0; border-top: 1px solid var(--border); margin: 4px 0;" />
 
       <form id="import-key-form" class="form-stack" action="/api/wallets/import" method="POST">
         <div class="field">
-          <label for="import-hex">Or Import Single Private Key (64-char Hex)</label>
+          <label for="import-hex">Or Log In with Single Private Key (64-char Hex)</label>
           <input id="import-hex" name="private_key_hex" type="text" class="mono" required
                  autocorrect="off" autocapitalize="none" spellcheck="false"
-                 placeholder="64 hex characters (e.g. from browser wallet generator)" />
+                 placeholder="64 hex characters (e.g., from web explorer offline generator)" />
         </div>
         <div class="form-row">
           <div class="field">
@@ -744,6 +942,7 @@
           <div class="field">
             <label for="import-type">Address Format</label>
             <select id="import-type" name="type">
+              <option value="auto">Auto-detect funded format (Recommended)</option>
               <option value="segwit">Native SegWit (coin1q...)</option>
               <option value="taproot">Taproot (coin1p...)</option>
               <option value="legacy">Legacy P2PKH (C...)</option>
@@ -751,13 +950,13 @@
           </div>
         </div>
         <div class="dlg-actions">
-          <button type="submit" class="btn">Import Private Key</button>
+          <button id="btn-import-key-submit" type="submit" class="btn">Import Private Key</button>
         </div>
       </form>
     </div>
   </dialog>
 
-  <!-- MODAL 3: Vault Encryption / Unlock -->
+  <!-- MODAL 3: Vault Unlock / Encrypt -->
   <dialog id="dlg-vault" aria-labelledby="dlg-vault-title" closedby="any">
     <div class="dlg-body">
       <div class="dlg-head">
@@ -765,15 +964,21 @@
         <form method="dialog"><button type="submit" class="btn btn-sm">Close</button></form>
       </div>
       <p id="dlg-vault-desc" class="card-sub" style="margin: 0;"></p>
+      <div id="vault-error" class="inline-err" role="alert" hidden></div>
       <form id="vault-form" class="form-stack" method="POST">
         <div class="field">
           <label for="vault-pass">Vault Passphrase</label>
           <div class="password-wrap">
-            <input id="vault-pass" name="passphrase" type="password" minlength="8" required
+            <input id="vault-pass" name="passphrase" type="password" required
                    autocomplete="current-password" autofocus />
             <button id="btn-toggle-pass" type="button" class="btn btn-sm" aria-pressed="false" aria-label="Show passphrase">Show</button>
           </div>
-          <span class="hint">Encrypted locally with ChaCha20-Poly1305 + PBKDF2. Remember this passphrase — it cannot be recovered.</span>
+          <span id="vault-pass-hint" class="hint">Encrypted locally with ChaCha20-Poly1305 + PBKDF2.</span>
+        </div>
+        <div id="vault-confirm-wrap" class="field" hidden>
+          <label for="vault-pass-confirm">Confirm Passphrase</label>
+          <input id="vault-pass-confirm" name="passphrase_confirm" type="password" autocomplete="new-password" />
+          <span class="hint">Re-enter your passphrase so a typo cannot lock you out.</span>
         </div>
         <div class="dlg-actions">
           <button id="btn-vault-submit" type="submit" class="btn btn-primary">Confirm</button>
@@ -802,11 +1007,28 @@
         }
       });
 
-      let lastState = null;
-      let vaultMode = "encrypt"; // "encrypt" | "unlock"
-      let userEditedPayout = false;
+      // Theme persistence (OLED Dark default + Apple Light)
+      function applyTheme(t) {
+        document.documentElement.setAttribute("data-theme", t);
+        const btn = document.getElementById("btn-theme");
+        if (btn) btn.textContent = t === "dark" ? "Light" : "Dark";
+        try { localStorage.setItem("the_coin_miner_theme", t); } catch {}
+      }
+      try {
+        const savedTheme = localStorage.getItem("the_coin_miner_theme");
+        if (savedTheme === "light" || savedTheme === "dark") applyTheme(savedTheme);
+      } catch {}
+      document.getElementById("btn-theme").addEventListener("click", () => {
+        const cur = document.documentElement.getAttribute("data-theme") || "dark";
+        applyTheme(cur === "dark" ? "light" : "dark");
+      });
 
-      // Progressive light-dismiss fallback for <dialog closedby="any">
+      let lastState = null;
+      let vaultMode = "encrypt";
+      let userEditedPayout = false;
+      let activityFilter = "all";
+
+      // Light-dismiss fallback for <dialog closedby="any">
       if (!("closedBy" in HTMLDialogElement.prototype)) {
         const outside = (e, dlg) => {
           const r = dlg.getBoundingClientRect();
@@ -861,8 +1083,18 @@
 
       function formatTime(ts) {
         if (!ts) return "--:--:--";
+        return new Date(ts * 1000).toLocaleTimeString([], { hour12: false });
+      }
+
+      function formatDateTime(ts) {
+        if (!ts) return "Pending";
         const d = new Date(ts * 1000);
-        return d.toLocaleTimeString([], { hour12: false });
+        return d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+      }
+
+      function shortAddr(a) {
+        if (!a || a.length <= 22) return a || "";
+        return `${a.slice(0, 12)}...${a.slice(-8)}`;
       }
 
       async function copyText(text, label = "Copied to clipboard") {
@@ -878,6 +1110,7 @@
       const tabs = [
         ["tab-miner", "panel-miner"],
         ["tab-wallet", "panel-wallet"],
+        ["tab-activity", "panel-activity"],
         ["tab-send", "panel-send"],
         ["tab-blocks", "panel-blocks"],
       ];
@@ -899,27 +1132,47 @@
         document.getElementById("dlg-secret").showModal();
       }
 
+      function openImportModal() {
+        document.getElementById("import-error").hidden = true;
+        document.getElementById("dlg-import").showModal();
+      }
+
       function openVaultModal(mode) {
         vaultMode = mode;
         const passInput = document.getElementById("vault-pass");
+        const confirmWrap = document.getElementById("vault-confirm-wrap");
+        const confirmInput = document.getElementById("vault-pass-confirm");
+        const errBox = document.getElementById("vault-error");
+        errBox.hidden = true;
         passInput.value = "";
+        confirmInput.value = "";
         passInput.type = "password";
+        confirmInput.type = "password";
         const toggleBtn = document.getElementById("btn-toggle-pass");
         toggleBtn.setAttribute("aria-pressed", "false");
         toggleBtn.textContent = "Show";
 
         if (mode === "unlock") {
           document.getElementById("dlg-vault-title").textContent = "Unlock Encrypted Vault";
-          document.getElementById("dlg-vault-desc").textContent = "Enter your ChaCha20-Poly1305 passphrase to unlock your local wallets.";
+          document.getElementById("dlg-vault-desc").textContent = "Enter your ChaCha20-Poly1305 vault passphrase to log in and unlock your wallets.";
           document.getElementById("btn-vault-submit").textContent = "Unlock Vault";
+          document.getElementById("vault-pass-hint").textContent = "Your passphrase is verified locally in memory and never leaves this PC.";
+          passInput.removeAttribute("minlength");
           passInput.autocomplete = "current-password";
+          confirmWrap.hidden = true;
+          confirmInput.required = false;
         } else {
           document.getElementById("dlg-vault-title").textContent = "Encrypt Wallet Vault";
-          document.getElementById("dlg-vault-desc").textContent = "Choose a strong passphrase (8+ chars) to encrypt wallets.json on disk with ChaCha20-Poly1305.";
+          document.getElementById("dlg-vault-desc").textContent = "Protect wallets.json on disk with ChaCha20-Poly1305 + PBKDF2 (100,000 rounds).";
           document.getElementById("btn-vault-submit").textContent = "Encrypt Vault";
+          document.getElementById("vault-pass-hint").textContent = "Minimum 8 characters. Save this passphrase safely — it cannot be recovered.";
+          passInput.minLength = 8;
           passInput.autocomplete = "new-password";
+          confirmWrap.hidden = false;
+          confirmInput.required = true;
         }
         document.getElementById("dlg-vault").showModal();
+        passInput.focus();
       }
 
       function renderSparkline(history) {
@@ -927,7 +1180,7 @@
         const area = document.getElementById("spark-area");
         const rangeEl = document.getElementById("spark-range");
         if (!history || history.length < 2) {
-          line.setAttribute("d", "M 0 92 L 360 92");
+          line.setAttribute("d", "M 0 88 L 360 88");
           area.setAttribute("d", "");
           rangeEl.textContent = "0 H/s max";
           return;
@@ -935,17 +1188,86 @@
         const maxVal = Math.max(...history, 1);
         rangeEl.textContent = `${formatHashrate(maxVal)} max`;
         const w = 360;
-        const h = 92;
+        const h = 88;
         const step = w / (history.length - 1);
-        const pts = history.map((v, i) => {
-          const x = (i * step).toFixed(1);
-          const y = (h - (v / maxVal) * (h - 8) - 4).toFixed(1);
-          return [x, y];
-        });
+        const pts = history.map((v, i) => [
+          (i * step).toFixed(1),
+          (h - (v / maxVal) * (h - 8) - 4).toFixed(1),
+        ]);
         const dLine = pts.map(([x, y], i) => `${i === 0 ? "M" : "L"} ${x} ${y}`).join(" ");
-        const dArea = `${dLine} L ${w} ${h} L 0 ${h} Z`;
         line.setAttribute("d", dLine);
-        area.setAttribute("d", dArea);
+        area.setAttribute("d", `${dLine} L ${w} ${h} L 0 ${h} Z`);
+      }
+
+      function renderPortfolio(s) {
+        const p = s.portfolio || {};
+        const avail = Number(p.available_units || 0);
+        const immature = Number(p.immature_units || 0);
+        const pin = Number(p.pending_in_units || 0);
+        const pout = Number(p.pending_out_units || 0);
+
+        document.getElementById("bal-hero-avail").textContent = p.available_formatted || "0.00000000 COIN";
+        document.getElementById("bal-hero-sub").textContent =
+          `Confirmed: ${p.confirmed_formatted || "0.00000000 COIN"} · Projected after pending: ${p.projected_formatted || "0.00000000 COIN"}`;
+
+        document.getElementById("miner-portfolio-avail").textContent = p.available_formatted || "0.00000000 COIN";
+        document.getElementById("miner-bal-projected").textContent = `Projected: ${(p.projected_formatted || "0.00000000 COIN").replace(" COIN", "")}`;
+        document.getElementById("miner-portfolio-split").textContent =
+          `Confirmed: ${p.confirmed_formatted || "0.00000000 COIN"} · Maturing: ${p.immature_formatted || "0.00000000 COIN"}`;
+
+        const nextMat = document.getElementById("miner-maturity-next");
+        if (p.next_maturity_blocks != null && immature > 0) {
+          const blkWord = p.next_maturity_blocks === 1 ? "block" : "blocks";
+          nextMat.textContent = `Next unlock: +${p.next_maturity_amount_formatted} matures in ${p.next_maturity_blocks} ${blkWord}`;
+          nextMat.hidden = false;
+        } else {
+          nextMat.hidden = true;
+        }
+
+        // Stacked allocation bar
+        const denom = Math.max(avail + immature + pin + pout, 1);
+        document.getElementById("seg-avail").style.width = `${(avail / denom) * 100}%`;
+        document.getElementById("seg-immature").style.width = `${(immature / denom) * 100}%`;
+        document.getElementById("seg-pending-in").style.width = `${(pin / denom) * 100}%`;
+        document.getElementById("seg-pending-out").style.width = `${(pout / denom) * 100}%`;
+
+        document.getElementById("w-kpi-avail").textContent = p.available_formatted || "0.00000000 COIN";
+        const availUtxos = p.available_utxo_count ?? p.spendable_utxo_count ?? 0;
+        const pendOutUtxos = p.pending_out_utxo_count || 0;
+        document.getElementById("w-kpi-utxos-spend").textContent = pendOutUtxos > 0
+          ? `${availUtxos} available UTXO${availUtxos === 1 ? "" : "s"} (${pendOutUtxos} pending)`
+          : `${availUtxos} mature UTXO${availUtxos === 1 ? "" : "s"}`;
+        document.getElementById("w-kpi-immature").textContent = p.immature_formatted || "0.00000000 COIN";
+        if (p.next_maturity_blocks != null && immature > 0) {
+          const blkWord = p.next_maturity_blocks === 1 ? "block" : "blocks";
+          document.getElementById("w-kpi-maturity").textContent =
+            `${p.next_maturity_amount_formatted} unlocks in ${p.next_maturity_blocks} ${blkWord} (${s.coinbase_maturity} conf)`;
+        } else {
+          document.getElementById("w-kpi-maturity").textContent =
+            `Coinbase maturity: ${s.coinbase_maturity} confirmation${s.coinbase_maturity === 1 ? "" : "s"}`;
+        }
+        document.getElementById("w-kpi-pending-in").textContent = `+${p.pending_in_formatted || "0.00000000 COIN"}`;
+        document.getElementById("w-kpi-pending-out").textContent = `-${p.pending_out_formatted || "0.00000000 COIN"}`;
+        document.getElementById("w-kpi-projected").textContent = `Projected: ${p.projected_formatted || "0.00000000 COIN"}`;
+      }
+
+      function updateSendFromHint() {
+        const hint = document.getElementById("send-from-hint");
+        if (!lastState || !lastState.wallets) return;
+        const fromAddr = document.getElementById("send-from").value;
+        const w = lastState.wallets.find((x) => x.address === fromAddr);
+        if (!w) {
+          hint.textContent = "Select a wallet with mature balance.";
+          return;
+        }
+        let msg = `Available to send: ${w.available_formatted}`;
+        if (Number(w.pending_out_units || 0) > 0) {
+          msg += ` · Reserved in pending tx: ${w.pending_out_formatted}`;
+        }
+        if (Number(w.immature_units || 0) > 0) {
+          msg += ` · Maturing: ${w.immature_formatted}`;
+        }
+        hint.textContent = msg;
       }
 
       function renderWallets(state) {
@@ -967,7 +1289,7 @@
         if (!state.wallet_unlocked) {
           const p = document.createElement("p");
           p.className = "card-sub";
-          p.textContent = "Vault is locked. Click Unlock Vault above to access your addresses.";
+          p.textContent = "Vault is locked. Click Unlock Vault above to access your addresses and balances.";
           list.appendChild(p);
           return;
         }
@@ -975,34 +1297,35 @@
         if (!state.wallets || state.wallets.length === 0) {
           const p = document.createElement("p");
           p.className = "card-sub";
-          p.textContent = "No wallets yet. Click 'Create Wallet & Mining Address' above or generate an address on the right.";
+          p.textContent = "No wallets yet. Create a new address or click Log In / Import to recover your existing wallet.";
           list.appendChild(p);
           const emptyOpt = document.createElement("option");
           emptyOpt.value = "";
           emptyOpt.textContent = "No wallets available";
           sendSel.appendChild(emptyOpt);
+          updateSendFromHint();
           return;
         }
 
         const payoutInput = document.getElementById("miner-payout-input");
         if (!userEditedPayout && !payoutInput.value.trim() && state.wallets.length > 0) {
-          payoutInput.value = state.miner.payout_address || state.wallets[0].address;
+          let savedPayout = "";
+          try { savedPayout = localStorage.getItem("the_coin_miner_payout") || ""; } catch {}
+          const hasSaved = savedPayout && state.wallets.some((w) => w.address === savedPayout);
+          payoutInput.value = state.miner.payout_address || (hasSaved ? savedPayout : state.wallets[0].address);
         }
 
         for (const w of state.wallets) {
-          // Miner dropdown option
           const mOpt = document.createElement("option");
           mOpt.value = w.address;
-          mOpt.textContent = `${w.label} (${w.address.slice(0, 14)}... — ${w.total_formatted})`;
+          mOpt.textContent = `${w.label} (${w.address.slice(0, 14)}... — Avail: ${w.available_formatted})`;
           minerSel.appendChild(mOpt);
 
-          // Send dropdown option
           const sOpt = document.createElement("option");
           sOpt.value = w.address;
-          sOpt.textContent = `${w.label} — Spendable: ${w.spendable_formatted}`;
+          sOpt.textContent = `${w.label} — Available: ${w.available_formatted}`;
           sendSel.appendChild(sOpt);
 
-          // Wallet card
           const card = document.createElement("div");
           card.className = "wallet-card";
 
@@ -1028,13 +1351,21 @@
             meta.appendChild(pathTag);
           }
 
-          const balEl = document.createElement("div");
-          balEl.className = "mono";
-          balEl.style.fontWeight = "800";
-          balEl.textContent = w.total_formatted;
+          const balCol = document.createElement("div");
+          balCol.style.textAlign = "right";
+          const availEl = document.createElement("div");
+          availEl.className = "mono";
+          availEl.style.fontWeight = "800";
+          availEl.style.color = "var(--green)";
+          availEl.textContent = `${w.available_formatted} avail`;
+          const confEl = document.createElement("div");
+          confEl.className = "mono";
+          confEl.style.fontSize = "0.74rem";
+          confEl.style.color = "var(--soft)";
+          confEl.textContent = `Confirmed: ${w.confirmed_formatted}`;
+          balCol.append(availEl, confEl);
 
-          top.appendChild(meta);
-          top.appendChild(balEl);
+          top.append(meta, balCol);
           card.appendChild(top);
 
           const addrBox = document.createElement("div");
@@ -1046,19 +1377,30 @@
           copyBtn.className = "btn btn-sm";
           copyBtn.textContent = "Copy";
           copyBtn.addEventListener("click", () => copyText(w.address, "Address copied"));
-          addrBox.appendChild(addrSpan);
-          addrBox.appendChild(copyBtn);
+          addrBox.append(addrSpan, copyBtn);
           card.appendChild(addrBox);
+
+          const metrics = document.createElement("div");
+          metrics.className = "wallet-metrics mono";
+          const wAvailUtxos = w.available_utxo_count ?? w.spendable_utxo_count ?? 0;
+          const wPendUtxos = w.pending_out_utxo_count || 0;
+          const parts = [
+            wPendUtxos > 0
+              ? `${wAvailUtxos} available UTXO(s) (${wPendUtxos} pending)`
+              : `${wAvailUtxos} mature UTXO(s)`,
+          ];
+          if (Number(w.immature_units || 0) > 0) {
+            let im = `Maturing: ${w.immature_formatted}`;
+            if (w.next_maturity_blocks != null) im += ` (next in ${w.next_maturity_blocks} blk)`;
+            parts.push(im);
+          }
+          if (Number(w.pending_in_units || 0) > 0) parts.push(`Pending in: +${w.pending_in_formatted}`);
+          if (Number(w.pending_out_units || 0) > 0) parts.push(`Pending out: -${w.pending_out_formatted}`);
+          metrics.textContent = parts.join(" · ");
 
           const actions = document.createElement("div");
           actions.className = "wallet-actions";
-
-          const subBal = document.createElement("span");
-          subBal.className = "mono";
-          subBal.style.fontSize = "0.76rem";
-          subBal.style.color = "var(--soft)";
-          subBal.textContent = `Spendable: ${w.spendable_formatted} · Immature: ${w.immature_formatted} · ${w.utxo_count} UTXO(s)`;
-          actions.appendChild(subBal);
+          actions.appendChild(metrics);
 
           const btnGroup = document.createElement("div");
           btnGroup.style.display = "flex";
@@ -1072,6 +1414,7 @@
             document.getElementById("miner-payout-input").value = w.address;
             document.getElementById("miner-wallet-select").value = w.address;
             userEditedPayout = true;
+            try { localStorage.setItem("the_coin_miner_payout", w.address); } catch {}
             selectTab("tab-miner");
             toast(`Mining payout set to ${w.label}`, "ok");
           });
@@ -1093,8 +1436,7 @@
             }
           });
 
-          btnGroup.appendChild(mineBtn);
-          btnGroup.appendChild(expBtn);
+          btnGroup.append(mineBtn, expBtn);
           actions.appendChild(btnGroup);
           card.appendChild(actions);
 
@@ -1109,6 +1451,139 @@
         if (state.wallets.some((w) => w.address === prevSendSel)) {
           sendSel.value = prevSendSel;
         }
+        updateSendFromHint();
+      }
+
+      function renderActivity(state) {
+        const list = document.getElementById("activity-list");
+        const badge = document.getElementById("tab-activity-badge");
+        const all = state.activity || [];
+        const pendingCount = all.filter((a) => a.confirmations === 0).length;
+        if (pendingCount > 0) {
+          badge.textContent = `${pendingCount} pending`;
+          badge.hidden = false;
+        } else if (all.length > 0) {
+          badge.textContent = String(all.length);
+          badge.hidden = false;
+        } else {
+          badge.hidden = true;
+        }
+
+        const filtered = all.filter((a) => {
+          if (activityFilter === "payments") return a.kind !== "mined";
+          if (activityFilter === "mined") return a.kind === "mined";
+          if (activityFilter === "pending") return a.confirmations === 0;
+          return true;
+        });
+
+        list.textContent = "";
+        if (!state.wallet_unlocked) {
+          const p = document.createElement("p");
+          p.className = "card-sub";
+          p.textContent = "Unlock your vault to view transaction history.";
+          list.appendChild(p);
+          return;
+        }
+        if (filtered.length === 0) {
+          const p = document.createElement("p");
+          p.className = "card-sub";
+          p.textContent = "No matching transactions yet. Mined blocks, incoming payments, and sent transactions will appear here automatically.";
+          list.appendChild(p);
+          return;
+        }
+
+        for (const a of filtered) {
+          const row = document.createElement("div");
+          row.className = "act-item";
+
+          const left = document.createElement("div");
+          left.className = "act-left";
+
+          const head = document.createElement("div");
+          head.className = "act-head";
+
+          const kindPill = document.createElement("span");
+          const kindMap = {
+            mined: ["MINED", "pill-amber"],
+            received: ["RECEIVED", "pill-green"],
+            sent: ["SENT", "pill-red"],
+            moved: ["SELF TRANSFER", "pill-sky"],
+          };
+          const [kLabel, kCls] = kindMap[a.kind] || [String(a.kind).toUpperCase(), "pill"];
+          kindPill.className = `pill ${kCls}`;
+          kindPill.textContent = kLabel;
+          head.appendChild(kindPill);
+
+          const statusPill = document.createElement("span");
+          if (a.confirmations === 0) {
+            statusPill.className = "pill pill-sky";
+            statusPill.textContent = a.rbf ? "PENDING · 0 conf (RBF)" : "PENDING · 0 conf";
+          } else if (a.maturing_in != null) {
+            statusPill.className = "pill pill-amber";
+            statusPill.textContent = `Block #${a.height} · Matures in ${a.maturing_in} blk`;
+          } else {
+            statusPill.className = "pill";
+            statusPill.textContent = `Block #${a.height} · ${formatInt(a.confirmations)} conf`;
+          }
+          head.appendChild(statusPill);
+
+          const tsSpan = document.createElement("span");
+          tsSpan.style.fontSize = "0.75rem";
+          tsSpan.style.color = "var(--muted)";
+          tsSpan.textContent = formatDateTime(a.timestamp);
+          head.appendChild(tsSpan);
+          left.appendChild(head);
+
+          const sub = document.createElement("div");
+          sub.className = "act-sub mono";
+          const txSpan = document.createElement("span");
+          txSpan.textContent = `tx ${a.txid.slice(0, 14)}...`;
+          sub.appendChild(txSpan);
+
+          if (a.counterparty) {
+            const cp = document.createElement("span");
+            cp.textContent = `${a.kind === "sent" ? "To" : "From"} ${shortAddr(a.counterparty)}`;
+            sub.appendChild(cp);
+          }
+          if (a.fee_formatted) {
+            const feeEl = document.createElement("span");
+            feeEl.textContent = `Fee: ${a.fee_formatted}`;
+            sub.appendChild(feeEl);
+          }
+          if (a.memo) {
+            const memoEl = document.createElement("span");
+            memoEl.className = "tag tag-path";
+            memoEl.textContent = `Memo: ${a.memo}`;
+            sub.appendChild(memoEl);
+          }
+          const copyTxBtn = document.createElement("button");
+          copyTxBtn.type = "button";
+          copyTxBtn.className = "btn btn-sm";
+          copyTxBtn.style.minHeight = "24px";
+          copyTxBtn.style.padding = "2px 8px";
+          copyTxBtn.textContent = "Copy TXID";
+          copyTxBtn.addEventListener("click", () => copyText(a.txid, "TXID copied"));
+          sub.appendChild(copyTxBtn);
+          left.appendChild(sub);
+
+          const right = document.createElement("div");
+          right.className = "act-right";
+          const netEl = document.createElement("div");
+          netEl.className = `act-net mono ${a.net_units >= 0 ? "pos" : "neg"}`;
+          netEl.textContent = a.net_formatted;
+          right.appendChild(netEl);
+          if (a.wallet_address) {
+            const wa = document.createElement("span");
+            wa.className = "mono";
+            wa.style.fontSize = "0.72rem";
+            wa.style.color = "var(--muted)";
+            wa.textContent = shortAddr(a.wallet_address);
+            right.appendChild(wa);
+          }
+
+          row.append(left, right);
+          list.appendChild(row);
+        }
       }
 
       function renderBlocks(state) {
@@ -1119,7 +1594,6 @@
 
         for (const b of state.recent_blocks || []) {
           const tr = document.createElement("tr");
-
           const tdH = document.createElement("td");
           tdH.className = "mono";
           tdH.style.fontWeight = "800";
@@ -1136,7 +1610,7 @@
 
           const tdRew = document.createElement("td");
           tdRew.className = "mono";
-          tdRew.style.color = "#86efac";
+          tdRew.style.color = "var(--green)";
           tdRew.textContent = b.reward_formatted;
 
           const tdW = document.createElement("td");
@@ -1203,7 +1677,6 @@
           peerText.textContent = s.peer ? `Seed: ${s.peer}` : "Local Only";
         }
 
-        // Banners
         document.getElementById("locked-banner").hidden = s.wallet_unlocked;
         document.getElementById("onboarding-banner").hidden = !s.wallet_unlocked || (s.wallets && s.wallets.length > 0);
 
@@ -1218,8 +1691,9 @@
         document.getElementById("kpi-target").textContent = `Next: #${formatInt(m.running ? m.target_height : s.height + 1)}`;
         document.getElementById("kpi-diff").textContent = Number(s.difficulty || 1).toFixed(2);
         document.getElementById("kpi-subsidy").textContent = `Reward: ${s.subsidy_formatted}`;
+        document.getElementById("miner-payout-hint").textContent =
+          `Block rewards (currently ${s.subsidy_formatted}) mature after ${s.coinbase_maturity} confirmation${s.coinbase_maturity === 1 ? "" : "s"} on ${s.network}.`;
 
-        // Threads slider bounds
         const slider = document.getElementById("miner-threads");
         slider.max = String(m.max_threads || 16);
         if (!slider.dataset.touched) {
@@ -1227,7 +1701,6 @@
         }
         document.getElementById("miner-threads-val").textContent = `${slider.value} / ${m.max_threads} threads`;
 
-        // Miner running state
         const statusPill = document.getElementById("miner-status-pill");
         const startBtn = document.getElementById("btn-miner-start");
         const stopBtn = document.getElementById("btn-miner-stop");
@@ -1246,36 +1719,27 @@
           activeHint.textContent = "";
         }
 
-        // Portfolio KPIs
-        document.getElementById("miner-portfolio-total").textContent = s.portfolio.total_formatted;
-        document.getElementById("miner-portfolio-split").textContent =
-          `Spendable: ${s.portfolio.spendable_formatted} · Immature: ${s.portfolio.immature_formatted}`;
-        document.getElementById("w-kpi-total").textContent = s.portfolio.total_formatted;
-        document.getElementById("w-kpi-spendable").textContent = s.portfolio.spendable_formatted;
-        document.getElementById("w-kpi-immature").textContent = s.portfolio.immature_formatted;
-        document.getElementById("w-kpi-maturity").textContent =
-          `Needs ${s.coinbase_maturity} confirmation${s.coinbase_maturity === 1 ? "" : "s"}`;
-        document.getElementById("miner-payout-hint").textContent =
-          `Block rewards (currently ${s.subsidy_formatted}) mature after ${s.coinbase_maturity} confirmation${s.coinbase_maturity === 1 ? "" : "s"} on ${s.network}.`;
-
-        const secEl = document.getElementById("w-kpi-security");
+        // Vault security pills
+        const vaultPill = document.getElementById("w-vault-pill");
         if (!s.wallet_encrypted) {
-          secEl.textContent = "Unencrypted";
-          secEl.style.color = "var(--accent-hi)";
+          vaultPill.textContent = "Vault: Unencrypted";
+          vaultPill.className = "pill pill-amber";
         } else if (s.wallet_unlocked) {
-          secEl.textContent = "Encrypted (Unlocked)";
-          secEl.style.color = "#86efac";
+          vaultPill.textContent = "Vault: Encrypted (Unlocked)";
+          vaultPill.className = "pill pill-green";
         } else {
-          secEl.textContent = "Encrypted (Locked)";
-          secEl.style.color = "var(--red)";
+          vaultPill.textContent = "Vault: Locked";
+          vaultPill.className = "pill pill-red";
         }
-        document.getElementById("w-kpi-hd").textContent = s.hd_enabled
-          ? "BIP39 HD Seed: Active"
-          : "BIP39 HD Seed: Not initialized";
+        const hdPill = document.getElementById("w-hd-pill");
+        hdPill.textContent = s.hd_enabled ? "BIP39 HD: Active" : "BIP39 HD: Not Set";
+        hdPill.className = s.hd_enabled ? "pill pill-accent" : "pill";
         document.getElementById("btn-lock-vault").hidden = !(s.wallet_encrypted && s.wallet_unlocked);
 
+        renderPortfolio(s);
         renderSparkline(m.hashrate_history);
         renderWallets(s);
+        renderActivity(s);
         renderBlocks(s);
         renderLogs(m.logs || []);
       }
@@ -1296,12 +1760,23 @@
         }
       }
 
+      // Activity filter buttons
+      for (const btn of document.querySelectorAll(".filter-row button")) {
+        btn.addEventListener("click", () => {
+          activityFilter = btn.dataset.filter;
+          for (const b of document.querySelectorAll(".filter-row button")) {
+            b.classList.toggle("btn-pill-active", b === btn);
+          }
+          if (lastState) renderActivity(lastState);
+        });
+      }
+
+      // Topbar controls
       document.getElementById("btn-quit").addEventListener("click", async () => {
         try { await api("/api/quit", "POST"); } catch {}
         window.close();
       });
 
-      // Event listeners
       document.getElementById("btn-sync").addEventListener("click", async () => {
         const btn = document.getElementById("btn-sync");
         btn.disabled = true;
@@ -1319,12 +1794,13 @@
       document.getElementById("btn-open-dir").addEventListener("click", async () => {
         try {
           await api("/api/open-data-dir", "POST");
-          toast("Opened local data folder in Explorer", "ok");
+          toast("Opened local data folder", "ok");
         } catch (err) {
           toast(err.message, "err");
         }
       });
 
+      // Onboarding & Login
       document.getElementById("btn-quick-setup").addEventListener("click", async () => {
         try {
           const res = await api("/api/wallets/quick-setup", "POST");
@@ -1342,14 +1818,20 @@
         }
       });
 
+      document.getElementById("btn-onboarding-login").addEventListener("click", openImportModal);
+      document.getElementById("btn-open-import").addEventListener("click", openImportModal);
+
+      // Miner controls
       document.getElementById("miner-wallet-select").addEventListener("change", (e) => {
         if (e.target.value !== "__custom__") {
           document.getElementById("miner-payout-input").value = e.target.value;
           userEditedPayout = true;
+          try { localStorage.setItem("the_coin_miner_payout", e.target.value); } catch {}
         }
       });
-      document.getElementById("miner-payout-input").addEventListener("input", () => {
+      document.getElementById("miner-payout-input").addEventListener("input", (e) => {
         userEditedPayout = true;
+        try { localStorage.setItem("the_coin_miner_payout", e.target.value.trim()); } catch {}
       });
 
       const threadSlider = document.getElementById("miner-threads");
@@ -1408,6 +1890,7 @@
         }
       });
 
+      // Wallet creation & backup
       document.getElementById("new-wallet-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         const fd = new FormData(e.target);
@@ -1451,26 +1934,37 @@
         copyText(document.getElementById("dlg-secret-value").textContent, "Secret copied to clipboard");
       });
 
-      document.getElementById("btn-open-import").addEventListener("click", () => {
-        document.getElementById("dlg-import").showModal();
-      });
-
+      // Log In / Restore & Import
       document.getElementById("restore-hd-form").addEventListener("submit", async (e) => {
         e.preventDefault();
+        const errBox = document.getElementById("import-error");
+        const btn = document.getElementById("btn-restore-submit");
+        errBox.hidden = true;
+        btn.disabled = true;
         const mnemonic = document.getElementById("restore-mnemonic").value.trim();
         try {
-          await api("/api/wallets/init-hd", "POST", { mnemonic });
+          const res = await api("/api/wallets/init-hd", "POST", { mnemonic });
           e.target.reset();
           document.getElementById("dlg-import").close();
-          toast("BIP39 HD seed restored and primary address derived!", "ok");
+          toast(
+            `Logged in! Recovered ${res.discovered_count || 0} active address(es) (${res.total_wallets || 1} wallet ready).`,
+            "ok"
+          );
           await poll();
         } catch (err) {
-          toast(err.message, "err");
+          errBox.textContent = err.message;
+          errBox.hidden = false;
+        } finally {
+          btn.disabled = false;
         }
       });
 
       document.getElementById("import-key-form").addEventListener("submit", async (e) => {
         e.preventDefault();
+        const errBox = document.getElementById("import-error");
+        const btn = document.getElementById("btn-import-key-submit");
+        errBox.hidden = true;
+        btn.disabled = true;
         const fd = new FormData(e.target);
         try {
           const res = await api("/api/wallets/import", "POST", {
@@ -1480,20 +1974,24 @@
           });
           e.target.reset();
           document.getElementById("dlg-import").close();
-          toast(`Imported wallet: ${res.address.slice(0, 16)}...`, "ok");
+          toast(`Imported ${res.imported_count || 1} wallet(s): ${res.address.slice(0, 16)}...`, "ok");
           await poll();
         } catch (err) {
-          toast(err.message, "err");
+          errBox.textContent = err.message;
+          errBox.hidden = false;
+        } finally {
+          btn.disabled = false;
         }
       });
 
+      // Vault Unlock / Encrypt / Lock
       document.getElementById("btn-open-encrypt").addEventListener("click", () => openVaultModal("encrypt"));
       document.getElementById("btn-banner-unlock").addEventListener("click", () => openVaultModal("unlock"));
 
       document.getElementById("btn-lock-vault").addEventListener("click", async () => {
         try {
           await api("/api/wallets/lock", "POST");
-          toast("Vault locked", "ok");
+          toast("Vault locked — passphrase cleared from memory", "ok");
           await poll();
         } catch (err) {
           toast(err.message, "err");
@@ -1502,62 +2000,144 @@
 
       document.getElementById("btn-toggle-pass").addEventListener("click", (e) => {
         const inp = document.getElementById("vault-pass");
+        const conf = document.getElementById("vault-pass-confirm");
         const showing = inp.type === "text";
         inp.type = showing ? "password" : "text";
+        conf.type = showing ? "password" : "text";
         e.currentTarget.setAttribute("aria-pressed", showing ? "false" : "true");
         e.currentTarget.textContent = showing ? "Show" : "Hide";
       });
 
       document.getElementById("vault-form").addEventListener("submit", async (e) => {
         e.preventDefault();
-        const passphrase = document.getElementById("vault-pass").value;
+        const errBox = document.getElementById("vault-error");
+        const btn = document.getElementById("btn-vault-submit");
+        const passInput = document.getElementById("vault-pass");
+        const confInput = document.getElementById("vault-pass-confirm");
+        errBox.hidden = true;
+
+        const passphrase = passInput.value;
+        if (vaultMode === "encrypt") {
+          if (passphrase.length < 8) {
+            errBox.textContent = "Passphrase must be at least 8 characters.";
+            errBox.hidden = false;
+            passInput.focus();
+            return;
+          }
+          if (passphrase !== confInput.value) {
+            errBox.textContent = "Passphrases do not match — please re-enter both fields.";
+            errBox.hidden = false;
+            confInput.focus();
+            confInput.select();
+            return;
+          }
+        }
+
+        btn.disabled = true;
         try {
           if (vaultMode === "unlock") {
-            await api("/api/wallets/unlock", "POST", { passphrase });
-            toast("Vault unlocked!", "ok");
+            const res = await api("/api/wallets/unlock", "POST", { passphrase });
+            toast(`Vault unlocked (${res.wallet_count ?? 0} wallet(s) ready)!`, "ok");
           } else {
             await api("/api/wallets/encrypt", "POST", { passphrase });
             toast("Vault encrypted with ChaCha20-Poly1305!", "ok");
           }
+          passInput.value = "";
+          confInput.value = "";
           document.getElementById("dlg-vault").close();
           await poll();
         } catch (err) {
-          toast(err.message, "err");
+          errBox.textContent = err.message;
+          errBox.hidden = false;
+          passInput.focus();
+          passInput.select();
+        } finally {
+          btn.disabled = false;
         }
       });
 
-      document.getElementById("btn-send-max").addEventListener("click", () => {
-        if (!lastState || !lastState.wallets) return;
-        const fromAddr = document.getElementById("send-from").value;
-        const w = lastState.wallets.find((x) => x.address === fromAddr);
-        if (!w) return;
-        const feeVal = parseFloat(document.getElementById("send-fee").value || "0.001") || 0;
-        const spendableCoin = w.spendable_units / 100_000_000;
-        const maxSend = Math.max(0, spendableCoin - feeVal);
-        document.getElementById("send-amount").value = maxSend.toFixed(8).replace(/\.?0+$/, "") || "0";
+      // Send COIN controls
+      document.getElementById("send-from").addEventListener("change", () => {
+        document.getElementById("send-result").hidden = true;
+        updateSendFromHint();
+      });
+
+      const sweepChk = document.getElementById("send-sweep");
+      const amtInput = document.getElementById("send-amount");
+      sweepChk.addEventListener("change", () => {
+        document.getElementById("send-result").hidden = true;
+        amtInput.disabled = sweepChk.checked;
+        if (sweepChk.checked) {
+          amtInput.value = "";
+          amtInput.placeholder = "Sweeping 100% of available UTXOs";
+        } else {
+          amtInput.placeholder = "10.0";
+        }
+      });
+
+      for (const r of document.querySelectorAll('input[name="fee_preset"]')) {
+        r.addEventListener("change", () => {
+          document.getElementById("send-fixed-fee-wrap").hidden = r.value !== "fixed";
+        });
+      }
+
+      function buildSendPayload() {
+        const preset = document.querySelector('input[name="fee_preset"]:checked')?.value || "20";
+        const isFixed = preset === "fixed" && !sweepChk.checked;
+        return {
+          from: document.getElementById("send-from").value,
+          to: document.getElementById("send-to").value.trim(),
+          amount: amtInput.value.trim(),
+          fee: document.getElementById("send-fee").value.trim() || "0.001",
+          fee_mode: isFixed ? "fixed" : "rate",
+          fee_rate: isFixed ? 20 : Number(preset) || 20,
+          sweep: sweepChk.checked,
+          rbf: document.getElementById("send-rbf").checked,
+          memo: document.getElementById("send-memo").value.trim() || null,
+        };
+      }
+
+      document.getElementById("btn-send-preview").addEventListener("click", async () => {
+        const errBox = document.getElementById("send-error");
+        errBox.hidden = true;
+        document.getElementById("send-result").hidden = true;
+        try {
+          const pv = await api("/api/send/preview", "POST", buildSendPayload());
+          document.getElementById("pv-sent").textContent = pv.sent_formatted;
+          document.getElementById("pv-fee").textContent = pv.fee_formatted;
+          document.getElementById("pv-rate").textContent = `${pv.fee_rate} sat/vB`;
+          document.getElementById("pv-size").textContent = `${pv.vsize} vB · ${pv.inputs_count} input(s)`;
+          document.getElementById("pv-change").textContent = pv.change_units > 0 ? pv.change_formatted : "None (exact / sweep)";
+          document.getElementById("pv-total").textContent = pv.total_spend_formatted;
+          document.getElementById("send-preview-empty").hidden = true;
+          document.getElementById("send-preview-box").hidden = false;
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.hidden = false;
+        }
       });
 
       document.getElementById("send-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         const btn = document.getElementById("btn-send-submit");
+        const errBox = document.getElementById("send-error");
         const outBox = document.getElementById("send-result");
         btn.disabled = true;
+        errBox.hidden = true;
         outBox.hidden = true;
         try {
-          const res = await api("/api/send", "POST", {
-            from: document.getElementById("send-from").value,
-            to: document.getElementById("send-to").value.trim(),
-            amount: document.getElementById("send-amount").value.trim(),
-            fee: document.getElementById("send-fee").value.trim(),
-            rbf: document.getElementById("send-rbf").checked,
-            memo: document.getElementById("send-memo").value.trim() || null,
-          });
-          outBox.textContent = `Broadcasted!\nTXID: ${res.txid}\nVirtual Size: ${res.vsize} vB\nPeer Ack: ${res.peer_ack || "saved locally"}`;
+          const res = await api("/api/send", "POST", buildSendPayload());
+          const ackLine = res.peer_ack
+            ? `${res.peer_accepted ? "Accepted by peer" : "Peer warning"}: ${res.peer_ack}`
+            : "Queued in local mempool";
+          outBox.textContent =
+            `Broadcasted!\nTXID: ${res.txid}\nSent: ${res.sent_formatted} · Fee: ${res.fee_formatted} (${res.vsize} vB)\n${ackLine}`;
           outBox.hidden = false;
-          toast("Transaction signed & broadcast!", "ok");
+          toast(res.peer_accepted ? "Transaction signed & accepted by network!" : "Signed locally (check peer warning)", res.peer_accepted ? "ok" : "err");
           await poll();
         } catch (err) {
-          toast(err.message, "err");
+          errBox.textContent = err.message;
+          errBox.hidden = false;
         } finally {
           btn.disabled = false;
         }
@@ -1566,25 +2146,6 @@
       poll();
       setInterval(poll, 1000);
     })();
-  </script>
-
-  <script>
-    (function(){
-      const saved = localStorage.getItem('coin_miner_theme');
-      const prefersLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
-      const t = saved || (prefersLight ? 'light' : 'dark');
-      document.documentElement.setAttribute('data-theme', t);
-      const b = document.getElementById('miner-theme-btn');
-      if (b) b.textContent = t === 'dark' ? 'Light' : 'Dark';
-    })();
-    function toggleMinerTheme() {
-      const cur = document.documentElement.getAttribute('data-theme') || 'dark';
-      const next = cur === 'dark' ? 'light' : 'dark';
-      document.documentElement.setAttribute('data-theme', next);
-      localStorage.setItem('coin_miner_theme', next);
-      const b = document.getElementById('miner-theme-btn');
-      if (b) b.textContent = next === 'dark' ? 'Light' : 'Dark';
-    }
   </script>
 </body>
 </html>

@@ -252,6 +252,64 @@ impl Blockchain {
         Ok(tx)
     }
 
+    /// Create, sign, validate, and queue a payment whose fee is calculated from `fee_rate` (sat/vB).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_and_queue_tx_with_fee_rate(
+        &mut self,
+        sender: &Wallet,
+        recipient_address: &str,
+        amount: u64,
+        fee_rate: u64,
+        rbf: bool,
+        lock_time: u64,
+        op_return_memo: Option<Vec<u8>>,
+    ) -> Result<Transaction, ChainError> {
+        let spent = self.mempool.spent_outpoints();
+        let next_height = self.height() + 1;
+        let tx = self.utxo_set.create_signed_transaction_with_fee_rate(
+            sender,
+            recipient_address,
+            amount,
+            fee_rate,
+            rbf,
+            lock_time,
+            op_return_memo,
+            &spent,
+            next_height,
+            self.network,
+        )?;
+        self.add_to_mempool(tx.clone())?;
+        Ok(tx)
+    }
+
+    /// "Send max": sweep all mature, unreserved UTXOs of `sender` to `recipient_address` at `fee_rate` (sat/vB).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_and_queue_sweep_tx(
+        &mut self,
+        sender: &Wallet,
+        recipient_address: &str,
+        fee_rate: u64,
+        rbf: bool,
+        lock_time: u64,
+        op_return_memo: Option<Vec<u8>>,
+    ) -> Result<Transaction, ChainError> {
+        let spent = self.mempool.spent_outpoints();
+        let next_height = self.height() + 1;
+        let tx = self.utxo_set.create_sweep_transaction(
+            sender,
+            recipient_address,
+            fee_rate,
+            rbf,
+            lock_time,
+            op_return_memo,
+            &spent,
+            next_height,
+            self.network,
+        )?;
+        self.add_to_mempool(tx.clone())?;
+        Ok(tx)
+    }
+
     /// Mine a new block containing fee-rate-prioritized mempool transactions, BIP141 witness commitment,
     /// and coinbase reward (subsidy + fees).
     pub fn mine_block(&mut self, miner_address: &str) -> Result<(Block, u64), ChainError> {

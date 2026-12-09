@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use the_coin::balance::{
+    discover_hd_wallets, sum_balances, wallet_activity, wallet_balances, BalanceBreakdown,
+};
 use the_coin::block::Block;
 use the_coin::blockchain::Blockchain;
 use the_coin::constants::{block_subsidy, format_coins, parse_coins, Network, MAX_SUPPLY};
@@ -23,9 +26,13 @@ use the_coin::desktop::{
     query_token_matches, read_http_request,
 };
 use the_coin::difficulty::difficulty_ratio;
-use the_coin::network::{broadcast_tx, sync_from_peer};
+use the_coin::network::{
+    absorb_transactions, broadcast_tx, fetch_peer_mempool, sync_from_peer,
+};
 use the_coin::script::Script;
 use the_coin::storage::Storage;
+use the_coin::utxo::MAX_MEMO_BYTES;
+use the_coin::wallet::{Wallet, WalletStore};
 
 use miner::{run_miner_loop, MinerState};
 
@@ -68,10 +75,42 @@ struct AppContext {
     peer_connected: Arc<AtomicBool>,
     auth_token: String,
     passphrase: Mutex<Option<String>>,
+    /// In-memory cache of the unlocked WalletStore so 1-second UI polls never re-run 100k PBKDF2 rounds.
+    cached_wallets: Mutex<Option<WalletStore>>,
     miner: Arc<MinerState>,
     shutdown: Arc<AtomicBool>,
     last_ui_activity_ms: Arc<AtomicU64>,
     closing_since_ms: Arc<AtomicU64>,
+}
+
+impl AppContext {
+    fn get_unlocked_wallets(&self) -> Result<WalletStore, String> {
+        if let Some(ref cached) = *self.cached_wallets.lock().unwrap() {
+            return Ok(cached.clone());
+        }
+        let pass = self.passphrase.lock().unwrap().clone();
+        let store = self
+            .storage
+            .load_wallets(pass.as_deref())
+            .map_err(|e| e.to_string())?;
+        *self.cached_wallets.lock().unwrap() = Some(store.clone());
+        Ok(store)
+    }
+
+    fn save_wallets(&self, store: &WalletStore, new_pass: Option<&str>) -> Result<(), String> {
+        let active_pass = match new_pass {
+            Some(p) => Some(p.to_string()),
+            None => self.passphrase.lock().unwrap().clone(),
+        };
+        self.storage
+            .save_wallets(store, active_pass.as_deref())
+            .map_err(|e| e.to_string())?;
+        *self.cached_wallets.lock().unwrap() = Some(store.clone());
+        if let Some(p) = new_pass {
+            *self.passphrase.lock().unwrap() = Some(p.to_string());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -98,8 +137,11 @@ fn default_segwit() -> String {
 struct ImportKeyReq {
     private_key_hex: String,
     name: Option<String>,
-    #[serde(default = "default_segwit")]
+    #[serde(default = "default_auto")]
     r#type: String,
+}
+fn default_auto() -> String {
+    "auto".into()
 }
 
 #[derive(Deserialize)]
@@ -127,15 +169,31 @@ struct ThreadsReq {
 struct SendReq {
     from: String,
     to: String,
+    #[serde(default)]
     amount: String,
     #[serde(default = "default_fee")]
     fee: String,
+    /// `"rate"` (sat/vB via `fee_rate`) or `"fixed"` (explicit COIN via `fee`).
+    #[serde(default = "default_fee_mode")]
+    fee_mode: String,
+    /// Fee rate in base units per vbyte (sat/vB) when `fee_mode == "rate"` or `sweep == true`.
+    #[serde(default = "default_fee_rate")]
+    fee_rate: u64,
+    /// If true, sweeps 100% of mature unreserved UTXOs from `from` to `to`.
+    #[serde(default)]
+    sweep: bool,
     #[serde(default = "default_true")]
     rbf: bool,
     memo: Option<String>,
 }
 fn default_fee() -> String {
     "0.001".into()
+}
+fn default_fee_mode() -> String {
+    "rate".into()
+}
+fn default_fee_rate() -> u64 {
+    20
 }
 fn default_true() -> bool {
     true
@@ -158,6 +216,48 @@ fn default_data_dir(network: Network) -> PathBuf {
     } else {
         PathBuf::from(".the-coin-miner").join(net_folder)
     }
+}
+
+/// Non-blocking sync of both chain blocks and peer mempool transactions.
+/// Returns `(chain_updated, mempool_added, new_height)`.
+fn sync_chain_and_mempool(ctx: &AppContext) -> Result<(bool, usize, u64), String> {
+    let Some(ref peer) = ctx.peer else {
+        return Err("No seed peer configured".into());
+    };
+    let mut working_copy = ctx.chain.lock().unwrap().clone();
+    let updated = match sync_from_peer(peer, &mut working_copy) {
+        Ok(u) => {
+            ctx.peer_connected.store(true, Ordering::Relaxed);
+            u
+        }
+        Err(e) => {
+            ctx.peer_connected.store(false, Ordering::Relaxed);
+            return Err(e);
+        }
+    };
+
+    let mempool_txs = fetch_peer_mempool(peer, ctx.network).unwrap_or_default();
+    let mut mempool_added = 0usize;
+    let final_height = {
+        let mut guard = ctx.chain.lock().unwrap();
+        let mut dirty = false;
+        if updated && working_copy.total_chainwork() > guard.total_chainwork() {
+            *guard = working_copy;
+            dirty = true;
+        }
+        if !mempool_txs.is_empty() {
+            mempool_added = absorb_transactions(&mut guard, mempool_txs);
+            if mempool_added > 0 {
+                dirty = true;
+            }
+        }
+        if dirty {
+            let _ = ctx.storage.save_chain(&guard);
+        }
+        guard.height()
+    };
+
+    Ok((updated, mempool_added, final_height))
 }
 
 fn main() {
@@ -183,6 +283,12 @@ fn main() {
         c
     };
 
+    let initial_wallets = if !storage.is_wallet_encrypted() {
+        storage.load_wallets(None).ok()
+    } else {
+        None
+    };
+
     let peer = cli.peer.or_else(|| {
         network
             .params()
@@ -203,6 +309,7 @@ fn main() {
         peer_connected: Arc::new(AtomicBool::new(false)),
         auth_token: auth_token.clone(),
         passphrase: Mutex::new(None),
+        cached_wallets: Mutex::new(initial_wallets),
         miner: Arc::new(MinerState::new()),
         shutdown: Arc::new(AtomicBool::new(false)),
         last_ui_activity_ms: Arc::new(AtomicU64::new(0)),
@@ -225,31 +332,29 @@ fn main() {
                 ctx_sync
                     .miner
                     .log("sync", format!("Connecting to seed peer {p}..."));
-                let mut working_copy = ctx_sync.chain.lock().unwrap().clone();
-                match sync_from_peer(p, &mut working_copy) {
-                    Ok(true) => {
-                        ctx_sync.peer_connected.store(true, Ordering::Relaxed);
-                        let new_h = working_copy.height();
-                        {
-                            let mut guard = ctx_sync.chain.lock().unwrap();
-                            if working_copy.total_chainwork() > guard.total_chainwork() {
-                                *guard = working_copy;
-                                let _ = ctx_sync.storage.save_chain(&guard);
-                            }
-                        }
+                match sync_chain_and_mempool(&ctx_sync) {
+                    Ok((true, mp, h)) => {
+                        let extra = if mp > 0 {
+                            format!(" (+{mp} pending tx)")
+                        } else {
+                            String::new()
+                        };
                         ctx_sync
                             .miner
-                            .log("sync", format!("Synced with {p} -> height #{new_h}"));
+                            .log("sync", format!("Synced with {p} -> height #{h}{extra}"));
                     }
-                    Ok(false) => {
-                        ctx_sync.peer_connected.store(true, Ordering::Relaxed);
-                        let cur_h = ctx_sync.chain.lock().unwrap().height();
-                        ctx_sync
-                            .miner
-                            .log("sync", format!("Up to date with {p} at height #{cur_h}"));
+                    Ok((false, mp, h)) => {
+                        let extra = if mp > 0 {
+                            format!(" (+{mp} pending tx)")
+                        } else {
+                            String::new()
+                        };
+                        ctx_sync.miner.log(
+                            "sync",
+                            format!("Up to date with {p} at height #{h}{extra}"),
+                        );
                     }
                     Err(e) => {
-                        ctx_sync.peer_connected.store(false, Ordering::Relaxed);
                         ctx_sync
                             .miner
                             .log("warn", format!("Seed peer {p} unreachable: {e}"));
@@ -271,7 +376,6 @@ fn main() {
     println!("UI URL: {launch_url}");
     println!("Data dir: {}", data_dir.display());
 
-    // Start local HTTP server on background thread.
     let server_ctx = Arc::clone(&ctx);
     let server_handle = thread::spawn(move || {
         let _ = listener.set_nonblocking(true);
@@ -292,9 +396,6 @@ fn main() {
         }
     });
 
-    // Launch standalone desktop app window unless --headless was requested.
-    // Lifecycle is tracked via UI heartbeat + pagehide beacon (never launcher PID,
-    // which exits early when Edge/Chrome Startup Boost hands off to an existing process).
     if !cli.headless {
         launch_native_window(&launch_url, &data_dir, 1320, 860);
         while !ctx.shutdown.load(Ordering::Relaxed) {
@@ -324,6 +425,104 @@ fn main() {
     let _ = server_handle.join();
 }
 
+fn validate_and_parse_memo(memo: Option<String>) -> Result<Option<Vec<u8>>, String> {
+    let Some(m) = memo else { return Ok(None) };
+    let trimmed = m.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let bytes = trimmed.as_bytes().to_vec();
+    if bytes.len() > MAX_MEMO_BYTES {
+        return Err(format!(
+            "Memo exceeds {MAX_MEMO_BYTES} bytes ({} bytes given)",
+            bytes.len()
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+fn build_tx_for_request(
+    chain: &Blockchain,
+    sender: &Wallet,
+    recipient: &str,
+    req: &SendReq,
+    memo: Option<Vec<u8>>,
+) -> Result<(the_coin::transaction::Transaction, u64, u64, u64), String> {
+    let spent = chain.mempool.spent_outpoints();
+    let next_height = chain.height() + 1;
+    let fee_rate = req.fee_rate.max(1);
+
+    let tx = if req.sweep {
+        chain
+            .utxo_set
+            .create_sweep_transaction(
+                sender,
+                recipient,
+                fee_rate,
+                req.rbf,
+                0,
+                memo,
+                &spent,
+                next_height,
+                chain.network,
+            )
+            .map_err(|e| e.to_string())?
+    } else {
+        let amount_units = parse_coins(&req.amount)?;
+        if amount_units == 0 {
+            return Err("Amount must be greater than 0".into());
+        }
+        if req.fee_mode.eq_ignore_ascii_case("fixed") {
+            let fee_units = parse_coins(&req.fee)?;
+            chain
+                .utxo_set
+                .create_signed_transaction(
+                    sender,
+                    recipient,
+                    amount_units,
+                    fee_units,
+                    req.rbf,
+                    0,
+                    memo,
+                    &spent,
+                    next_height,
+                    chain.network,
+                )
+                .map_err(|e| e.to_string())?
+        } else {
+            chain
+                .utxo_set
+                .create_signed_transaction_with_fee_rate(
+                    sender,
+                    recipient,
+                    amount_units,
+                    fee_rate,
+                    req.rbf,
+                    0,
+                    memo,
+                    &spent,
+                    next_height,
+                    chain.network,
+                )
+                .map_err(|e| e.to_string())?
+        }
+    };
+
+    let fee_units = chain
+        .utxo_set
+        .validate_transaction(&tx, next_height, chain.network)
+        .map_err(|e| e.to_string())?;
+    let sent_units = tx.outputs.first().map(|o| o.value).unwrap_or(0);
+    let change_units: u64 = tx
+        .outputs
+        .iter()
+        .skip(1)
+        .filter(|o| !o.script_pubkey.is_op_return())
+        .map(|o| o.value)
+        .sum();
+    Ok((tx, sent_units, fee_units, change_units))
+}
+
 fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
     let Some(req) = read_http_request(stream) else {
         return;
@@ -342,9 +541,8 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
     }
 
     let header_authed = is_bearer_authorized(&headers, &ctx.auth_token);
-    let bye_authed = method == "POST"
-        && path == "/api/bye"
-        && query_token_matches(query.as_deref(), &ctx.auth_token);
+    let bye_authed =
+        method == "POST" && path == "/api/bye" && query_token_matches(query.as_deref(), &ctx.auth_token);
 
     if !header_authed && !bye_authed {
         send_json(
@@ -366,99 +564,83 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/api/state") => send_json(stream, "200 OK", &build_state(ctx)),
-        ("POST", "/api/sync") => {
-            let Some(ref peer) = ctx.peer else {
+        ("POST", "/api/sync") => match sync_chain_and_mempool(ctx) {
+            Ok((updated, mempool_added, height)) => {
+                let msg = match (updated, mempool_added > 0) {
+                    (true, true) => format!(
+                        "Synced to height #{height} and pulled {mempool_added} pending tx(s)"
+                    ),
+                    (true, false) => format!("Synced new blocks -> height #{height}"),
+                    (false, true) => format!(
+                        "Up to date at height #{height} (+{mempool_added} pending tx)"
+                    ),
+                    (false, false) => format!("Already up to date at height #{height}"),
+                };
+                ctx.miner.log("sync", msg.clone());
                 send_json(
                     stream,
-                    "400 Bad Request",
-                    &json!({ "error": "No seed peer configured" }),
+                    "200 OK",
+                    &json!({
+                        "updated": updated,
+                        "mempool_added": mempool_added,
+                        "height": height,
+                        "message": msg
+                    }),
                 );
-                return;
-            };
-            let mut working_copy = ctx.chain.lock().unwrap().clone();
-            match sync_from_peer(peer, &mut working_copy) {
-                Ok(updated) => {
-                    ctx.peer_connected.store(true, Ordering::Relaxed);
-                    let final_height = if updated {
-                        let mut guard = ctx.chain.lock().unwrap();
-                        if working_copy.total_chainwork() > guard.total_chainwork() {
-                            *guard = working_copy;
-                            let _ = ctx.storage.save_chain(&guard);
-                        }
-                        guard.height()
-                    } else {
-                        ctx.chain.lock().unwrap().height()
-                    };
-                    let msg = if updated {
-                        format!("Synced new blocks from {peer} -> height #{final_height}")
-                    } else {
-                        format!("Already up to date at height #{final_height}")
-                    };
-                    ctx.miner.log("sync", msg.clone());
-                    send_json(
-                        stream,
-                        "200 OK",
-                        &json!({ "updated": updated, "height": final_height, "message": msg }),
-                    );
-                }
-                Err(e) => {
-                    ctx.peer_connected.store(false, Ordering::Relaxed);
-                    ctx.miner.log("warn", format!("Sync failed: {e}"));
-                    send_json(stream, "502 Bad Gateway", &json!({ "error": e }));
-                }
             }
-        }
-        ("POST", "/api/wallets/quick-setup") => {
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            match ctx.storage.load_wallets(pass.as_deref()) {
-                Ok(mut store) => {
-                    let (mnemonic, created_hd) = if let Some(ref existing) = store.hd_mnemonic {
-                        (existing.clone(), false)
-                    } else {
-                        match store.init_hd_seed(None, 12) {
-                            Ok(phrase) => (phrase, true),
-                            Err(e) => {
-                                send_json(
-                                    stream,
-                                    "500 Internal Server Error",
-                                    &json!({ "error": e.to_string() }),
-                                );
-                                return;
-                            }
+            Err(e) => {
+                ctx.miner.log("warn", format!("Sync failed: {e}"));
+                send_json(stream, "502 Bad Gateway", &json!({ "error": e }));
+            }
+        },
+        ("POST", "/api/wallets/quick-setup") => match ctx.get_unlocked_wallets() {
+            Ok(mut store) => {
+                let (mnemonic, created_hd) = if let Some(ref existing) = store.hd_mnemonic {
+                    (existing.clone(), false)
+                } else {
+                    match store.init_hd_seed(None, 12) {
+                        Ok(phrase) => (phrase, true),
+                        Err(e) => {
+                            send_json(
+                                stream,
+                                "500 Internal Server Error",
+                                &json!({ "error": e.to_string() }),
+                            );
+                            return;
                         }
-                    };
-                    let w = store.create_wallet(
-                        Some("Main Miner".into()),
-                        AddressType::Segwit,
-                        ctx.network,
-                    );
-                    if let Err(e) = ctx.storage.save_wallets(&store, pass.as_deref()) {
-                        send_json(
-                            stream,
-                            "500 Internal Server Error",
-                            &json!({ "error": e.to_string() }),
-                        );
-                        return;
                     }
-                    ctx.miner.log(
-                        "info",
-                        format!("Created HD wallet & SegWit mining address {}", w.address),
-                    );
+                };
+                let w = store.create_wallet(
+                    Some("Main Miner".into()),
+                    AddressType::Segwit,
+                    ctx.network,
+                );
+                if let Err(e) = ctx.save_wallets(&store, None) {
                     send_json(
                         stream,
-                        "200 OK",
-                        &json!({
-                            "mnemonic": mnemonic,
-                            "created_hd": created_hd,
-                            "address": w.address,
-                            "label": w.label,
-                            "derivation_path": w.derivation_path,
-                        }),
+                        "500 Internal Server Error",
+                        &json!({ "error": e }),
                     );
+                    return;
                 }
-                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                ctx.miner.log(
+                    "info",
+                    format!("Created HD wallet & SegWit mining address {}", w.address),
+                );
+                send_json(
+                    stream,
+                    "200 OK",
+                    &json!({
+                        "mnemonic": mnemonic,
+                        "created_hd": created_hd,
+                        "address": w.address,
+                        "label": w.label,
+                        "derivation_path": w.derivation_path,
+                    }),
+                );
             }
-        }
+            Err(e) => send_json(stream, "401 Unauthorized", &json!({ "error": e })),
+        },
         ("POST", "/api/wallets/init-hd") => {
             let req = serde_json::from_str::<InitHdReq>(&body).unwrap_or(InitHdReq {
                 mnemonic: None,
@@ -473,8 +655,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     Some(t)
                 }
             });
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            match ctx.storage.load_wallets(pass.as_deref()) {
+            match ctx.get_unlocked_wallets() {
                 Ok(mut store) => {
                     if custom_mnemonic.is_none() {
                         if let Some(ref existing) = store.hd_mnemonic {
@@ -489,37 +670,53 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     let is_restore = custom_mnemonic.is_some();
                     match store.init_hd_seed(custom_mnemonic, words) {
                         Ok(phrase) => {
-                            if is_restore {
+                            let (discovered, total_wallets) = if is_restore {
                                 store.next_hd_index = 0;
-                                let _ = store.derive_next_hd_wallet(
-                                    Some("Restored #0".into()),
-                                    AddressType::Segwit,
-                                    ctx.network,
+                                // Best-effort sync before discovery so recovered balances are fresh.
+                                let _ = sync_chain_and_mempool(ctx);
+                                let chain = ctx.chain.lock().unwrap();
+                                discover_hd_wallets(&mut store, &chain, 10).unwrap_or((0, store.wallets.len()))
+                            } else {
+                                (0, store.wallets.len())
+                            };
+                            if let Err(e) = ctx.save_wallets(&store, None) {
+                                send_json(
+                                    stream,
+                                    "500 Internal Server Error",
+                                    &json!({ "error": e }),
                                 );
+                                return;
                             }
-                            let _ = ctx.storage.save_wallets(&store, pass.as_deref());
                             ctx.miner.log(
                                 "info",
                                 if is_restore {
-                                    "Restored BIP39 HD wallet seed and derived primary SegWit address."
+                                    format!(
+                                        "Logged in with BIP39 seed: discovered {discovered} active address(es) ({total_wallets} wallet(s) ready)."
+                                    )
                                 } else {
-                                    "Generated new BIP39 HD master recovery phrase."
+                                    "Generated new BIP39 HD master recovery phrase.".into()
                                 },
                             );
                             send_json(
                                 stream,
                                 "200 OK",
-                                &json!({ "mnemonic": phrase, "existing": false, "restored": is_restore }),
+                                &json!({
+                                    "mnemonic": phrase,
+                                    "existing": false,
+                                    "restored": is_restore,
+                                    "discovered_count": discovered,
+                                    "total_wallets": total_wallets,
+                                }),
                             );
                         }
                         Err(e) => send_json(
                             stream,
                             "400 Bad Request",
-                            &json!({ "error": e.to_string() }),
+                            &json!({ "error": format!("Invalid recovery phrase: {e}") }),
                         ),
                     }
                 }
-                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                Err(e) => send_json(stream, "401 Unauthorized", &json!({ "error": e })),
             }
         }
         ("POST", "/api/wallets/new") => {
@@ -542,11 +739,17 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     Some(t)
                 }
             });
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            match ctx.storage.load_wallets(pass.as_deref()) {
+            match ctx.get_unlocked_wallets() {
                 Ok(mut store) => {
                     let w = store.create_wallet(label, addr_type, ctx.network);
-                    let _ = ctx.storage.save_wallets(&store, pass.as_deref());
+                    if let Err(e) = ctx.save_wallets(&store, None) {
+                        send_json(
+                            stream,
+                            "500 Internal Server Error",
+                            &json!({ "error": e }),
+                        );
+                        return;
+                    }
                     ctx.miner.log(
                         "info",
                         format!("Created {:?} address {}", w.address_type, w.address),
@@ -562,20 +765,13 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         }),
                     );
                 }
-                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                Err(e) => send_json(stream, "401 Unauthorized", &json!({ "error": e })),
             }
         }
         ("POST", "/api/wallets/import") => {
             let Ok(req) = serde_json::from_str::<ImportKeyReq>(&body) else {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
-            };
-            let addr_type = match AddressType::parse(&req.r#type) {
-                Ok(t) => t,
-                Err(e) => {
-                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
-                    return;
-                }
             };
             let label = req.name.and_then(|s| {
                 let t = s.trim().to_string();
@@ -585,35 +781,126 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     Some(t)
                 }
             });
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            match ctx.storage.load_wallets(pass.as_deref()) {
-                Ok(mut store) => match store.import_private_key_hex(
-                    &req.private_key_hex,
-                    label,
-                    addr_type,
-                    ctx.network,
-                ) {
-                    Ok(w) => {
-                        let _ = ctx.storage.save_wallets(&store, pass.as_deref());
-                        ctx.miner
-                            .log("info", format!("Imported private key -> {}", w.address));
+            match ctx.get_unlocked_wallets() {
+                Ok(mut store) => {
+                    let imported = if req.r#type.eq_ignore_ascii_case("auto") {
+                        // Auto-detect which address type(s) for this private key have balance/history.
+                        let raw = match hex::decode(req.private_key_hex.trim()) {
+                            Ok(b) if b.len() == 32 => {
+                                let mut arr = [0u8; 32];
+                                arr.copy_from_slice(&b);
+                                arr
+                            }
+                            _ => {
+                                send_json(
+                                    stream,
+                                    "400 Bad Request",
+                                    &json!({ "error": "Private key must be exactly 64 hex characters" }),
+                                );
+                                return;
+                            }
+                        };
+                        let chain = ctx.chain.lock().unwrap();
+                        let mut matched: Vec<Wallet> = Vec::new();
+                        for kind in [AddressType::Segwit, AddressType::Taproot, AddressType::Legacy]
+                        {
+                            if let Ok(cand) = Wallet::from_private_key(
+                                raw,
+                                label.clone().or_else(|| Some(format!("Imported {kind:?}"))),
+                                kind,
+                                ctx.network,
+                                Some("imported".into()),
+                            ) {
+                                if let Ok(spk) = cand.script_pubkey() {
+                                    let bal = the_coin::balance::wallet_balance(&chain, &spk);
+                                    if bal.confirmed > 0 || bal.pending_in > 0 {
+                                        matched.push(cand);
+                                    }
+                                }
+                            }
+                        }
+                        if matched.is_empty() {
+                            match store.import_private_key_hex(
+                                &req.private_key_hex,
+                                label,
+                                AddressType::Segwit,
+                                ctx.network,
+                            ) {
+                                Ok(w) => vec![w],
+                                Err(e) => {
+                                    send_json(
+                                        stream,
+                                        "400 Bad Request",
+                                        &json!({ "error": e.to_string() }),
+                                    );
+                                    return;
+                                }
+                            }
+                        } else {
+                            for w in &matched {
+                                store.wallets.insert(w.address.clone(), w.clone());
+                            }
+                            matched
+                        }
+                    } else {
+                        let addr_type = match AddressType::parse(&req.r#type) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                                return;
+                            }
+                        };
+                        match store.import_private_key_hex(
+                            &req.private_key_hex,
+                            label,
+                            addr_type,
+                            ctx.network,
+                        ) {
+                            Ok(w) => vec![w],
+                            Err(e) => {
+                                send_json(
+                                    stream,
+                                    "400 Bad Request",
+                                    &json!({ "error": e.to_string() }),
+                                );
+                                return;
+                            }
+                        }
+                    };
+
+                    if let Err(e) = ctx.save_wallets(&store, None) {
                         send_json(
                             stream,
-                            "200 OK",
-                            &json!({ "address": w.address, "label": w.label }),
+                            "500 Internal Server Error",
+                            &json!({ "error": e }),
                         );
+                        return;
                     }
-                    Err(e) => {
-                        send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() }))
-                    }
-                },
-                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                    let primary = &imported[0];
+                    ctx.miner.log(
+                        "info",
+                        format!(
+                            "Imported {} address(es) -> {}",
+                            imported.len(),
+                            primary.address
+                        ),
+                    );
+                    send_json(
+                        stream,
+                        "200 OK",
+                        &json!({
+                            "address": primary.address,
+                            "label": primary.label,
+                            "imported_count": imported.len(),
+                        }),
+                    );
+                }
+                Err(e) => send_json(stream, "401 Unauthorized", &json!({ "error": e })),
             }
         }
         ("POST", "/api/wallets/export") => {
             let req = serde_json::from_str::<ExportReq>(&body).unwrap_or(ExportReq { address: None });
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            match ctx.storage.load_wallets(pass.as_deref()) {
+            match ctx.get_unlocked_wallets() {
                 Ok(store) => {
                     if let Some(addr) = req.address {
                         if let Some(w) = store.get(addr.trim()) {
@@ -651,7 +938,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         );
                     }
                 }
-                Err(e) => send_json(stream, "401 Unauthorized", &json!({ "error": e.to_string() })),
+                Err(e) => send_json(stream, "401 Unauthorized", &json!({ "error": e })),
             }
         }
         ("POST", "/api/wallets/unlock") => {
@@ -659,13 +946,32 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
             };
+            if req.passphrase.is_empty() {
+                send_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "error": "Please enter your vault passphrase" }),
+                );
+                return;
+            }
             match ctx.storage.load_wallets(Some(&req.passphrase)) {
-                Ok(_) => {
+                Ok(store) => {
+                    let count = store.wallets.len();
                     *ctx.passphrase.lock().unwrap() = Some(req.passphrase);
-                    ctx.miner.log("info", "Wallet vault unlocked.");
-                    send_json(stream, "200 OK", &json!({ "unlocked": true }));
+                    *ctx.cached_wallets.lock().unwrap() = Some(store);
+                    ctx.miner
+                        .log("info", format!("Vault unlocked ({count} wallet(s) loaded)."));
+                    send_json(
+                        stream,
+                        "200 OK",
+                        &json!({ "unlocked": true, "wallet_count": count }),
+                    );
                 }
-                Err(e) => send_json(stream, "401 Unauthorized", &json!({ "error": e.to_string() })),
+                Err(_) => send_json(
+                    stream,
+                    "401 Unauthorized",
+                    &json!({ "error": "Wrong passphrase — please check and try again" }),
+                ),
             }
         }
         ("POST", "/api/wallets/lock") => {
@@ -678,6 +984,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 return;
             }
             *ctx.passphrase.lock().unwrap() = None;
+            *ctx.cached_wallets.lock().unwrap() = None;
             ctx.miner.log("info", "Wallet vault locked.");
             send_json(stream, "200 OK", &json!({ "locked": true }));
         }
@@ -694,11 +1001,9 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 );
                 return;
             }
-            let cur_pass = ctx.passphrase.lock().unwrap().clone();
-            match ctx.storage.load_wallets(cur_pass.as_deref()) {
-                Ok(store) => match ctx.storage.save_wallets(&store, Some(&req.passphrase)) {
+            match ctx.get_unlocked_wallets() {
+                Ok(store) => match ctx.save_wallets(&store, Some(&req.passphrase)) {
                     Ok(()) => {
-                        *ctx.passphrase.lock().unwrap() = Some(req.passphrase);
                         ctx.miner.log(
                             "info",
                             "Wallet vault encrypted with ChaCha20-Poly1305 + PBKDF2.",
@@ -708,44 +1013,28 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     Err(e) => send_json(
                         stream,
                         "500 Internal Server Error",
-                        &json!({ "error": e.to_string() }),
+                        &json!({ "error": e }),
                     ),
                 },
-                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                Err(e) => send_json(stream, "401 Unauthorized", &json!({ "error": e })),
             }
         }
-        ("POST", "/api/send") => {
+        ("POST", "/api/send/preview") => {
             let Ok(req) = serde_json::from_str::<SendReq>(&body) else {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
             };
-            let amount_units = match parse_coins(&req.amount) {
-                Ok(v) if v > 0 => v,
-                Ok(_) => {
-                    send_json(
-                        stream,
-                        "400 Bad Request",
-                        &json!({ "error": "Amount must be greater than 0" }),
-                    );
-                    return;
-                }
+            let memo = match validate_and_parse_memo(req.memo.clone()) {
+                Ok(m) => m,
                 Err(e) => {
                     send_json(stream, "400 Bad Request", &json!({ "error": e }));
                     return;
                 }
             };
-            let fee_units = match parse_coins(&req.fee) {
-                Ok(v) => v,
-                Err(e) => {
-                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
-                    return;
-                }
-            };
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            let store = match ctx.storage.load_wallets(pass.as_deref()) {
+            let store = match ctx.get_unlocked_wallets() {
                 Ok(s) => s,
                 Err(e) => {
-                    send_json(stream, "401 Unauthorized", &json!({ "error": e.to_string() }));
+                    send_json(stream, "401 Unauthorized", &json!({ "error": e }));
                     return;
                 }
             };
@@ -769,53 +1058,134 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 );
                 return;
             };
-            let memo = req.memo.and_then(|m| {
-                let t = m.trim().to_string();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t.into_bytes())
-                }
-            });
-
-            let mut guard = ctx.chain.lock().unwrap();
-            match guard.create_and_queue_tx(
-                sender,
-                &recipient,
-                amount_units,
-                fee_units,
-                req.rbf,
-                0,
-                memo,
-            ) {
-                Ok(tx) => {
-                    let _ = ctx.storage.save_chain(&guard);
-                    let peer_ack = ctx.peer.as_deref().map(|p| {
-                        broadcast_tx(p, &tx, ctx.network)
-                            .unwrap_or_else(|e| format!("peer err: {e}"))
-                    });
-                    ctx.miner.log(
-                        "info",
-                        format!(
-                            "Sent {} -> {}... (txid {}..., peer={})",
-                            format_coins(amount_units),
-                            &recipient[..14.min(recipient.len())],
-                            &tx.txid_hex()[..12],
-                            peer_ack.as_deref().unwrap_or("local")
-                        ),
-                    );
+            let guard = ctx.chain.lock().unwrap();
+            match build_tx_for_request(&guard, sender, &recipient, &req, memo) {
+                Ok((tx, sent_units, fee_units, change_units)) => {
+                    let vsize = tx.vsize();
+                    let rate = (fee_units as f64 / vsize.max(1) as f64 * 100.0).round() / 100.0;
                     send_json(
                         stream,
                         "200 OK",
                         &json!({
-                            "txid": tx.txid_hex(),
-                            "vsize": tx.vsize(),
-                            "peer_ack": peer_ack,
+                            "recipient": recipient,
+                            "inputs_count": tx.inputs.len(),
+                            "vsize": vsize,
+                            "sent_units": sent_units,
+                            "sent_formatted": format_coins(sent_units),
+                            "fee_units": fee_units,
+                            "fee_formatted": format_coins(fee_units),
+                            "fee_rate": rate,
+                            "change_units": change_units,
+                            "change_formatted": format_coins(change_units),
+                            "total_spend_formatted": format_coins(sent_units.saturating_add(fee_units)),
                         }),
                     );
                 }
-                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
             }
+        }
+        ("POST", "/api/send") => {
+            let Ok(req) = serde_json::from_str::<SendReq>(&body) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+                return;
+            };
+            let memo = match validate_and_parse_memo(req.memo.clone()) {
+                Ok(m) => m,
+                Err(e) => {
+                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                    return;
+                }
+            };
+            let store = match ctx.get_unlocked_wallets() {
+                Ok(s) => s,
+                Err(e) => {
+                    send_json(stream, "401 Unauthorized", &json!({ "error": e }));
+                    return;
+                }
+            };
+            let Some(sender) = store.resolve(req.from.trim()) else {
+                send_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "error": "Sender wallet not found" }),
+                );
+                return;
+            };
+            let recipient = if let Some(w) = store.resolve(req.to.trim()) {
+                w.address.clone()
+            } else if is_valid_address(req.to.trim(), ctx.network) {
+                req.to.trim().to_string()
+            } else {
+                send_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "error": "Invalid recipient address for this network" }),
+                );
+                return;
+            };
+
+            // Refresh chain & mempool right before signing so UTXOs & maturity are up-to-date.
+            if ctx.peer.is_some() {
+                let _ = sync_chain_and_mempool(ctx);
+            }
+
+            let mut guard = ctx.chain.lock().unwrap();
+            let (tx, sent_units, fee_units, change_units) =
+                match build_tx_for_request(&guard, sender, &recipient, &req, memo) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                        return;
+                    }
+                };
+            if let Err(e) = guard.add_to_mempool(tx.clone()) {
+                send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() }));
+                return;
+            }
+            let _ = ctx.storage.save_chain(&guard);
+            drop(guard);
+
+            let (peer_ack, peer_accepted) = match ctx.peer.as_deref() {
+                Some(p) => match broadcast_tx(p, &tx, ctx.network) {
+                    Ok(ack) => {
+                        let ok = ack.contains("accepted") || ack.contains("already known");
+                        ctx.peer_connected.store(true, Ordering::Relaxed);
+                        (Some(ack), ok)
+                    }
+                    Err(e) => {
+                        ctx.peer_connected.store(false, Ordering::Relaxed);
+                        (Some(format!("peer err: {e}")), false)
+                    }
+                },
+                None => (None, true),
+            };
+            ctx.miner.log(
+                if peer_accepted { "info" } else { "warn" },
+                format!(
+                    "Sent {} (fee {}) -> {}... (txid {}..., peer={})",
+                    format_coins(sent_units),
+                    format_coins(fee_units),
+                    &recipient[..14.min(recipient.len())],
+                    &tx.txid_hex()[..12],
+                    peer_ack.as_deref().unwrap_or("local")
+                ),
+            );
+            send_json(
+                stream,
+                "200 OK",
+                &json!({
+                    "txid": tx.txid_hex(),
+                    "vsize": tx.vsize(),
+                    "sent_units": sent_units,
+                    "sent_formatted": format_coins(sent_units),
+                    "fee_units": fee_units,
+                    "fee_formatted": format_coins(fee_units),
+                    "change_units": change_units,
+                    "change_formatted": format_coins(change_units),
+                    "peer_ack": peer_ack,
+                    "peer_accepted": peer_accepted,
+                }),
+            );
         }
         ("POST", "/api/miner/start") => {
             let Ok(req) = serde_json::from_str::<StartMinerReq>(&body) else {
@@ -894,10 +1264,54 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
     }
 }
 
+fn breakdown_json(b: &BalanceBreakdown) -> Value {
+    json!({
+        "confirmed_units": b.confirmed,
+        "confirmed_formatted": format_coins(b.confirmed),
+        "spendable_units": b.spendable,
+        "spendable_formatted": format_coins(b.spendable),
+        "available_units": b.available,
+        "available_formatted": format_coins(b.available),
+        "immature_units": b.immature,
+        "immature_formatted": format_coins(b.immature),
+        "pending_in_units": b.pending_in,
+        "pending_in_formatted": format_coins(b.pending_in),
+        "pending_out_units": b.pending_out,
+        "pending_out_formatted": format_coins(b.pending_out),
+        "projected_units": b.projected,
+        "projected_formatted": format_coins(b.projected),
+        "utxo_count": b.utxo_count,
+        "spendable_utxo_count": b.spendable_utxo_count,
+        "available_utxo_count": b.available_utxo_count,
+        "pending_out_utxo_count": b.pending_out_utxo_count,
+        "immature_utxo_count": b.immature_utxo_count,
+        "next_maturity_blocks": b.next_maturity_blocks,
+        "next_maturity_amount_units": b.next_maturity_amount,
+        "next_maturity_amount_formatted": format_coins(b.next_maturity_amount),
+        // Backward-compatible aliases:
+        "total_units": b.confirmed,
+        "total_formatted": format_coins(b.confirmed),
+    })
+}
+
+fn format_signed_coins(net: i64) -> String {
+    if net < 0 {
+        format!("-{}", format_coins(net.unsigned_abs()))
+    } else if net > 0 {
+        format!("+{}", format_coins(net as u64))
+    } else {
+        format_coins(0)
+    }
+}
+
 fn build_state(ctx: &AppContext) -> Value {
     let encrypted = ctx.storage.is_wallet_encrypted();
-    let pass = ctx.passphrase.lock().unwrap().clone();
-    let unlocked = !encrypted || pass.is_some();
+    let unlocked = !encrypted || ctx.passphrase.lock().unwrap().is_some();
+    let store_opt = if unlocked {
+        ctx.get_unlocked_wallets().ok()
+    } else {
+        None
+    };
 
     let (
         height,
@@ -910,9 +1324,9 @@ fn build_state(ctx: &AppContext) -> Value {
         coinbase_maturity,
         recent_blocks,
         wallets_json,
+        portfolio_breakdown,
+        activity_json,
         hd_enabled,
-        total_units_all,
-        spendable_units_all,
     ) = {
         let guard = ctx.chain.lock().unwrap();
         let params = guard.network.params();
@@ -956,45 +1370,80 @@ fn build_state(ctx: &AppContext) -> Value {
             })
             .collect();
 
-        let mut total_all = 0u64;
-        let mut spendable_all = 0u64;
-        let (hd_on, wlist) = if unlocked {
-            match ctx.storage.load_wallets(pass.as_deref()) {
-                Ok(store) => {
-                    let list: Vec<Value> = store
-                        .wallets
-                        .values()
-                        .map(|w| {
-                            let t = guard.utxo_set.balance_of(&w.address, ctx.network).unwrap_or(0);
-                            let s = guard
-                                .utxo_set
-                                .spendable_balance_of(&w.address, ctx.network, h + 1)
-                                .unwrap_or(0);
-                            let u = Script::from_address(&w.address, ctx.network)
-                                .map(|sc| guard.utxo_set.find_by_script(&sc).len())
-                                .unwrap_or(0);
-                            total_all = total_all.saturating_add(t);
-                            spendable_all = spendable_all.saturating_add(s);
+        let (hd_on, wlist, portfolio, activity_list) = match &store_opt {
+            Some(store) => {
+                let mut wallets_vec: Vec<&Wallet> = store.wallets.values().collect();
+                wallets_vec.sort_by_key(|w| {
+                    let idx = w
+                        .derivation_path
+                        .as_deref()
+                        .and_then(|p| p.rsplit('/').next())
+                        .and_then(|seg| seg.trim_end_matches('\'').parse::<u32>().ok())
+                        .unwrap_or(u32::MAX);
+                    (idx, w.address.clone())
+                });
+                let scripts: Vec<Script> = wallets_vec
+                    .iter()
+                    .map(|w| w.script_pubkey().unwrap_or_default())
+                    .collect();
+                let breakdowns = wallet_balances(&guard, &scripts);
+                let portfolio = sum_balances(&breakdowns);
+
+                let list: Vec<Value> = wallets_vec
+                    .iter()
+                    .zip(breakdowns.iter())
+                    .map(|(w, b)| {
+                        let mut obj = breakdown_json(b);
+                        if let Some(m) = obj.as_object_mut() {
+                            m.insert(
+                                "label".into(),
+                                json!(w.label.clone().unwrap_or_else(|| "Unnamed Wallet".into())),
+                            );
+                            m.insert("address".into(), json!(w.address));
+                            m.insert("address_type".into(), json!(format!("{:?}", w.address_type)));
+                            m.insert("derivation_path".into(), json!(w.derivation_path));
+                        }
+                        obj
+                    })
+                    .collect();
+
+                let addr_scripts: Vec<(String, Script)> = wallets_vec
+                    .iter()
+                    .zip(scripts.into_iter())
+                    .map(|(w, s)| (w.address.clone(), s))
+                    .collect();
+                let act: Vec<Value> = if addr_scripts.is_empty() {
+                    Vec::new()
+                } else {
+                    wallet_activity(&guard, &addr_scripts)
+                        .into_iter()
+                        .take(80)
+                        .map(|a| {
                             json!({
-                                "label": w.label.clone().unwrap_or_else(|| "Unnamed Wallet".into()),
-                                "address": w.address,
-                                "address_type": format!("{:?}", w.address_type),
-                                "derivation_path": w.derivation_path,
-                                "total_units": t,
-                                "spendable_units": s,
-                                "total_formatted": format_coins(t),
-                                "spendable_formatted": format_coins(s),
-                                "immature_formatted": format_coins(t.saturating_sub(s)),
-                                "utxo_count": u,
+                                "txid": a.txid,
+                                "kind": a.kind,
+                                "height": a.height,
+                                "timestamp": a.timestamp,
+                                "confirmations": a.confirmations,
+                                "net_units": a.net_units,
+                                "net_formatted": format_signed_coins(a.net_units),
+                                "amount_units": a.amount_units,
+                                "amount_formatted": format_coins(a.amount_units),
+                                "fee_units": a.fee_units,
+                                "fee_formatted": a.fee_units.map(format_coins),
+                                "counterparty": a.counterparty,
+                                "wallet_address": a.wallet_address,
+                                "memo": a.memo,
+                                "maturing_in": a.maturing_in,
+                                "rbf": a.rbf,
                             })
                         })
-                        .collect();
-                    (store.hd_mnemonic.is_some(), list)
-                }
-                Err(_) => (false, Vec::new()),
+                        .collect()
+                };
+
+                (store.hd_mnemonic.is_some(), list, portfolio, act)
             }
-        } else {
-            (false, Vec::new())
+            None => (false, Vec::new(), BalanceBreakdown::default(), Vec::new()),
         };
 
         (
@@ -1008,9 +1457,9 @@ fn build_state(ctx: &AppContext) -> Value {
             params.coinbase_maturity,
             recent,
             wlist,
+            portfolio,
+            activity_list,
             hd_on,
-            total_all,
-            spendable_all,
         )
     };
 
@@ -1049,12 +1498,9 @@ fn build_state(ctx: &AppContext) -> Value {
         "wallet_encrypted": encrypted,
         "wallet_unlocked": unlocked,
         "hd_enabled": hd_enabled,
-        "portfolio": {
-            "total_formatted": format_coins(total_units_all),
-            "spendable_formatted": format_coins(spendable_units_all),
-            "immature_formatted": format_coins(total_units_all.saturating_sub(spendable_units_all)),
-        },
+        "portfolio": breakdown_json(&portfolio_breakdown),
         "wallets": wallets_json,
+        "activity": activity_json,
         "miner": {
             "running": ctx.miner.running.load(Ordering::Relaxed),
             "threads": ctx.miner.threads.load(Ordering::Relaxed),

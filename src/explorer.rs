@@ -14,12 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::balance::{script_to_address, wallet_activity, wallet_balance};
 use crate::block::Block;
 use crate::blockchain::Blockchain;
-use crate::constants::{block_subsidy, format_coins, MAX_BLOCK_WEIGHT, MAX_SUPPLY};
+use crate::constants::{block_subsidy, format_coins, Network, MAX_BLOCK_WEIGHT, MAX_SUPPLY};
 use crate::crypto::{decode_address, hash_to_hex, DecodedAddress};
 use crate::difficulty::difficulty_ratio;
-use crate::ledger::networks::{address_from_bitcoin_script, currency_spec_json};
+use crate::ledger::networks::currency_spec_json;
 use crate::merkle::verify_merkle_proof;
 use crate::script::{Opcode, Script};
 use crate::storage::Storage;
@@ -286,7 +287,7 @@ fn handle_request(
             let id = percent_decode(p.trim_start_matches("/api/block/"));
             match storage.load_chain() {
                 Ok(chain) => match find_block(&chain, &id) {
-                    Some(b) => send_json(stream, "200 OK", &block_detail_json(b)),
+                    Some(b) => send_json(stream, "200 OK", &block_detail_json(b, chain.network)),
                     None => send_json(
                         stream,
                         "404 Not Found",
@@ -397,7 +398,7 @@ fn handle_request(
                         send_json(
                             stream,
                             "200 OK",
-                            &json!({ "kind": "block", "data": block_detail_json(b) }),
+                            &json!({ "kind": "block", "data": block_detail_json(b, chain.network) }),
                         );
                     } else if let Some(tx) = find_tx_json(&chain, &q) {
                         send_json(stream, "200 OK", &json!({ "kind": "tx", "data": tx }));
@@ -525,9 +526,13 @@ fn block_summary_json(b: &Block) -> Value {
     })
 }
 
-fn block_detail_json(b: &Block) -> Value {
+fn block_detail_json(b: &Block, network: Network) -> Value {
     let mut base = block_summary_json(b);
-    let txs: Vec<Value> = b.transactions.iter().map(tx_summary_json).collect();
+    let txs: Vec<Value> = b
+        .transactions
+        .iter()
+        .map(|tx| tx_summary_json(tx, network))
+        .collect();
     if let Some(obj) = base.as_object_mut() {
         obj.insert("version".into(), json!(format!("0x{:08x}", b.header.version)));
         obj.insert(
@@ -539,7 +544,7 @@ fn block_detail_json(b: &Block) -> Value {
     base
 }
 
-fn tx_summary_json(tx: &Transaction) -> Value {
+fn tx_summary_json(tx: &Transaction, network: Network) -> Value {
     let total_out: u64 = tx.outputs.iter().map(|o| o.value).sum();
     let memos: Vec<String> = tx
         .outputs
@@ -582,6 +587,7 @@ fn tx_summary_json(tx: &Transaction) -> Value {
                 "vout": vout,
                 "value_formatted": format_coins(o.value),
                 "script_type": script_type,
+                "address": script_to_address(&o.script_pubkey, network),
             })
         })
         .collect();
@@ -623,7 +629,7 @@ fn find_tx_json(chain: &Blockchain, query: &str) -> Option<Value> {
             .iter()
             .find(|t| t.txid_hex().starts_with(&q))
         {
-            let mut v = tx_summary_json(tx);
+            let mut v = tx_summary_json(tx, chain.network);
             let proof = chain.merkle_proof_for_tx(&tx.txid()).map(|p| {
                 let valid = verify_merkle_proof(&p);
                 json!({
@@ -651,7 +657,7 @@ fn find_tx_json(chain: &Blockchain, query: &str) -> Option<Value> {
 
     for entry in chain.mempool.entries.values() {
         if entry.tx.txid_hex().starts_with(&q) {
-            let mut v = tx_summary_json(&entry.tx);
+            let mut v = tx_summary_json(&entry.tx, chain.network);
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("status".into(), json!("Unconfirmed (Mempool)"));
                 obj.insert("fee_formatted".into(), json!(format_coins(entry.fee)));
@@ -677,22 +683,25 @@ fn address_detail_json(chain: &Blockchain, addr: &str) -> Result<Value, String> 
         DecodedAddress::P2tr(_) => "Taproot v1 P2TR / BIP340 Schnorr (Bech32m)",
     };
     let script = Script::from_address(addr, chain.network).map_err(|e| e.to_string())?;
+    let bal = wallet_balance(chain, &script);
     let utxos = chain.utxo_set.find_by_script(&script);
-    let total: u64 = utxos.iter().map(|(_, e)| e.output.value).sum();
-    let spendable = chain
-        .utxo_set
-        .spendable_balance_of(addr, chain.network, chain.height() + 1)
-        .unwrap_or(0);
+    let maturity = chain.network.params().coinbase_maturity;
+    let next_h = chain.height() + 1;
 
     let utxo_list: Vec<Value> = utxos
         .iter()
         .map(|(op, e)| {
+            let confs = next_h.saturating_sub(e.height);
+            let mature = !e.is_coinbase || confs >= maturity;
             json!({
                 "txid": hash_to_hex(&op.txid),
                 "vout": op.vout,
+                "value_units": e.output.value,
                 "value_formatted": format_coins(e.output.value),
                 "height": e.height,
                 "is_coinbase": e.is_coinbase,
+                "mature": mature,
+                "maturing_in": if mature { None } else { Some(maturity - confs) },
             })
         })
         .collect();
@@ -700,8 +709,22 @@ fn address_detail_json(chain: &Blockchain, addr: &str) -> Result<Value, String> 
     Ok(json!({
         "address": addr,
         "type": addr_type,
-        "total_formatted": format_coins(total),
-        "spendable_formatted": format_coins(spendable),
+        "total_units": bal.confirmed,
+        "total_formatted": format_coins(bal.confirmed),
+        "spendable_units": bal.spendable,
+        "spendable_formatted": format_coins(bal.spendable),
+        "available_units": bal.available,
+        "available_formatted": format_coins(bal.available),
+        "immature_units": bal.immature,
+        "immature_formatted": format_coins(bal.immature),
+        "pending_in_units": bal.pending_in,
+        "pending_in_formatted": format_coins(bal.pending_in),
+        "pending_out_units": bal.pending_out,
+        "pending_out_formatted": format_coins(bal.pending_out),
+        "projected_units": bal.projected,
+        "projected_formatted": format_coins(bal.projected),
+        "next_maturity_blocks": bal.next_maturity_blocks,
+        "next_maturity_amount_formatted": format_coins(bal.next_maturity_amount),
         "utxo_count": utxos.len(),
         "utxos": utxo_list,
     }))
@@ -758,41 +781,29 @@ fn address_utxos_esplora_json(chain: &Blockchain, addr: &str) -> Result<Value, S
 
 fn address_txs_json(chain: &Blockchain, addr: &str) -> Result<Value, String> {
     let script = Script::from_address(addr, chain.network).map_err(|e| e.to_string())?;
-    let mut results = Vec::new();
-    for block in chain.blocks.iter().rev() {
-        for tx in &block.transactions {
-            let touches = tx.outputs.iter().any(|o| o.script_pubkey == script);
-            if touches {
-                let mut v = tx_summary_json(tx);
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("confirmed".into(), json!(true));
-                    obj.insert("block_height".into(), json!(block.height));
-                    obj.insert(
-                        "output_addresses".into(),
-                        json!(tx
-                            .outputs
-                            .iter()
-                            .filter_map(|o| address_from_bitcoin_script(
-                                &o.script_pubkey.to_bitcoin_script(),
-                                chain.network
-                            )
-                            .ok())
-                            .collect::<Vec<_>>()),
-                    );
-                }
-                results.push(v);
-            }
-        }
-    }
-    for entry in chain.mempool.entries.values() {
-        if entry.tx.outputs.iter().any(|o| o.script_pubkey == script) {
-            let mut v = tx_summary_json(&entry.tx);
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert("confirmed".into(), json!(false));
-            }
-            results.push(v);
-        }
-    }
+    let activity = wallet_activity(chain, &[(addr.to_string(), script)]);
+    let results: Vec<Value> = activity
+        .into_iter()
+        .map(|a| {
+            json!({
+                "txid": a.txid,
+                "kind": a.kind,
+                "confirmed": a.height.is_some(),
+                "block_height": a.height,
+                "timestamp": a.timestamp,
+                "confirmations": a.confirmations,
+                "net_units": a.net_units,
+                "amount_units": a.amount_units,
+                "amount_formatted": format_coins(a.amount_units),
+                "fee_units": a.fee_units,
+                "fee_formatted": a.fee_units.map(format_coins),
+                "counterparty": a.counterparty,
+                "memo": a.memo,
+                "maturing_in": a.maturing_in,
+                "rbf": a.rbf,
+            })
+        })
+        .collect();
     Ok(json!(results))
 }
 

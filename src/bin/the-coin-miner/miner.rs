@@ -14,8 +14,8 @@ use the_coin::constants::{block_subsidy, format_coins, Network};
 use the_coin::difficulty::{bits_to_target, U256};
 use the_coin::merkle::compute_witness_commitment;
 use the_coin::network::{
-    broadcast_block, connect_with_timeout, read_message, send_message, sync_from_peer,
-    verified_headers_work, P2pMessage,
+    absorb_transactions, broadcast_block, connect_with_timeout, fetch_peer_mempool,
+    fetch_peer_tip, read_message, send_message, sync_from_peer, verified_headers_work, P2pMessage,
 };
 use the_coin::storage::Storage;
 use the_coin::transaction::Transaction;
@@ -153,7 +153,11 @@ fn hash_meets_u256_target(hash: &[u8; 32], target: &U256) -> bool {
 }
 
 /// Lightweight check whether the peer has strictly more cumulative work than our current chain.
+/// Uses compact `GetTip` (~100 bytes) first, falling back to verified `GetHeaders` for older peers.
 fn peer_has_heavier_tip(peer_addr: &str, network: Network, local_work: U256) -> bool {
+    if let Ok(tip) = fetch_peer_tip(peer_addr, network) {
+        return tip.work > local_work;
+    }
     let Ok(mut stream) = connect_with_timeout(peer_addr, Duration::from_secs(3)) else {
         return false;
     };
@@ -232,6 +236,25 @@ pub fn run_miner_loop(
                 Err(e) => {
                     peer_connected.store(false, Ordering::Relaxed);
                     miner.log("warn", format!("Peer sync warning ({p}): {e}"));
+                }
+            }
+            // Pull any pending transactions from the seed node so mined blocks confirm user txs.
+            if let Ok(txs) = fetch_peer_mempool(p, network) {
+                if !txs.is_empty() {
+                    let added = {
+                        let mut guard = chain.lock().unwrap();
+                        let n = absorb_transactions(&mut guard, txs);
+                        if n > 0 {
+                            let _ = storage.save_chain(&guard);
+                        }
+                        n
+                    };
+                    if added > 0 {
+                        miner.log(
+                            "sync",
+                            format!("Pulled {added} pending tx(s) from {p} mempool"),
+                        );
+                    }
                 }
             }
         }

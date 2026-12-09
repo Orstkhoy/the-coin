@@ -372,10 +372,10 @@
             <strong>Encrypted Vault Locked</strong>
             <div style="font-size:12px;color:var(--text-secondary);">Enter your ChaCha20-Poly1305 passphrase to unlock signing and account derivation.</div>
           </div>
-          <div style="display:flex;gap:8px;align-items:center;">
-            <input type="password" id="unlock-pass" placeholder="Vault passphrase" style="width:210px;" />
-            <button class="btn btn-primary btn-sm" onclick="unlockVault()">Unlock</button>
-          </div>
+          <form style="display:flex;gap:8px;align-items:center;" onsubmit="event.preventDefault(); unlockVault();">
+            <input type="password" id="unlock-pass" placeholder="Vault passphrase" autocomplete="current-password" style="width:210px;" required />
+            <button type="submit" class="btn btn-primary btn-sm">Unlock</button>
+          </form>
         </div>
 
         <!-- VIEW 1: OVERVIEW -->
@@ -444,8 +444,9 @@
                 <label>New Passphrase (min 8 characters)</label>
                 <input type="password" id="enc-pass" placeholder="Enter strong passphrase..." />
               </div>
-              <div style="display:flex;gap:8px;">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
                 <button class="btn" onclick="encryptVault()">Encrypt Vault at Rest</button>
+                <button class="btn" id="btn-studio-lock" onclick="lockVault()" hidden>Lock Vault</button>
                 <button class="btn" onclick="loadNetworkSpec()">Export Ledger Live Spec</button>
               </div>
               <div class="code-out" id="spec-out" hidden></div>
@@ -892,6 +893,8 @@
 
       const locked = state.wallet_encrypted && !state.wallet_unlocked;
       document.getElementById('lock-banner').hidden = !locked;
+      const lockBtn = document.getElementById('btn-studio-lock');
+      if (lockBtn) lockBtn.hidden = !(state.wallet_encrypted && state.wallet_unlocked);
       document.getElementById('sb-vault-state').textContent = state.wallet_encrypted ? (state.wallet_unlocked ? 'Unlocked' : 'Locked') : 'Plaintext';
       document.getElementById('ov-enc-pill').textContent = state.wallet_encrypted ? 'Encrypted' : 'Unencrypted';
       document.getElementById('ov-enc-pill').className = 'pill ' + (state.wallet_encrypted ? 'pill-ok' : 'pill-warn');
@@ -906,9 +909,15 @@
       document.getElementById('kpi-standalone-accts').textContent = (st.accounts || []).length + ' LedgerHQ accounts';
 
       const lw = state.wallets || [];
-      const lwTotal = lw.reduce((acc, w) => acc + (Number(w.total_units ?? 0) / 1e8), 0);
-      document.getElementById('kpi-local-bal').textContent = lwTotal.toFixed(8);
-      document.getElementById('kpi-local-cnt').textContent = lw.length + ' local addresses';
+      const pf = state.portfolio || {};
+      const lwAvail = Number(pf.available_units ?? lw.reduce((acc, w) => acc + Number(w.available_units ?? w.total_units ?? 0), 0)) / 1e8;
+      const lwImm = Number(pf.immature_units ?? 0) / 1e8;
+      const lwPendIn = Number(pf.pending_in_units ?? 0) / 1e8;
+      document.getElementById('kpi-local-bal').textContent = lwAvail.toFixed(8);
+      const balParts = [lw.length + ' local address' + (lw.length === 1 ? '' : 'es')];
+      if (lwImm > 0) balParts.push('Maturing: ' + lwImm.toFixed(4));
+      if (lwPendIn > 0) balParts.push('Pending: +' + lwPendIn.toFixed(4));
+      document.getElementById('kpi-local-cnt').textContent = balParts.join(' · ');
 
       // Miner
       const m = state.miner || {};
@@ -1118,11 +1127,24 @@
       } catch (e) { toast(e.message, 'err'); }
     }
     async function unlockVault() {
+      const inp = document.getElementById('unlock-pass');
       try {
-        const passphrase = document.getElementById('unlock-pass').value;
+        const passphrase = inp.value;
+        if (!passphrase) return toast('Enter your vault passphrase', 'err');
         await api('/api/wallets/unlock', 'POST', { passphrase });
-        document.getElementById('unlock-pass').value = '';
+        inp.value = '';
         toast('Vault unlocked', 'ok');
+        refresh();
+      } catch (e) {
+        toast(e.message, 'err');
+        inp.focus();
+        inp.select();
+      }
+    }
+    async function lockVault() {
+      try {
+        await api('/api/wallets/lock', 'POST', {});
+        toast('Vault locked', 'ok');
         refresh();
       } catch (e) { toast(e.message, 'err'); }
     }

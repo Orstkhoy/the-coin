@@ -11,6 +11,13 @@ use crate::transaction::{
 };
 use crate::wallet::Wallet;
 
+/// Change smaller than this is not worth its own output; it is folded into the miner fee instead.
+pub const DUST_LIMIT_UNITS: u64 = 546;
+/// Maximum `OP_RETURN` memo payload (bytes) wallets will attach to a payment.
+pub const MAX_MEMO_BYTES: usize = 80;
+/// Starting vsize guess used while converging on a fee for a target fee rate.
+const INITIAL_VSIZE_GUESS: u64 = 250;
+
 /// Metadata stored per unspent output (matching Bitcoin Core's `Coin` struct).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UtxoEntry {
@@ -223,18 +230,13 @@ impl UtxoSet {
         let sender_script = sender.script_pubkey()?;
         let recipient_output = TxOutput::to_address(amount, recipient_address, network)?;
         let required = amount.checked_add(fee).ok_or(TxError::Overflow)?;
-        let maturity = network.params().coinbase_maturity;
 
         let mut selected: Vec<(OutPoint, TxOutput)> = Vec::new();
         let mut accumulated: u64 = 0;
 
-        for (op, entry) in self.find_by_script(&sender_script) {
-            if already_spent.contains(&op) {
-                continue;
-            }
-            if entry.is_coinbase && spending_height.saturating_sub(entry.height) < maturity {
-                continue;
-            }
+        for (op, entry) in
+            self.spendable_utxos(&sender_script, already_spent, spending_height, network)
+        {
             accumulated = accumulated
                 .checked_add(entry.output.value)
                 .ok_or(TxError::Overflow)?;
@@ -271,7 +273,7 @@ impl UtxoSet {
         let mut outputs = vec![recipient_output];
 
         let change = accumulated - required;
-        if change > 0 {
+        if change >= DUST_LIMIT_UNITS {
             outputs.push(TxOutput {
                 value: change,
                 script_pubkey: sender_script,
@@ -292,5 +294,157 @@ impl UtxoSet {
             tx.sign_input(idx, prev_out, sender)?;
         }
         Ok(tx)
+    }
+
+    /// Mature, unreserved UTXOs locked to `script`, largest first (fewer inputs => smaller fee).
+    /// `already_spent` are outpoints reserved by pending mempool transactions.
+    pub fn spendable_utxos(
+        &self,
+        script: &Script,
+        already_spent: &HashSet<OutPoint>,
+        spending_height: u64,
+        network: Network,
+    ) -> Vec<(OutPoint, UtxoEntry)> {
+        let maturity = network.params().coinbase_maturity;
+        let mut list: Vec<(OutPoint, UtxoEntry)> = self
+            .find_by_script(script)
+            .into_iter()
+            .filter(|(op, e)| {
+                !already_spent.contains(op)
+                    && (!e.is_coinbase || spending_height.saturating_sub(e.height) >= maturity)
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            b.1.output
+                .value
+                .cmp(&a.1.output.value)
+                .then(a.1.height.cmp(&b.1.height))
+                .then(a.0.cmp(&b.0))
+        });
+        list
+    }
+
+    /// Build a payment whose miner fee is `fee_rate` base units per virtual byte of the *final, signed*
+    /// transaction (the fee is solved iteratively because the size depends on the inputs selected).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_signed_transaction_with_fee_rate(
+        &self,
+        sender: &Wallet,
+        recipient_address: &str,
+        amount: u64,
+        fee_rate: u64,
+        rbf: bool,
+        lock_time: u64,
+        op_return_memo: Option<Vec<u8>>,
+        already_spent: &HashSet<OutPoint>,
+        spending_height: u64,
+        network: Network,
+    ) -> Result<Transaction, TxError> {
+        converge_fee(fee_rate, |fee| {
+            self.create_signed_transaction(
+                sender,
+                recipient_address,
+                amount,
+                fee,
+                rbf,
+                lock_time,
+                op_return_memo.clone(),
+                already_spent,
+                spending_height,
+                network,
+            )
+        })
+    }
+
+    /// "Send max": spend *every* mature, unreserved UTXO of `sender` to a single recipient output, paying
+    /// `fee_rate` base units per vbyte. The recipient receives exactly `inputs - fee` (no change output).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_sweep_transaction(
+        &self,
+        sender: &Wallet,
+        recipient_address: &str,
+        fee_rate: u64,
+        rbf: bool,
+        lock_time: u64,
+        op_return_memo: Option<Vec<u8>>,
+        already_spent: &HashSet<OutPoint>,
+        spending_height: u64,
+        network: Network,
+    ) -> Result<Transaction, TxError> {
+        let sender_script = sender.script_pubkey()?;
+        let utxos = self.spendable_utxos(&sender_script, already_spent, spending_height, network);
+        if utxos.is_empty() {
+            return Err(TxError::InsufficientFunds {
+                inputs: 0,
+                required: 1,
+            });
+        }
+        let total = utxos
+            .iter()
+            .try_fold(0u64, |acc, (_, e)| acc.checked_add(e.output.value))
+            .ok_or(TxError::Overflow)?;
+        let sequence = if rbf || lock_time > 0 {
+            SEQUENCE_RBF_ENABLED
+        } else {
+            SEQUENCE_FINAL
+        };
+        converge_fee(fee_rate, |fee| {
+            let amount = total
+                .checked_sub(fee)
+                .filter(|a| *a > 0)
+                .ok_or(TxError::InsufficientFunds {
+                    inputs: total,
+                    required: fee.saturating_add(1),
+                })?;
+            let inputs: Vec<TxInput> = utxos
+                .iter()
+                .map(|(op, _)| TxInput {
+                    prev_txid: op.txid,
+                    prev_vout: op.vout,
+                    script_sig: Script::default(),
+                    sequence,
+                    witness: Vec::new(),
+                })
+                .collect();
+            let mut outputs = vec![TxOutput::to_address(amount, recipient_address, network)?];
+            if let Some(memo) = op_return_memo.clone() {
+                outputs.push(TxOutput::op_return(memo));
+            }
+            let mut tx = Transaction {
+                version: 2,
+                inputs,
+                outputs,
+                lock_time,
+            };
+            for (idx, (_, entry)) in utxos.iter().enumerate() {
+                tx.sign_input(idx, &entry.output, sender)?;
+            }
+            Ok(tx)
+        })
+    }
+}
+
+/// Solve `fee = fee_rate * vsize(tx(fee))`: build with a guess, measure the signed size, and repeat until
+/// the fee covers the target rate without overpaying by more than one vbyte's worth.
+fn converge_fee<F>(fee_rate: u64, mut build: F) -> Result<Transaction, TxError>
+where
+    F: FnMut(u64) -> Result<Transaction, TxError>,
+{
+    let mut fee = fee_rate.saturating_mul(INITIAL_VSIZE_GUESS);
+    let mut fallback: Option<Transaction> = None;
+    for _ in 0..8 {
+        let tx = build(fee)?;
+        let needed = fee_rate.saturating_mul(tx.vsize() as u64);
+        if fee >= needed {
+            if fee - needed <= fee_rate {
+                return Ok(tx);
+            }
+            fallback = Some(tx);
+        }
+        fee = needed;
+    }
+    match fallback {
+        Some(tx) => Ok(tx),
+        None => build(fee),
     }
 }

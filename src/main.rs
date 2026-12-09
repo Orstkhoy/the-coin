@@ -9,7 +9,7 @@ use the_coin::crypto::{decode_address, hash_to_hex, is_valid_address, AddressTyp
 use the_coin::difficulty::difficulty_ratio;
 use the_coin::explorer::run_explorer;
 use the_coin::merkle::verify_merkle_proof;
-use the_coin::network::{broadcast_block, broadcast_tx, run_node, sync_from_peer};
+use the_coin::network::{broadcast_block, broadcast_tx, run_node, sync_from_peer, sync_mempool_from_peer};
 use the_coin::rpc::run_rpc_server;
 use the_coin::script::Script;
 use the_coin::storage::Storage;
@@ -416,6 +416,7 @@ fn run() -> Result<(), String> {
                     if let Ok(true) = sync_from_peer(peer_addr, &mut chain) {
                         let _ = storage.save_chain(&chain);
                     }
+                    let _ = sync_mempool_from_peer(peer_addr, &mut chain);
                 }
                 let started = Instant::now();
                 let (block, attempts) = chain
