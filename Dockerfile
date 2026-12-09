@@ -1,8 +1,9 @@
 FROM rust:slim AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
+COPY vendor ./vendor
 COPY src ./src
-RUN cargo build --release
+RUN cargo build --release --bins
 
 FROM debian:bookworm-slim
 RUN mkdir -p /data

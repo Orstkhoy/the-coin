@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::constants::{Network, WITNESS_SCALE_FACTOR};
-use crate::crypto::{hash_to_hex, sha256d, tagged_hash, CryptoError, Hash256};
-use crate::script::{verify_script, Opcode, Script, ScriptContext, ScriptError};
+use crate::crypto::{hash_to_hex, sha256, sha256d, tagged_hash, CryptoError, Hash256};
+use crate::script::{execute_bitcoin_script, verify_script, Opcode, Script, ScriptContext, ScriptError};
 use crate::wallet::Wallet;
 
 /// Default sequence number signaling BIP125 Replace-By-Fee (RBF) opt-in.
@@ -314,15 +314,407 @@ impl Transaction {
 
     /// Verify a single input via the Bitcoin Script VM (covering Legacy, P2SH, SegWit, Taproot, Multisig, HTLC, CLTV, CSV).
     pub fn verify_input(&self, input_idx: usize, prev_output: &TxOutput) -> Result<(), TxError> {
-        let inp = &self.inputs[input_idx];
-        let sighash = self.sighash(input_idx, prev_output);
-        let ctx = ScriptContext {
-            sighash,
-            tx_lock_time: self.lock_time,
-            input_sequence: inp.sequence,
-            witness: &inp.witness,
+        let prevouts = vec![prev_output.clone(); self.inputs.len()];
+        self.verify_input_with_prevouts(input_idx, &prevouts)
+    }
+
+    /// Verify a single input with the full slice of spent prevouts (`Prevouts::All` for BIP-341 Taproot).
+    ///
+    /// First validates against canonical Bitcoin consensus rules (BIP-143 SegWit v0, BIP-341 Taproot,
+    /// BIP-16 P2SH-P2WPKH / P2SH-P2WSH, and Legacy P2PKH/P2SH via `bitcoin::sighash::SighashCache`).
+    /// For backward compatibility with pre-v0.6 `the-coin` transactions (`version == 2`), falls back
+    /// to the original `the-coin` v2 sighash if canonical Bitcoin verification does not match.
+    pub fn verify_input_with_prevouts(
+        &self,
+        input_idx: usize,
+        prevouts: &[TxOutput],
+    ) -> Result<(), TxError> {
+        if input_idx >= self.inputs.len() || prevouts.len() != self.inputs.len() {
+            return Err(TxError::Script(ScriptError::EvalFalse));
+        }
+        if self.verify_bitcoin_input(input_idx, prevouts).is_ok() {
+            return Ok(());
+        }
+        if self.version == 2 {
+            let inp = &self.inputs[input_idx];
+            let prev_output = &prevouts[input_idx];
+            let sighash = self.sighash(input_idx, prev_output);
+            let ctx = ScriptContext {
+                sighash,
+                tx_lock_time: self.lock_time,
+                input_sequence: inp.sequence,
+                witness: &inp.witness,
+            };
+            verify_script(&inp.script_sig, &prev_output.script_pubkey, &ctx)?;
+            return Ok(());
+        }
+        Err(TxError::Script(ScriptError::EvalFalse))
+    }
+
+    /// Convert this `Transaction` to a canonical Bitcoin consensus `bitcoin::Transaction`.
+    pub fn to_bitcoin_tx(&self) -> bitcoin::Transaction {
+        use bitcoin::{
+            absolute::LockTime, hashes::Hash as BtcHash, transaction::Version, Amount,
+            OutPoint as BtcOutPoint, Sequence, TxIn, TxOut, Txid, Witness,
         };
-        verify_script(&inp.script_sig, &prev_output.script_pubkey, &ctx)?;
-        Ok(())
+
+        let input = self
+            .inputs
+            .iter()
+            .map(|inp| TxIn {
+                previous_output: BtcOutPoint {
+                    txid: Txid::from_byte_array(inp.prev_txid),
+                    vout: inp.prev_vout,
+                },
+                script_sig: inp.script_sig.to_bitcoin_script(),
+                sequence: Sequence::from_consensus(inp.sequence),
+                witness: Witness::from_slice(&inp.witness),
+            })
+            .collect();
+
+        let output = self
+            .outputs
+            .iter()
+            .map(|out| TxOut {
+                value: Amount::from_sat(out.value),
+                script_pubkey: out.script_pubkey.to_bitcoin_script(),
+            })
+            .collect();
+
+        bitcoin::Transaction {
+            version: Version(self.version as i32),
+            lock_time: LockTime::from_consensus(self.lock_time as u32),
+            input,
+            output,
+        }
+    }
+
+    /// Convert a canonical Bitcoin consensus `bitcoin::Transaction` into `the_coin::Transaction`.
+    pub fn from_bitcoin_tx(tx: &bitcoin::Transaction) -> Result<Self, TxError> {
+        use bitcoin::hashes::Hash as BtcHash;
+
+        let mut inputs = Vec::with_capacity(tx.input.len());
+        for inp in &tx.input {
+            let script_sig = Script::from_bitcoin_script(&inp.script_sig)?;
+            let witness = inp.witness.iter().map(|w| w.to_vec()).collect();
+            inputs.push(TxInput {
+                prev_txid: inp.previous_output.txid.to_byte_array(),
+                prev_vout: inp.previous_output.vout,
+                script_sig,
+                sequence: inp.sequence.0,
+                witness,
+            });
+        }
+
+        let mut outputs = Vec::with_capacity(tx.output.len());
+        for out in &tx.output {
+            let script_pubkey = Script::from_bitcoin_script(&out.script_pubkey)?;
+            outputs.push(TxOutput {
+                value: out.value.to_sat(),
+                script_pubkey,
+            });
+        }
+
+        Ok(Self {
+            version: tx.version.0.max(0) as u32,
+            inputs,
+            outputs,
+            lock_time: tx.lock_time.to_consensus_u32() as u64,
+        })
+    }
+
+    /// Serialize this transaction in canonical Bitcoin wire format (hex).
+    pub fn to_bitcoin_hex(&self) -> String {
+        hex::encode(bitcoin::consensus::encode::serialize(&self.to_bitcoin_tx()))
+    }
+
+    /// Deserialize a canonical Bitcoin wire format transaction (hex) into `the_coin::Transaction`.
+    pub fn from_bitcoin_hex(hex_str: &str) -> Result<Self, TxError> {
+        let bytes = hex::decode(hex_str.trim())
+            .map_err(|e| TxError::Script(ScriptError::WitnessError(format!("invalid hex: {e}"))))?;
+        let btc_tx: bitcoin::Transaction = bitcoin::consensus::encode::deserialize(&bytes)
+            .map_err(|e| {
+                TxError::Script(ScriptError::WitnessError(format!(
+                    "invalid Bitcoin raw transaction: {e}"
+                )))
+            })?;
+        Self::from_bitcoin_tx(&btc_tx)
+    }
+
+    fn verify_bitcoin_input(&self, input_idx: usize, prevouts: &[TxOutput]) -> Result<(), TxError> {
+        use bitcoin::{
+            hashes::Hash as BtcHash,
+            key::TweakedPublicKey,
+            secp256k1::{ecdsa::Signature as BtcEcdsaSig, schnorr::Signature as BtcSchnorrSig, Message, PublicKey as BtcPubKey, Secp256k1},
+            sighash::{Prevouts, SighashCache},
+            taproot::ControlBlock,
+            Amount, EcdsaSighashType, ScriptBuf, TapLeafHash, TapSighashType, TxOut,
+        };
+
+        let btc_tx = self.to_bitcoin_tx();
+        let btc_prevouts: Vec<TxOut> = prevouts
+            .iter()
+            .map(|o| TxOut {
+                value: Amount::from_sat(o.value),
+                script_pubkey: o.script_pubkey.to_bitcoin_script(),
+            })
+            .collect();
+
+        let spk = &btc_prevouts[input_idx].script_pubkey;
+        let value = btc_prevouts[input_idx].value;
+        let txin = &btc_tx.input[input_idx];
+        let secp = Secp256k1::verification_only();
+        let mut cache = SighashCache::new(&btc_tx);
+
+        // 1. Taproot P2TR (`OP_1 <32B>`): BIP-341 key-path or script-path spend.
+        if spk.is_p2tr() {
+            if !txin.script_sig.is_empty() || txin.witness.is_empty() {
+                return Err(TxError::Script(ScriptError::EvalFalse));
+            }
+            let output_xonly = bitcoin::XOnlyPublicKey::from_slice(&spk.as_bytes()[2..34])
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            let mut witness_items: Vec<&[u8]> = txin.witness.iter().collect();
+            if witness_items.last().is_some_and(|w| w.first() == Some(&0x50)) && witness_items.len() >= 2 {
+                witness_items.pop(); // BIP-341 annex
+            }
+
+            if witness_items.len() == 1 {
+                // Key-path spend
+                let raw_sig = witness_items[0];
+                let (sig_bytes, sighash_ty) = match raw_sig.len() {
+                    64 => (raw_sig, TapSighashType::Default),
+                    65 => (
+                        &raw_sig[..64],
+                        TapSighashType::from_consensus_u8(raw_sig[64])
+                            .map_err(|_| TxError::Script(ScriptError::EvalFalse))?,
+                    ),
+                    _ => return Err(TxError::Script(ScriptError::EvalFalse)),
+                };
+                let sighash = cache
+                    .taproot_key_spend_signature_hash(
+                        input_idx,
+                        &Prevouts::All(&btc_prevouts),
+                        sighash_ty,
+                    )
+                    .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+                let msg = Message::from_digest_slice(sighash.as_ref())
+                    .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+                let sig = BtcSchnorrSig::from_slice(sig_bytes)
+                    .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+                secp.verify_schnorr(&sig, &msg, &output_xonly)
+                    .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+                return Ok(());
+            } else if witness_items.len() >= 2 {
+                // Script-path spend
+                let cb_bytes = witness_items[witness_items.len() - 1];
+                let tap_script_bytes = witness_items[witness_items.len() - 2];
+                let cb = ControlBlock::decode(cb_bytes)
+                    .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+                let tap_script = bitcoin::Script::from_bytes(tap_script_bytes);
+                let tweaked = TweakedPublicKey::dangerous_assume_tweaked(output_xonly);
+                if !cb.verify_taproot_commitment(&secp, tweaked.to_x_only_public_key(), tap_script) {
+                    return Err(TxError::Script(ScriptError::EvalFalse));
+                }
+                let leaf_hash = TapLeafHash::from_script(tap_script, bitcoin::taproot::LeafVersion::TapScript);
+                let sighash = cache
+                    .taproot_script_spend_signature_hash(
+                        input_idx,
+                        &Prevouts::All(&btc_prevouts),
+                        leaf_hash,
+                        TapSighashType::Default,
+                    )
+                    .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+                let parsed = Script::from_bitcoin_script(tap_script)?;
+                let mut stack: Vec<Vec<u8>> = witness_items[..witness_items.len() - 2]
+                    .iter()
+                    .map(|x| x.to_vec())
+                    .collect();
+                let ctx = ScriptContext {
+                    sighash: sighash.to_byte_array(),
+                    tx_lock_time: self.lock_time,
+                    input_sequence: txin.sequence.0,
+                    witness: &[],
+                };
+                execute_bitcoin_script(&parsed.ops, &mut stack, &ctx)?;
+                return Ok(());
+            }
+            return Err(TxError::Script(ScriptError::EvalFalse));
+        }
+
+        // 2. Native SegWit v0 P2WPKH (`OP_0 <20B>`).
+        if spk.is_p2wpkh() {
+            if !txin.script_sig.is_empty() || txin.witness.len() != 2 {
+                return Err(TxError::Script(ScriptError::EvalFalse));
+            }
+            let sig_raw = &txin.witness[0];
+            let pk_raw = &txin.witness[1];
+            let expected_pkh = &spk.as_bytes()[2..22];
+            if crate::crypto::hash160(pk_raw) != expected_pkh {
+                return Err(TxError::Script(ScriptError::EqualVerifyFailed));
+            }
+            let Some((&ht_byte, der)) = sig_raw.split_last() else {
+                return Err(TxError::Script(ScriptError::EvalFalse));
+            };
+            let hash_ty = EcdsaSighashType::from_standard(ht_byte as u32)
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            let sighash = cache
+                .p2wpkh_signature_hash(input_idx, spk, value, hash_ty)
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            let msg = Message::from_digest_slice(sighash.as_ref())
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            let sig = BtcEcdsaSig::from_der(der)
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            let pk = BtcPubKey::from_slice(pk_raw)
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            secp.verify_ecdsa(&msg, &sig, &pk)
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            return Ok(());
+        }
+
+        // 3. Native SegWit v0 P2WSH (`OP_0 <32B>`).
+        if spk.is_p2wsh() {
+            if !txin.script_sig.is_empty() || txin.witness.is_empty() {
+                return Err(TxError::Script(ScriptError::EvalFalse));
+            }
+            let ws_bytes = txin.witness.iter().last().unwrap();
+            if sha256(ws_bytes) != spk.as_bytes()[2..34] {
+                return Err(TxError::Script(ScriptError::EqualVerifyFailed));
+            }
+            let ws_btc = bitcoin::Script::from_bytes(ws_bytes);
+            let parsed_ws = Script::from_bitcoin_script(ws_btc)?;
+            let sighash = cache
+                .p2wsh_signature_hash(input_idx, ws_btc, value, EcdsaSighashType::All)
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            let mut stack: Vec<Vec<u8>> = txin
+                .witness
+                .iter()
+                .take(txin.witness.len() - 1)
+                .map(|w| w.to_vec())
+                .collect();
+            let ctx = ScriptContext {
+                sighash: sighash.to_byte_array(),
+                tx_lock_time: self.lock_time,
+                input_sequence: txin.sequence.0,
+                witness: &[],
+            };
+            execute_bitcoin_script(&parsed_ws.ops, &mut stack, &ctx)?;
+            return Ok(());
+        }
+
+        // 4. Nested SegWit / P2SH (`OP_HASH160 <20B> OP_EQUAL`).
+        if spk.is_p2sh() {
+            let mut items: Vec<Vec<u8>> = Vec::new();
+            for inst in txin.script_sig.instructions() {
+                match inst {
+                    Ok(bitcoin::script::Instruction::PushBytes(b)) => items.push(b.as_bytes().to_vec()),
+                    Ok(bitcoin::script::Instruction::Op(bitcoin::opcodes::all::OP_PUSHBYTES_0)) => items.push(vec![]),
+                    _ => return Err(TxError::Script(ScriptError::EvalFalse)),
+                }
+            }
+            let redeem_bytes = items.pop().ok_or(TxError::Script(ScriptError::EvalFalse))?;
+            if crate::crypto::hash160(&redeem_bytes) != spk.as_bytes()[2..22] {
+                return Err(TxError::Script(ScriptError::EqualVerifyFailed));
+            }
+            let redeem_btc = ScriptBuf::from_bytes(redeem_bytes);
+            if redeem_btc.is_p2wpkh() && items.is_empty() && txin.witness.len() == 2 {
+                let sig_raw = &txin.witness[0];
+                let pk_raw = &txin.witness[1];
+                if crate::crypto::hash160(pk_raw) != &redeem_btc.as_bytes()[2..22] {
+                    return Err(TxError::Script(ScriptError::EqualVerifyFailed));
+                }
+                let Some((&ht_byte, der)) = sig_raw.split_last() else {
+                    return Err(TxError::Script(ScriptError::EvalFalse));
+                };
+                let hash_ty = EcdsaSighashType::from_standard(ht_byte as u32)
+                    .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+                let sighash = cache
+                    .p2wpkh_signature_hash(input_idx, &redeem_btc, value, hash_ty)
+                    .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+                let msg = Message::from_digest_slice(sighash.as_ref())
+                    .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+                let sig = BtcEcdsaSig::from_der(der)
+                    .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+                let pk = BtcPubKey::from_slice(pk_raw)
+                    .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+                secp.verify_ecdsa(&msg, &sig, &pk)
+                    .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+                return Ok(());
+            }
+            if redeem_btc.is_p2wsh() && items.is_empty() && !txin.witness.is_empty() {
+                let ws_bytes = txin.witness.iter().last().unwrap();
+                if sha256(ws_bytes) != redeem_btc.as_bytes()[2..34] {
+                    return Err(TxError::Script(ScriptError::EqualVerifyFailed));
+                }
+                let ws_btc = bitcoin::Script::from_bytes(ws_bytes);
+                let parsed_ws = Script::from_bitcoin_script(ws_btc)?;
+                let sighash = cache
+                    .p2wsh_signature_hash(input_idx, ws_btc, value, EcdsaSighashType::All)
+                    .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+                let mut stack: Vec<Vec<u8>> = txin
+                    .witness
+                    .iter()
+                    .take(txin.witness.len() - 1)
+                    .map(|w| w.to_vec())
+                    .collect();
+                let ctx = ScriptContext {
+                    sighash: sighash.to_byte_array(),
+                    tx_lock_time: self.lock_time,
+                    input_sequence: txin.sequence.0,
+                    witness: &[],
+                };
+                execute_bitcoin_script(&parsed_ws.ops, &mut stack, &ctx)?;
+                return Ok(());
+            }
+
+            let parsed_redeem = Script::from_bitcoin_script(&redeem_btc)?;
+            let sighash = cache
+                .legacy_signature_hash(input_idx, &redeem_btc, EcdsaSighashType::All.to_u32())
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            let ctx = ScriptContext {
+                sighash: sighash.to_byte_array(),
+                tx_lock_time: self.lock_time,
+                input_sequence: txin.sequence.0,
+                witness: &[],
+            };
+            execute_bitcoin_script(&parsed_redeem.ops, &mut items, &ctx)?;
+            return Ok(());
+        }
+
+        // 5. Legacy P2PKH (`OP_DUP OP_HASH160 <20B> OP_EQUALVERIFY OP_CHECKSIG`).
+        if spk.is_p2pkh() && txin.witness.is_empty() {
+            let mut items: Vec<Vec<u8>> = Vec::new();
+            for inst in txin.script_sig.instructions() {
+                if let Ok(bitcoin::script::Instruction::PushBytes(b)) = inst {
+                    items.push(b.as_bytes().to_vec());
+                } else {
+                    return Err(TxError::Script(ScriptError::EvalFalse));
+                }
+            }
+            if items.len() != 2 {
+                return Err(TxError::Script(ScriptError::EvalFalse));
+            }
+            let sig_raw = &items[0];
+            let pk_raw = &items[1];
+            if crate::crypto::hash160(pk_raw) != &spk.as_bytes()[3..23] {
+                return Err(TxError::Script(ScriptError::EqualVerifyFailed));
+            }
+            let Some((&ht_byte, der)) = sig_raw.split_last() else {
+                return Err(TxError::Script(ScriptError::EvalFalse));
+            };
+            let sighash = cache
+                .legacy_signature_hash(input_idx, spk, ht_byte as u32)
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            let msg = Message::from_digest_slice(sighash.as_ref())
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            let sig = BtcEcdsaSig::from_der(der)
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            let pk = BtcPubKey::from_slice(pk_raw)
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            secp.verify_ecdsa(&msg, &sig, &pk)
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
+            return Ok(());
+        }
+
+        Err(TxError::Script(ScriptError::EvalFalse))
     }
 }

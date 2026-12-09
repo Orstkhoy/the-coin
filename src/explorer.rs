@@ -16,6 +16,7 @@ use crate::blockchain::Blockchain;
 use crate::constants::{block_subsidy, format_coins, MAX_BLOCK_WEIGHT, MAX_SUPPLY};
 use crate::crypto::{decode_address, hash_to_hex, DecodedAddress};
 use crate::difficulty::difficulty_ratio;
+use crate::ledger::networks::{address_from_bitcoin_script, currency_spec_json};
 use crate::merkle::verify_merkle_proof;
 use crate::script::{Opcode, Script};
 use crate::storage::Storage;
@@ -74,34 +75,146 @@ fn allow_ip(map: &mut HashMap<String, (Instant, u32)>, ip: &str) -> bool {
 fn handle_request(stream: &mut TcpStream, storage: &Storage) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut buf = [0u8; 8192];
-    let Ok(n) = stream.read(&mut buf) else {
-        return;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if raw.len() > 32768 {
+                    return;
+                }
+            }
+        }
     };
-    if n == 0 {
+    let head_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut lines = head_str.lines();
+    let mut parts = lines.next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or("/").to_string();
+
+    let mut content_length: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0).min(524_288);
+            }
+        }
+    }
+
+    if method == "POST" && (path == "/api/tx" || path == "/transactions/send") {
+        while raw.len() - header_end < content_length {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let body = String::from_utf8_lossy(&raw[header_end..raw.len().min(header_end + content_length)])
+            .trim()
+            .to_string();
+        let raw_hex = if body.starts_with('{') {
+            serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.get("tx")
+                        .or_else(|| v.get("hex"))
+                        .and_then(|x| x.as_str())
+                        .map(String::from)
+                })
+                .unwrap_or(body)
+        } else {
+            body
+        };
+
+        let tx = match Transaction::from_bitcoin_hex(&raw_hex) {
+            Ok(t) => t,
+            Err(e) => {
+                send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() }));
+                return;
+            }
+        };
+        let txid = tx.txid_hex();
+        match storage.load_chain() {
+            Ok(mut chain) => {
+                if let Err(e) = chain.add_to_mempool(tx.clone()) {
+                    send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() }));
+                    return;
+                }
+                if let Err(e) = storage.save_chain(&chain) {
+                    send_json(
+                        stream,
+                        "500 Internal Server Error",
+                        &json!({ "error": e.to_string() }),
+                    );
+                    return;
+                }
+                // Also notify co-located local P2P node if running (e.g. inside `serve`).
+                let local_p2p = format!("127.0.0.1:{}", chain.network.params().default_p2p_port);
+                let _ = crate::network::broadcast_tx(&local_p2p, &tx, chain.network);
+                send_json(stream, "200 OK", &json!({ "txid": txid, "status": "queued" }));
+            }
+            Err(e) => send_json(
+                stream,
+                "500 Internal Server Error",
+                &json!({ "error": e.to_string() }),
+            ),
+        }
         return;
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/");
 
     if method != "GET" && method != "HEAD" {
         send_json(
             stream,
             "405 Method Not Allowed",
-            &json!({ "error": "Public explorer is strictly read-only" }),
+            &json!({ "error": "Public explorer is strictly read-only (only signed POST /api/tx broadcast allowed)" }),
         );
         return;
     }
 
-    match path {
+    match path.as_str() {
         "/" | "/index.html" => {
             send_http(stream, "200 OK", "text/html; charset=utf-8", EXPLORER_HTML);
         }
         "/api/status" => match storage.load_chain() {
             Ok(chain) => send_json(stream, "200 OK", &build_status(&chain)),
+            Err(e) => send_json(
+                stream,
+                "500 Internal Server Error",
+                &json!({ "error": e.to_string() }),
+            ),
+        },
+        "/api/network-params" => match storage.load_chain() {
+            Ok(chain) => send_json(stream, "200 OK", &currency_spec_json(chain.network)),
+            Err(e) => send_json(
+                stream,
+                "500 Internal Server Error",
+                &json!({ "error": e.to_string() }),
+            ),
+        },
+        "/api/fee-estimates" => match storage.load_chain() {
+            Ok(chain) => {
+                let rates: Vec<f64> = chain.mempool.entries.values().map(|e| e.fee_rate()).collect();
+                let fast = if rates.is_empty() {
+                    2
+                } else {
+                    (rates.iter().cloned().fold(0.0_f64, f64::max).ceil() as u64).max(1)
+                };
+                send_json(
+                    stream,
+                    "200 OK",
+                    &json!({
+                        "1": fast,
+                        "3": fast.max(1),
+                        "6": 1,
+                        "144": 1,
+                    }),
+                );
+            }
             Err(e) => send_json(
                 stream,
                 "500 Internal Server Error",
@@ -126,6 +239,27 @@ fn handle_request(stream: &mut TcpStream, storage: &Storage) {
                 ),
             }
         }
+        p if p.starts_with("/api/tx/") && p.ends_with("/hex") => {
+            let txid = percent_decode(
+                p.trim_start_matches("/api/tx/")
+                    .trim_end_matches("/hex"),
+            );
+            match storage.load_chain() {
+                Ok(chain) => match find_raw_tx_hex(&chain, &txid) {
+                    Some(hex_str) => send_http(stream, "200 OK", "text/plain; charset=utf-8", &hex_str),
+                    None => send_json(
+                        stream,
+                        "404 Not Found",
+                        &json!({ "error": format!("Transaction '{txid}' not found") }),
+                    ),
+                },
+                Err(e) => send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                ),
+            }
+        }
         p if p.starts_with("/api/tx/") => {
             let txid = percent_decode(p.trim_start_matches("/api/tx/"));
             match storage.load_chain() {
@@ -136,6 +270,40 @@ fn handle_request(stream: &mut TcpStream, storage: &Storage) {
                         "404 Not Found",
                         &json!({ "error": format!("Transaction '{txid}' not found") }),
                     ),
+                },
+                Err(e) => send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        p if p.starts_with("/api/address/") && p.ends_with("/utxo") => {
+            let addr = percent_decode(
+                p.trim_start_matches("/api/address/")
+                    .trim_end_matches("/utxo"),
+            );
+            match storage.load_chain() {
+                Ok(chain) => match address_utxos_esplora_json(&chain, &addr) {
+                    Ok(v) => send_json(stream, "200 OK", &v),
+                    Err(msg) => send_json(stream, "400 Bad Request", &json!({ "error": msg })),
+                },
+                Err(e) => send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        p if p.starts_with("/api/address/") && p.ends_with("/txs") => {
+            let addr = percent_decode(
+                p.trim_start_matches("/api/address/")
+                    .trim_end_matches("/txs"),
+            );
+            match storage.load_chain() {
+                Ok(chain) => match address_txs_json(&chain, &addr) {
+                    Ok(v) => send_json(stream, "200 OK", &v),
+                    Err(msg) => send_json(stream, "400 Bad Request", &json!({ "error": msg })),
                 },
                 Err(e) => send_json(
                     stream,
@@ -476,6 +644,95 @@ fn address_detail_json(chain: &Blockchain, addr: &str) -> Result<Value, String> 
         "utxo_count": utxos.len(),
         "utxos": utxo_list,
     }))
+}
+
+fn find_raw_tx_hex(chain: &Blockchain, query: &str) -> Option<String> {
+    let q = query.to_ascii_lowercase();
+    for b in &chain.blocks {
+        if let Some(tx) = b.transactions.iter().find(|t| t.txid_hex() == q) {
+            return Some(tx.to_bitcoin_hex());
+        }
+    }
+    for entry in chain.mempool.entries.values() {
+        if entry.tx.txid_hex() == q {
+            return Some(entry.tx.to_bitcoin_hex());
+        }
+    }
+    None
+}
+
+fn address_utxos_esplora_json(chain: &Blockchain, addr: &str) -> Result<Value, String> {
+    let script = Script::from_address(addr, chain.network).map_err(|e| e.to_string())?;
+    let btc_spk_hex = hex::encode(script.to_bitcoin_script().as_bytes());
+    let maturity = chain.network.params().coinbase_maturity;
+    let tip_h = chain.height();
+    let utxos = chain.utxo_set.find_by_script(&script);
+    let arr: Vec<Value> = utxos
+        .iter()
+        .map(|(op, e)| {
+            let block_hash = chain
+                .blocks
+                .get(e.height as usize)
+                .map(|b| b.hash_hex())
+                .unwrap_or_default();
+            let spendable =
+                !e.is_coinbase || (tip_h + 1).saturating_sub(e.height) >= maturity;
+            json!({
+                "txid": hash_to_hex(&op.txid),
+                "vout": op.vout,
+                "value": e.output.value,
+                "scriptpubkey": btc_spk_hex,
+                "is_coinbase": e.is_coinbase,
+                "spendable": spendable,
+                "status": {
+                    "confirmed": true,
+                    "block_height": e.height,
+                    "block_hash": block_hash,
+                }
+            })
+        })
+        .collect();
+    Ok(json!(arr))
+}
+
+fn address_txs_json(chain: &Blockchain, addr: &str) -> Result<Value, String> {
+    let script = Script::from_address(addr, chain.network).map_err(|e| e.to_string())?;
+    let mut results = Vec::new();
+    for block in chain.blocks.iter().rev() {
+        for tx in &block.transactions {
+            let touches = tx.outputs.iter().any(|o| o.script_pubkey == script);
+            if touches {
+                let mut v = tx_summary_json(tx);
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("confirmed".into(), json!(true));
+                    obj.insert("block_height".into(), json!(block.height));
+                    obj.insert(
+                        "output_addresses".into(),
+                        json!(tx
+                            .outputs
+                            .iter()
+                            .filter_map(|o| address_from_bitcoin_script(
+                                &o.script_pubkey.to_bitcoin_script(),
+                                chain.network
+                            )
+                            .ok())
+                            .collect::<Vec<_>>()),
+                    );
+                }
+                results.push(v);
+            }
+        }
+    }
+    for entry in chain.mempool.entries.values() {
+        if entry.tx.outputs.iter().any(|o| o.script_pubkey == script) {
+            let mut v = tx_summary_json(&entry.tx);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("confirmed".into(), json!(false));
+            }
+            results.push(v);
+        }
+    }
+    Ok(json!(results))
 }
 
 fn percent_decode(s: &str) -> String {

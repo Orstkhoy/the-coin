@@ -140,8 +140,9 @@ impl UtxoSet {
         let maturity = network.params().coinbase_maturity;
         let mut seen_inputs = HashSet::new();
         let mut input_sum: u64 = 0;
+        let mut prevouts = Vec::with_capacity(tx.inputs.len());
 
-        for (idx, inp) in tx.inputs.iter().enumerate() {
+        for inp in &tx.inputs {
             let op = OutPoint::new(inp.prev_txid, inp.prev_vout);
             if !seen_inputs.insert(op.clone()) {
                 return Err(TxError::DuplicateInput(hash_to_hex(&op.txid), op.vout));
@@ -162,10 +163,14 @@ impl UtxoSet {
                 }
             }
 
-            tx.verify_input(idx, &entry.output)?;
             input_sum = input_sum
                 .checked_add(entry.output.value)
                 .ok_or(TxError::Overflow)?;
+            prevouts.push(entry.output.clone());
+        }
+
+        for idx in 0..tx.inputs.len() {
+            tx.verify_input_with_prevouts(idx, &prevouts)?;
         }
 
         let mut output_sum: u64 = 0;

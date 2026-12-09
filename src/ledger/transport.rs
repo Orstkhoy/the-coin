@@ -1,0 +1,1071 @@
+//! Ledger Hardware Wallet transports (Speculos TCP, USB HID, and an in-process
+//! Ledger Bitcoin APDU Protocol Software Signer implementing `Transport`).
+//!
+//! TCP & HID transports adapted directly from
+//! `LedgerHQ/app-bitcoin/bitcoin_client_rs/examples/ledger_hwi/src/transport.rs` (Apache-2.0).
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::str::FromStr;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint, Xpriv, Xpub};
+use bitcoin::consensus::encode::Encodable;
+use bitcoin::hashes::{sha256, Hash};
+use bitcoin::secp256k1::Secp256k1;
+use bitcoin::Network as BtcNetwork;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+use ledger_bitcoin_client::apdu::{
+    APDUCommand, BitcoinCommandCode, Cla, ClientCommandCode, FrameworkCommandCode, StatusWord,
+};
+use ledger_bitcoin_client::async_client::Transport as AsyncTransport;
+use ledger_bitcoin_client::client::Transport as SyncTransport;
+use ledger_bitcoin_client::wallet::{Version as PolicyVersion, WalletPolicy, WalletPubKey};
+use miniscript::{Descriptor, DescriptorPublicKey};
+
+use super::psbt_signer::sign_psbt_with_xpriv;
+use super::psbt_v2::{Input as V2Input, Map as V2Map, Output as V2Output, PsbtV2};
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Synchronous & asynchronous TCP transport to the Ledger Speculos emulator (`127.0.0.1:9999`).
+pub struct SpeculosTransport {
+    addr: SocketAddr,
+    conn: Mutex<Option<TcpStream>>,
+}
+
+impl SpeculosTransport {
+    pub fn new(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            conn: Mutex::new(None),
+        }
+    }
+
+    pub fn default_speculos() -> Self {
+        Self::new("127.0.0.1:9999".parse().expect("valid socket addr"))
+    }
+
+    fn exchange_sync(&self, command: &APDUCommand) -> Result<(StatusWord, Vec<u8>), String> {
+        let mut guard = self.conn.lock().map_err(|_| "speculos lock poisoned".to_string())?;
+        if guard.is_none() {
+            let stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(3))
+                .map_err(|e| format!("failed to connect to Speculos at {}: {e}", self.addr))?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+            *guard = Some(stream);
+        }
+        let stream = guard.as_mut().unwrap();
+        let bytes = command.encode();
+        let mut req = Vec::with_capacity(4 + bytes.len());
+        req.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        req.extend_from_slice(&bytes);
+        stream.write_all(&req).map_err(|e| format!("speculos write: {e}"))?;
+        stream.flush().map_err(|e| format!("speculos flush: {e}"))?;
+
+        let mut len_buf = [0u8; 4];
+        stream
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("speculos read len: {e}"))?;
+        let resp_len = u32::from_be_bytes(len_buf) as usize;
+        if resp_len > 65536 {
+            return Err("speculos response too large".into());
+        }
+        let mut resp = vec![0u8; resp_len + 2];
+        stream
+            .read_exact(&mut resp)
+            .map_err(|e| format!("speculos read body: {e}"))?;
+        let sw = u16::from_be_bytes([resp[resp_len], resp[resp_len + 1]]);
+        Ok((StatusWord::from(sw), resp[..resp_len].to_vec()))
+    }
+}
+
+impl SyncTransport for SpeculosTransport {
+    type Error = String;
+    fn exchange(&self, command: &APDUCommand) -> Result<(StatusWord, Vec<u8>), Self::Error> {
+        self.exchange_sync(command)
+    }
+}
+
+#[async_trait]
+impl AsyncTransport for SpeculosTransport {
+    type Error = String;
+    async fn exchange(&self, command: &APDUCommand) -> Result<(StatusWord, Vec<u8>), Self::Error> {
+        self.exchange_sync(command)
+    }
+}
+
+/// Physical USB HID Ledger hardware wallet transport (enabled with `--features hardware-hid`).
+#[cfg(feature = "hardware-hid")]
+pub struct HardwareHidTransport {
+    inner: ledger_transport_hid::TransportNativeHID,
+}
+
+#[cfg(feature = "hardware-hid")]
+impl HardwareHidTransport {
+    pub fn open() -> Result<Self, String> {
+        let api = hidapi::HidApi::new().map_err(|e| format!("HIDAPI init failed: {e}"))?;
+        let inner = ledger_transport_hid::TransportNativeHID::new(&api)
+            .map_err(|e| format!("No Ledger USB HID device found: {e}"))?;
+        Ok(Self { inner })
+    }
+}
+
+#[cfg(feature = "hardware-hid")]
+impl SyncTransport for HardwareHidTransport {
+    type Error = String;
+    fn exchange(&self, cmd: &APDUCommand) -> Result<(StatusWord, Vec<u8>), Self::Error> {
+        let apdu_cmd = ledger_apdu::APDUCommand {
+            cla: cmd.cla,
+            ins: cmd.ins,
+            p1: cmd.p1,
+            p2: cmd.p2,
+            data: cmd.data.clone(),
+        };
+        let ans = self
+            .inner
+            .exchange(&apdu_cmd)
+            .map_err(|e| format!("Ledger USB HID exchange failed: {e}"))?;
+        Ok((StatusWord::from(ans.retcode()), ans.data().to_vec()))
+    }
+}
+
+#[cfg(feature = "hardware-hid")]
+#[async_trait]
+impl AsyncTransport for HardwareHidTransport {
+    type Error = String;
+    async fn exchange(&self, cmd: &APDUCommand) -> Result<(StatusWord, Vec<u8>), Self::Error> {
+        SyncTransport::exchange(self, cmd)
+    }
+}
+
+// ============================================================================
+// Pure-Rust In-Process Ledger Bitcoin App APDU Server (`SoftwareLedgerDevice`)
+// ============================================================================
+// Allows `ledger_bitcoin_client::BitcoinClient` to run the FULL Ledger Merkleized
+// APDU protocol (WalletPolicy registration + HMAC, paranoid address checks,
+// ClientCommandInterpreter preimage/Merkle-proof exchange, and PSBTv2 signing)
+// with zero external hardware required.
+
+fn encode_varint(n: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    match n {
+        0..=0xFC => out.push(n as u8),
+        0xFD..=0xFFFF => {
+            out.push(0xFD);
+            out.extend_from_slice(&(n as u16).to_le_bytes());
+        }
+        0x10000..=0xFFFF_FFFF => {
+            out.push(0xFE);
+            out.extend_from_slice(&(n as u32).to_le_bytes());
+        }
+        _ => {
+            out.push(0xFF);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn decode_varint(data: &mut &[u8]) -> Result<u64, String> {
+    if data.is_empty() {
+        return Err("unexpected EOF in varint".into());
+    }
+    let first = data[0];
+    *data = &data[1..];
+    match first {
+        0..=0xFC => Ok(first as u64),
+        0xFD => {
+            if data.len() < 2 {
+                return Err("truncated u16 varint".into());
+            }
+            let v = u16::from_le_bytes([data[0], data[1]]) as u64;
+            *data = &data[2..];
+            Ok(v)
+        }
+        0xFE => {
+            if data.len() < 4 {
+                return Err("truncated u32 varint".into());
+            }
+            let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as u64;
+            *data = &data[4..];
+            Ok(v)
+        }
+        0xFF => {
+            if data.len() < 8 {
+                return Err("truncated u64 varint".into());
+            }
+            let v = u64::from_le_bytes(data[..8].try_into().unwrap());
+            *data = &data[8..];
+            Ok(v)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum FetchKind {
+    Preimage {
+        hash: [u8; 32],
+        strip_leaf_prefix: bool,
+        buf: Vec<u8>,
+        expected_len: Option<usize>,
+    },
+    MerkleLeaf {
+        root: [u8; 32],
+        tree_size: u64,
+        index: u64,
+    },
+}
+
+#[derive(Debug)]
+enum SessionPhase {
+    GetWalletPolicyBytes,
+    GetWalletDescriptor(Vec<u8>), // holds raw serialized policy
+    GetWalletKeys {
+        version: u8,
+        name: String,
+        desc: String,
+        n_keys: usize,
+        keys_root: [u8; 32],
+        collected_keys: Vec<String>,
+        change: bool,
+        address_index: u32,
+    },
+    FetchGlobalKeys,
+    FetchGlobalVals,
+    FetchInputCommitments,
+    FetchInputMapKeys(usize),
+    FetchInputMapVals(usize),
+    FetchOutputCommitments,
+    FetchOutputMapKeys(usize),
+    FetchOutputMapVals(usize),
+    Yielding,
+}
+
+#[derive(Debug)]
+struct ActivePsbtSession {
+    phase: SessionPhase,
+    current_fetch: Option<FetchKind>,
+    pending_list_items: Vec<Vec<u8>>,
+    target_count: usize,
+    // For GetWalletAddress or SignPSBT:
+    global_n: usize,
+    global_keys_root: [u8; 32],
+    global_vals_root: [u8; 32],
+    n_inputs: usize,
+    inputs_root: [u8; 32],
+    n_outputs: usize,
+    outputs_root: [u8; 32],
+    global_keys: Vec<Vec<u8>>,
+    global_vals: Vec<Vec<u8>>,
+    input_commitments: Vec<(usize, [u8; 32], [u8; 32])>,
+    output_commitments: Vec<(usize, [u8; 32], [u8; 32])>,
+    input_maps: Vec<V2Input>,
+    output_maps: Vec<V2Output>,
+    tmp_keys: Vec<Vec<u8>>,
+    yield_queue: VecDeque<Vec<u8>>,
+}
+
+impl ActivePsbtSession {
+    fn start_preimage(hash: [u8; 32], strip_leaf_prefix: bool) -> (FetchKind, Vec<u8>) {
+        let mut cmd = Vec::with_capacity(34);
+        cmd.push(ClientCommandCode::GetPreimage as u8);
+        cmd.push(0x00);
+        cmd.extend_from_slice(&hash);
+        let fk = FetchKind::Preimage {
+            hash,
+            strip_leaf_prefix,
+            buf: Vec::new(),
+            expected_len: None,
+        };
+        (fk, cmd)
+    }
+
+    fn start_merkle_leaf(root: [u8; 32], tree_size: u64, index: u64) -> (FetchKind, Vec<u8>) {
+        let mut cmd = Vec::with_capacity(1 + 32 + 16);
+        cmd.push(ClientCommandCode::GetMerkleLeafProof as u8);
+        cmd.extend_from_slice(&root);
+        cmd.extend(encode_varint(tree_size));
+        cmd.extend(encode_varint(index));
+        let fk = FetchKind::MerkleLeaf {
+            root,
+            tree_size,
+            index,
+        };
+        (fk, cmd)
+    }
+}
+
+/// Pure-Rust in-process Ledger Bitcoin App APDU emulator.
+/// Uses the exact Ledger Bitcoin APDU protocol (`WalletPolicy`, Merkleized maps, `Yield` responses)
+/// backed by a BIP-32 master `Xpriv` and an internal HMAC key.
+pub struct SoftwareLedgerDevice {
+    master_xprv: Xpriv,
+    hmac_key: [u8; 32],
+    btc_network: BtcNetwork,
+    session: Mutex<Option<ActivePsbtSession>>,
+}
+
+impl SoftwareLedgerDevice {
+    pub fn from_xprv(master_xprv: Xpriv) -> Self {
+        let secp = Secp256k1::new();
+        let mut hmac_material = Vec::from(&b"ledger-software-hmac:"[..]);
+        hmac_material.extend_from_slice(&master_xprv.private_key.secret_bytes());
+        hmac_material.extend_from_slice(&master_xprv.fingerprint(&secp).to_bytes());
+        let hmac_key = sha256::Hash::hash(&hmac_material).to_byte_array();
+        let btc_network = match master_xprv.network {
+            bitcoin::network::NetworkKind::Main => BtcNetwork::Bitcoin,
+            bitcoin::network::NetworkKind::Test => BtcNetwork::Testnet,
+        };
+        Self {
+            btc_network,
+            master_xprv,
+            hmac_key,
+            session: Mutex::new(None),
+        }
+    }
+
+    pub fn fingerprint(&self) -> Fingerprint {
+        let secp = Secp256k1::new();
+        self.master_xprv.fingerprint(&secp)
+    }
+
+    fn compute_wallet_hmac(&self, wallet_id: &[u8; 32]) -> [u8; 32] {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.hmac_key).expect("hmac key");
+        mac.update(wallet_id);
+        mac.finalize().into_bytes().into()
+    }
+
+    fn handle_exchange(&self, cmd: &APDUCommand) -> Result<(StatusWord, Vec<u8>), String> {
+        // Framework CONTINUE_INTERRUPTED
+        if cmd.cla == Cla::Framework as u8
+            && cmd.ins == FrameworkCommandCode::ContinueInterrupted as u8
+        {
+            return self.step_session(&cmd.data);
+        }
+
+        if cmd.cla == Cla::Default as u8 && cmd.ins == BitcoinCommandCode::GetVersion as u8 {
+            let mut out = vec![1u8];
+            "Bitcoin".to_string().consensus_encode(&mut out).unwrap();
+            "2.2.3".to_string().consensus_encode(&mut out).unwrap();
+            vec![0x00u8].consensus_encode(&mut out).unwrap();
+            return Ok((StatusWord::OK, out));
+        }
+
+        if cmd.cla != Cla::Bitcoin as u8 {
+            return Ok((StatusWord::ClaNotSupported, Vec::new()));
+        }
+
+        if cmd.ins == BitcoinCommandCode::GetMasterFingerprint as u8 {
+            return Ok((StatusWord::OK, self.fingerprint().to_bytes().to_vec()));
+        }
+
+        if cmd.ins == BitcoinCommandCode::GetExtendedPubkey as u8 {
+            if cmd.data.len() < 2 {
+                return Ok((StatusWord::WrongDataLength, Vec::new()));
+            }
+            let len = cmd.data[1] as usize;
+            if cmd.data.len() != 2 + len * 4 {
+                return Ok((StatusWord::WrongDataLength, Vec::new()));
+            }
+            let mut steps = Vec::with_capacity(len);
+            for chunk in cmd.data[2..].chunks_exact(4) {
+                steps.push(ChildNumber::from(u32::from_be_bytes(chunk.try_into().unwrap())));
+            }
+            let path = DerivationPath::from(steps);
+            let secp = Secp256k1::new();
+            let child = self
+                .master_xprv
+                .derive_priv(&secp, &path)
+                .map_err(|e| e.to_string())?;
+            let xpub = Xpub::from_priv(&secp, &child);
+            return Ok((StatusWord::OK, xpub.to_string().into_bytes()));
+        }
+
+        if cmd.ins == BitcoinCommandCode::RegisterWallet as u8 {
+            let mut s = cmd.data.as_slice();
+            let len = decode_varint(&mut s)? as usize;
+            if s.len() != len {
+                return Ok((StatusWord::WrongDataLength, Vec::new()));
+            }
+            let wallet_id = sha256::Hash::hash(s).to_byte_array();
+            let hmac = self.compute_wallet_hmac(&wallet_id);
+            let mut out = Vec::with_capacity(64);
+            out.extend_from_slice(&wallet_id);
+            out.extend_from_slice(&hmac);
+            return Ok((StatusWord::OK, out));
+        }
+
+        if cmd.ins == BitcoinCommandCode::GetWalletAddress as u8 {
+            if cmd.data.len() != 1 + 32 + 32 + 1 + 4 {
+                return Ok((StatusWord::WrongDataLength, Vec::new()));
+            }
+            let mut wallet_id = [0u8; 32];
+            wallet_id.copy_from_slice(&cmd.data[1..33]);
+            let mut hmac = [0u8; 32];
+            hmac.copy_from_slice(&cmd.data[33..65]);
+            if hmac != [0u8; 32] && hmac != self.compute_wallet_hmac(&wallet_id) {
+                return Ok((StatusWord::IncorrectData, Vec::new()));
+            }
+            let change = cmd.data[65] != 0;
+            let address_index = u32::from_be_bytes(cmd.data[66..70].try_into().unwrap());
+
+            let (fk, ccmd) = ActivePsbtSession::start_preimage(wallet_id, false);
+            let sess = ActivePsbtSession {
+                phase: SessionPhase::GetWalletPolicyBytes,
+                current_fetch: Some(fk),
+                pending_list_items: Vec::new(),
+                target_count: 0,
+                global_n: 0,
+                global_keys_root: [0; 32],
+                global_vals_root: [0; 32],
+                n_inputs: 0,
+                inputs_root: [0; 32],
+                n_outputs: 0,
+                outputs_root: [0; 32],
+                global_keys: Vec::new(),
+                global_vals: Vec::new(),
+                input_commitments: Vec::new(),
+                output_commitments: Vec::new(),
+                input_maps: Vec::new(),
+                output_maps: Vec::new(),
+                tmp_keys: Vec::new(),
+                yield_queue: VecDeque::new(),
+            };
+            // Store address params inside GetWalletKeys placeholder on policy completion via initial values:
+            let mut sess = sess;
+            sess.target_count = if change { 1 } else { 0 };
+            sess.global_n = address_index as usize;
+            *self.session.lock().unwrap() = Some(sess);
+            return Ok((StatusWord::InterruptedExecution, ccmd));
+        }
+
+        if cmd.ins == BitcoinCommandCode::SignPSBT as u8 {
+            let mut s = cmd.data.as_slice();
+            let global_n = decode_varint(&mut s)? as usize;
+            if s.len() < 64 {
+                return Ok((StatusWord::WrongDataLength, Vec::new()));
+            }
+            let mut global_keys_root = [0u8; 32];
+            global_keys_root.copy_from_slice(&s[..32]);
+            let mut global_vals_root = [0u8; 32];
+            global_vals_root.copy_from_slice(&s[32..64]);
+            s = &s[64..];
+
+            let n_inputs = decode_varint(&mut s)? as usize;
+            if s.len() < 32 {
+                return Ok((StatusWord::WrongDataLength, Vec::new()));
+            }
+            let mut inputs_root = [0u8; 32];
+            inputs_root.copy_from_slice(&s[..32]);
+            s = &s[32..];
+
+            let n_outputs = decode_varint(&mut s)? as usize;
+            if s.len() < 32 + 32 + 32 {
+                return Ok((StatusWord::WrongDataLength, Vec::new()));
+            }
+            let mut outputs_root = [0u8; 32];
+            outputs_root.copy_from_slice(&s[..32]);
+            let mut wallet_id = [0u8; 32];
+            wallet_id.copy_from_slice(&s[32..64]);
+            let mut hmac = [0u8; 32];
+            hmac.copy_from_slice(&s[64..96]);
+            if hmac != [0u8; 32] && hmac != self.compute_wallet_hmac(&wallet_id) {
+                return Ok((StatusWord::IncorrectData, Vec::new()));
+            }
+
+            let (fk, ccmd) = if global_n > 0 {
+                ActivePsbtSession::start_merkle_leaf(global_keys_root, global_n as u64, 0)
+            } else if n_inputs > 0 {
+                ActivePsbtSession::start_merkle_leaf(inputs_root, n_inputs as u64, 0)
+            } else {
+                return Ok((StatusWord::IncorrectData, Vec::new()));
+            };
+
+            let phase = if global_n > 0 {
+                SessionPhase::FetchGlobalKeys
+            } else {
+                SessionPhase::FetchInputCommitments
+            };
+            let target_count = if global_n > 0 { global_n } else { n_inputs };
+
+            *self.session.lock().unwrap() = Some(ActivePsbtSession {
+                phase,
+                current_fetch: Some(fk),
+                pending_list_items: Vec::new(),
+                target_count,
+                global_n,
+                global_keys_root,
+                global_vals_root,
+                n_inputs,
+                inputs_root,
+                n_outputs,
+                outputs_root,
+                global_keys: Vec::new(),
+                global_vals: Vec::new(),
+                input_commitments: Vec::new(),
+                output_commitments: Vec::new(),
+                input_maps: Vec::new(),
+                output_maps: Vec::new(),
+                tmp_keys: Vec::new(),
+                yield_queue: VecDeque::new(),
+            });
+            return Ok((StatusWord::InterruptedExecution, ccmd));
+        }
+
+        if cmd.ins == BitcoinCommandCode::SignMessage as u8 {
+            return Ok((StatusWord::InsNotSupported, Vec::new()));
+        }
+
+        Ok((StatusWord::InsNotSupported, Vec::new()))
+    }
+
+    fn step_session(&self, data: &[u8]) -> Result<(StatusWord, Vec<u8>), String> {
+        let mut guard = self.session.lock().unwrap();
+        let Some(sess) = guard.as_mut() else {
+            return Ok((StatusWord::BadState, Vec::new()));
+        };
+
+        if matches!(sess.phase, SessionPhase::Yielding) {
+            if let Some(next_yield) = sess.yield_queue.pop_front() {
+                let mut ccmd = Vec::with_capacity(1 + next_yield.len());
+                ccmd.push(ClientCommandCode::Yield as u8);
+                ccmd.extend_from_slice(&next_yield);
+                return Ok((StatusWord::InterruptedExecution, ccmd));
+            }
+            *guard = None;
+            return Ok((StatusWord::OK, Vec::new()));
+        }
+
+        let Some(fetch) = sess.current_fetch.take() else {
+            return Ok((StatusWord::BadState, Vec::new()));
+        };
+
+        match fetch {
+            FetchKind::MerkleLeaf {
+                root,
+                tree_size,
+                index,
+            } => {
+                if data.len() < 34 {
+                    return Ok((StatusWord::IncorrectData, Vec::new()));
+                }
+                let mut leaf_hash = [0u8; 32];
+                leaf_hash.copy_from_slice(&data[..32]);
+                let (fk, ccmd) = ActivePsbtSession::start_preimage(leaf_hash, true);
+                sess.current_fetch = Some(fk);
+                // Preserve root/tree_size/index context in phase fields already held in sess.
+                let _ = (root, tree_size, index);
+                return Ok((StatusWord::InterruptedExecution, ccmd));
+            }
+            FetchKind::Preimage {
+                hash,
+                strip_leaf_prefix,
+                mut buf,
+                mut expected_len,
+            } => {
+                if expected_len.is_none() {
+                    let mut s = data;
+                    let total_len = decode_varint(&mut s)? as usize;
+                    if s.is_empty() {
+                        return Ok((StatusWord::IncorrectData, Vec::new()));
+                    }
+                    let chunk_len = s[0] as usize;
+                    let chunk = &s[1..];
+                    if chunk.len() != chunk_len {
+                        return Ok((StatusWord::IncorrectData, Vec::new()));
+                    }
+                    buf.extend_from_slice(chunk);
+                    expected_len = Some(total_len);
+                } else {
+                    if data.len() < 2 {
+                        return Ok((StatusWord::IncorrectData, Vec::new()));
+                    }
+                    let n_elems = data[0] as usize;
+                    let elem_len = data[1] as usize;
+                    let payload = &data[2..];
+                    if payload.len() != n_elems * elem_len {
+                        return Ok((StatusWord::IncorrectData, Vec::new()));
+                    }
+                    buf.extend_from_slice(payload);
+                }
+
+                let total_len = expected_len.unwrap();
+                if buf.len() < total_len {
+                    sess.current_fetch = Some(FetchKind::Preimage {
+                        hash,
+                        strip_leaf_prefix,
+                        buf,
+                        expected_len: Some(total_len),
+                    });
+                    return Ok((
+                        StatusWord::InterruptedExecution,
+                        vec![ClientCommandCode::GetMoreElements as u8],
+                    ));
+                }
+
+                let actual_bytes = if strip_leaf_prefix && !buf.is_empty() {
+                    buf[1..].to_vec()
+                } else {
+                    buf
+                };
+                drop(guard);
+                return self.on_item_fetched(actual_bytes);
+            }
+        }
+    }
+
+    fn on_item_fetched(&self, item: Vec<u8>) -> Result<(StatusWord, Vec<u8>), String> {
+        let mut guard = self.session.lock().unwrap();
+        let sess = guard.as_mut().unwrap();
+
+        match &mut sess.phase {
+            SessionPhase::GetWalletPolicyBytes => {
+                // Parse serialized WalletPolicy
+                let version = *item.first().ok_or("empty policy")?;
+                let name_len = *item.get(1).ok_or("missing name len")? as usize;
+                let name = String::from_utf8(item[2..2 + name_len].to_vec())
+                    .map_err(|e| e.to_string())?;
+                let mut rest = &item[2 + name_len..];
+                let desc_len = decode_varint(&mut rest)? as usize;
+                if version == 2 {
+                    if rest.len() < 32 {
+                        return Err("truncated V2 descriptor hash".into());
+                    }
+                    let mut desc_hash = [0u8; 32];
+                    desc_hash.copy_from_slice(&rest[..32]);
+                    rest = &rest[32..];
+                    let _ = desc_len;
+                    let n_keys = decode_varint(&mut rest)? as usize;
+                    if rest.len() != 32 {
+                        return Err("missing keys root".into());
+                    }
+                    let mut keys_root = [0u8; 32];
+                    keys_root.copy_from_slice(rest);
+
+                    let change = sess.target_count != 0;
+                    let addr_idx = sess.global_n as u32;
+                    sess.phase = SessionPhase::GetWalletKeys {
+                        version,
+                        name,
+                        desc: String::new(),
+                        n_keys,
+                        keys_root,
+                        collected_keys: Vec::new(),
+                        change,
+                        address_index: addr_idx,
+                    };
+                    // Reuse GetWalletDescriptor phase to fetch descriptor template first!
+                    let mut meta = Vec::new();
+                    meta.extend_from_slice(&item);
+                    sess.phase = SessionPhase::GetWalletDescriptor(meta);
+                    let (fk, ccmd) = ActivePsbtSession::start_preimage(desc_hash, false);
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                } else {
+                    if rest.len() < desc_len {
+                        return Err("truncated V1 descriptor".into());
+                    }
+                    let desc = String::from_utf8(rest[..desc_len].to_vec())
+                        .map_err(|e| e.to_string())?;
+                    rest = &rest[desc_len..];
+                    let n_keys = decode_varint(&mut rest)? as usize;
+                    let mut keys_root = [0u8; 32];
+                    keys_root.copy_from_slice(rest);
+                    let change = sess.target_count != 0;
+                    let addr_idx = sess.global_n as u32;
+                    if n_keys == 0 {
+                        return Err("wallet policy has 0 keys".into());
+                    }
+                    sess.phase = SessionPhase::GetWalletKeys {
+                        version,
+                        name,
+                        desc,
+                        n_keys,
+                        keys_root,
+                        collected_keys: Vec::new(),
+                        change,
+                        address_index: addr_idx,
+                    };
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(keys_root, n_keys as u64, 0);
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+            }
+            SessionPhase::GetWalletDescriptor(raw_policy) => {
+                let desc = String::from_utf8(item).map_err(|e| e.to_string())?;
+                let version = raw_policy[0];
+                let name_len = raw_policy[1] as usize;
+                let name = String::from_utf8(raw_policy[2..2 + name_len].to_vec())
+                    .map_err(|e| e.to_string())?;
+                let mut rest = &raw_policy[2 + name_len..];
+                let _ = decode_varint(&mut rest)?;
+                rest = &rest[32..];
+                let n_keys = decode_varint(&mut rest)? as usize;
+                let mut keys_root = [0u8; 32];
+                keys_root.copy_from_slice(rest);
+
+                let change = sess.target_count != 0;
+                let addr_idx = sess.global_n as u32;
+                sess.phase = SessionPhase::GetWalletKeys {
+                    version,
+                    name,
+                    desc,
+                    n_keys,
+                    keys_root,
+                    collected_keys: Vec::new(),
+                    change,
+                    address_index: addr_idx,
+                };
+                let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(keys_root, n_keys as u64, 0);
+                sess.current_fetch = Some(fk);
+                return Ok((StatusWord::InterruptedExecution, ccmd));
+            }
+            SessionPhase::GetWalletKeys {
+                version,
+                name,
+                desc,
+                n_keys,
+                keys_root,
+                collected_keys,
+                change,
+                address_index,
+                ..
+            } => {
+                let key_str = String::from_utf8(item).map_err(|e| e.to_string())?;
+                collected_keys.push(key_str);
+                if collected_keys.len() < *n_keys {
+                    let idx = collected_keys.len() as u64;
+                    let root = *keys_root;
+                    let total = *n_keys as u64;
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(root, total, idx);
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+
+                let keys: Vec<WalletPubKey> = collected_keys
+                    .iter()
+                    .map(|k| WalletPubKey::from_str(k).map_err(|e| format!("{e}")))
+                    .collect::<Result<_, _>>()?;
+                let ver = if *version == 2 {
+                    PolicyVersion::V2
+                } else {
+                    PolicyVersion::V1
+                };
+                let policy = WalletPolicy::new(name.clone(), ver, desc.clone(), keys);
+                let full_desc = policy.get_descriptor(*change).map_err(|e| format!("{e:?}"))?;
+                let parsed = Descriptor::<DescriptorPublicKey>::from_str(&full_desc)
+                    .map_err(|e| format!("descriptor parse error: {e}"))?;
+                let derived = parsed
+                    .at_derivation_index(*address_index)
+                    .map_err(|e| format!("descriptor derive error: {e}"))?;
+                let addr = derived
+                    .address(self.btc_network)
+                    .map_err(|e| format!("descriptor address error: {e}"))?;
+                *guard = None;
+                return Ok((StatusWord::OK, addr.to_string().into_bytes()));
+            }
+            SessionPhase::FetchGlobalKeys => {
+                sess.global_keys.push(item);
+                if sess.global_keys.len() < sess.global_n {
+                    let idx = sess.global_keys.len() as u64;
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(
+                        sess.global_keys_root,
+                        sess.global_n as u64,
+                        idx,
+                    );
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+                sess.phase = SessionPhase::FetchGlobalVals;
+                let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(
+                    sess.global_vals_root,
+                    sess.global_n as u64,
+                    0,
+                );
+                sess.current_fetch = Some(fk);
+                return Ok((StatusWord::InterruptedExecution, ccmd));
+            }
+            SessionPhase::FetchGlobalVals => {
+                sess.global_vals.push(item);
+                if sess.global_vals.len() < sess.global_n {
+                    let idx = sess.global_vals.len() as u64;
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(
+                        sess.global_vals_root,
+                        sess.global_n as u64,
+                        idx,
+                    );
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+                if sess.n_inputs > 0 {
+                    sess.phase = SessionPhase::FetchInputCommitments;
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(
+                        sess.inputs_root,
+                        sess.n_inputs as u64,
+                        0,
+                    );
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+                return Err("PSBT has 0 inputs".into());
+            }
+            SessionPhase::FetchInputCommitments => {
+                let commitment = parse_map_commitment(&item)?;
+                sess.input_commitments.push(commitment);
+                if sess.input_commitments.len() < sess.n_inputs {
+                    let idx = sess.input_commitments.len() as u64;
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(
+                        sess.inputs_root,
+                        sess.n_inputs as u64,
+                        idx,
+                    );
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+                sess.tmp_keys.clear();
+                let (n, kroot, _) = sess.input_commitments[0];
+                if n > 0 {
+                    sess.phase = SessionPhase::FetchInputMapKeys(0);
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(kroot, n as u64, 0);
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+                return Err("empty input map".into());
+            }
+            SessionPhase::FetchInputMapKeys(inp_idx) => {
+                let idx_now = *inp_idx;
+                sess.tmp_keys.push(item);
+                let (n, kroot, vroot) = sess.input_commitments[idx_now];
+                if sess.tmp_keys.len() < n {
+                    let kidx = sess.tmp_keys.len() as u64;
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(kroot, n as u64, kidx);
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+                sess.pending_list_items.clear();
+                sess.phase = SessionPhase::FetchInputMapVals(idx_now);
+                let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(vroot, n as u64, 0);
+                sess.current_fetch = Some(fk);
+                return Ok((StatusWord::InterruptedExecution, ccmd));
+            }
+            SessionPhase::FetchInputMapVals(inp_idx) => {
+                let idx_now = *inp_idx;
+                sess.pending_list_items.push(item);
+                let (n, _, vroot) = sess.input_commitments[idx_now];
+                if sess.pending_list_items.len() < n {
+                    let vidx = sess.pending_list_items.len() as u64;
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(vroot, n as u64, vidx);
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+
+                let mut map = V2Map::default();
+                for (k, v) in sess
+                    .tmp_keys
+                    .drain(..)
+                    .zip(sess.pending_list_items.drain(..))
+                {
+                    if !k.is_empty() {
+                        map.insert(k[0], &k[1..], v);
+                    }
+                }
+                sess.input_maps.push(V2Input(map));
+
+                let next = idx_now + 1;
+                if next < sess.n_inputs {
+                    let (nn, kroot, _) = sess.input_commitments[next];
+                    sess.phase = SessionPhase::FetchInputMapKeys(next);
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(kroot, nn as u64, 0);
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+
+                if sess.n_outputs > 0 {
+                    sess.phase = SessionPhase::FetchOutputCommitments;
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(
+                        sess.outputs_root,
+                        sess.n_outputs as u64,
+                        0,
+                    );
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+                // Zero outputs? Finish signing!
+                drop(guard);
+                return self.finish_psbt_signing();
+            }
+            SessionPhase::FetchOutputCommitments => {
+                let commitment = parse_map_commitment(&item)?;
+                sess.output_commitments.push(commitment);
+                if sess.output_commitments.len() < sess.n_outputs {
+                    let idx = sess.output_commitments.len() as u64;
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(
+                        sess.outputs_root,
+                        sess.n_outputs as u64,
+                        idx,
+                    );
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+                sess.tmp_keys.clear();
+                let (n, kroot, _) = sess.output_commitments[0];
+                if n > 0 {
+                    sess.phase = SessionPhase::FetchOutputMapKeys(0);
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(kroot, n as u64, 0);
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+                return Err("empty output map".into());
+            }
+            SessionPhase::FetchOutputMapKeys(out_idx) => {
+                let idx_now = *out_idx;
+                sess.tmp_keys.push(item);
+                let (n, kroot, vroot) = sess.output_commitments[idx_now];
+                if sess.tmp_keys.len() < n {
+                    let kidx = sess.tmp_keys.len() as u64;
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(kroot, n as u64, kidx);
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+                sess.pending_list_items.clear();
+                sess.phase = SessionPhase::FetchOutputMapVals(idx_now);
+                let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(vroot, n as u64, 0);
+                sess.current_fetch = Some(fk);
+                return Ok((StatusWord::InterruptedExecution, ccmd));
+            }
+            SessionPhase::FetchOutputMapVals(out_idx) => {
+                let idx_now = *out_idx;
+                sess.pending_list_items.push(item);
+                let (n, _, vroot) = sess.output_commitments[idx_now];
+                if sess.pending_list_items.len() < n {
+                    let vidx = sess.pending_list_items.len() as u64;
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(vroot, n as u64, vidx);
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+
+                let mut map = V2Map::default();
+                for (k, v) in sess
+                    .tmp_keys
+                    .drain(..)
+                    .zip(sess.pending_list_items.drain(..))
+                {
+                    if !k.is_empty() {
+                        map.insert(k[0], &k[1..], v);
+                    }
+                }
+                sess.output_maps.push(V2Output(map));
+
+                let next = idx_now + 1;
+                if next < sess.n_outputs {
+                    let (nn, kroot, _) = sess.output_commitments[next];
+                    sess.phase = SessionPhase::FetchOutputMapKeys(next);
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(kroot, nn as u64, 0);
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+
+                drop(guard);
+                return self.finish_psbt_signing();
+            }
+            SessionPhase::Yielding => unreachable!(),
+        }
+    }
+
+    fn finish_psbt_signing(&self) -> Result<(StatusWord, Vec<u8>), String> {
+        let mut guard = self.session.lock().unwrap();
+        let sess = guard.as_mut().unwrap();
+
+        let mut global = V2Map::default();
+        for (k, v) in sess.global_keys.drain(..).zip(sess.global_vals.drain(..)) {
+            if !k.is_empty() {
+                global.insert(k[0], &k[1..], v);
+            }
+        }
+        let v2 = PsbtV2 {
+            global,
+            inputs: std::mem::take(&mut sess.input_maps),
+            outputs: std::mem::take(&mut sess.output_maps),
+        };
+        let mut btc_psbt = v2.to_bitcoin_psbt().map_err(|e| e.to_string())?;
+        sign_psbt_with_xpriv(&mut btc_psbt, &self.master_xprv)?;
+
+        let mut yields = VecDeque::new();
+        for (idx, inp) in btc_psbt.inputs.iter().enumerate() {
+            for (pk, sig) in &inp.partial_sigs {
+                let pk_bytes = pk.to_bytes();
+                let mut payload = encode_varint(idx as u64);
+                payload.push(pk_bytes.len() as u8);
+                payload.extend_from_slice(&pk_bytes);
+                payload.extend_from_slice(&sig.to_vec());
+                yields.push_back(payload);
+            }
+            if let Some(sig) = inp.tap_key_sig {
+                let spk = inp
+                    .witness_utxo
+                    .as_ref()
+                    .map(|u| &u.script_pubkey)
+                    .ok_or("missing witness_utxo for taproot key sig")?;
+                let xpk_bytes = &spk.as_bytes()[2..34];
+                let mut payload = encode_varint(idx as u64);
+                payload.push(32u8);
+                payload.extend_from_slice(xpk_bytes);
+                payload.extend_from_slice(&sig.to_vec());
+                yields.push_back(payload);
+            }
+            for ((xpk, leaf), sig) in &inp.tap_script_sigs {
+                let mut payload = encode_varint(idx as u64);
+                payload.push(64u8);
+                payload.extend_from_slice(&xpk.serialize());
+                payload.extend_from_slice(leaf.as_ref());
+                payload.extend_from_slice(&sig.to_vec());
+                yields.push_back(payload);
+            }
+        }
+
+        if let Some(first) = yields.pop_front() {
+            sess.phase = SessionPhase::Yielding;
+            sess.yield_queue = yields;
+            let mut ccmd = Vec::with_capacity(1 + first.len());
+            ccmd.push(ClientCommandCode::Yield as u8);
+            ccmd.extend_from_slice(&first);
+            Ok((StatusWord::InterruptedExecution, ccmd))
+        } else {
+            *guard = None;
+            Ok((StatusWord::OK, Vec::new()))
+        }
+    }
+}
+
+fn parse_map_commitment(mut data: &[u8]) -> Result<(usize, [u8; 32], [u8; 32]), String> {
+    let n = decode_varint(&mut data)? as usize;
+    if data.len() != 64 {
+        return Err("invalid map commitment length".into());
+    }
+    let mut kroot = [0u8; 32];
+    let mut vroot = [0u8; 32];
+    kroot.copy_from_slice(&data[..32]);
+    vroot.copy_from_slice(&data[32..64]);
+    Ok((n, kroot, vroot))
+}
+
+impl SyncTransport for SoftwareLedgerDevice {
+    type Error = String;
+    fn exchange(&self, command: &APDUCommand) -> Result<(StatusWord, Vec<u8>), Self::Error> {
+        self.handle_exchange(command)
+    }
+}
+
+#[async_trait]
+impl AsyncTransport for SoftwareLedgerDevice {
+    type Error = String;
+    async fn exchange(&self, command: &APDUCommand) -> Result<(StatusWord, Vec<u8>), Self::Error> {
+        self.handle_exchange(command)
+    }
+}

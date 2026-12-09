@@ -328,6 +328,114 @@
         </form>
       </div>
     </section>
+
+    <!-- Standalone LedgerHQ BIP-388 Accounts, PSBTv0/v2 & Hardware Wallet Workshop -->
+    <section class="card">
+      <h2>
+        <span>🛡 Standalone LedgerHQ Wallet (BIP-388 · PSBTv0/v2 · Hardware Signer)</span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <span class="badge" id="standalone-fpr">FPR: —</span>
+          <button type="button" class="btn" id="btn-st-init" style="padding:6px 10px;font-size:0.78rem;">Init BIP39 Vault</button>
+          <button type="button" class="btn" id="btn-st-sync" style="padding:6px 10px;font-size:0.78rem;">⟳ Sync Accounts (Gap 20)</button>
+          <button type="button" class="btn" id="btn-st-ledger-info" style="padding:6px 10px;font-size:0.78rem;">Check Ledger Device</button>
+        </div>
+      </h2>
+
+      <div id="st-seed-box" class="seed-box" hidden>
+        <strong style="font-size:0.84rem;color:var(--accent-hi);">Standalone BIP-39 Seed Phrase</strong>
+        <div class="seed-words" id="st-seed-words"></div>
+      </div>
+
+      <div class="grid-2">
+        <div>
+          <form id="st-new-acct-form" style="display:grid;grid-template-columns:1fr 145px 72px auto;gap:8px;align-items:end;margin-bottom:10px;">
+            <div class="field">
+              <label for="st-acct-name">HD Account Name</label>
+              <input id="st-acct-name" type="text" required placeholder="e.g. main-segwit" />
+            </div>
+            <div class="field">
+              <label for="st-acct-scheme">BIP Scheme</label>
+              <select id="st-acct-scheme">
+                <option value="segwit">BIP84 SegWit</option>
+                <option value="taproot">BIP86 Taproot</option>
+                <option value="nested-segwit">BIP49 Nested</option>
+                <option value="legacy">BIP44 Legacy</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="st-acct-idx">Idx</label>
+              <input id="st-acct-idx" type="number" min="0" value="0" />
+            </div>
+            <button type="submit" class="btn btn-primary" style="height:40px;">+ Account</button>
+          </form>
+
+          <details style="margin-bottom:10px;">
+            <summary style="cursor:pointer;font-size:0.82rem;color:var(--soft);font-weight:600;">Import Watch-Only xpub or Connect Ledger Hardware Wallet</summary>
+            <form id="st-xpub-form" style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+              <input id="st-xpub-name" type="text" required placeholder="Watch-only account name" style="background:#060a13;border:1px solid var(--border-strong);border-radius:8px;color:var(--text);padding:8px 10px;font-size:0.82rem;" />
+              <input id="st-xpub-val" class="mono" type="text" required placeholder="[fingerprint/84'/0'/0']xpub... or raw xpub" style="background:#060a13;border:1px solid var(--border-strong);border-radius:8px;color:var(--text);padding:8px 10px;font-size:0.82rem;" />
+              <div style="display:flex;gap:8px;">
+                <select id="st-xpub-scheme" style="background:#060a13;border:1px solid var(--border-strong);border-radius:8px;color:var(--text);padding:8px 10px;font-size:0.82rem;">
+                  <option value="segwit">BIP84 SegWit</option>
+                  <option value="taproot">BIP86 Taproot</option>
+                  <option value="nested-segwit">BIP49 Nested</option>
+                  <option value="legacy">BIP44 Legacy</option>
+                </select>
+                <button type="submit" class="btn">Import Watch-Only</button>
+                <button type="button" class="btn" id="btn-st-ledger-import">Import from Speculos/Ledger</button>
+              </div>
+            </form>
+          </details>
+
+          <div class="wallet-list" id="st-account-list"></div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <form id="st-psbt-create-form" style="display:flex;flex-direction:column;gap:8px;">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <div class="field">
+                <label for="psbt-acct">PSBT Account</label>
+                <select id="psbt-acct"></select>
+              </div>
+              <div class="field">
+                <label for="psbt-strat">Ledger Coin Selection</label>
+                <select id="psbt-strat">
+                  <option value="bnb">CoinSelect (BnB)</option>
+                  <option value="deep-first">DeepFirst</option>
+                  <option value="merge">Merge</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label for="psbt-to">Recipient Address</label>
+              <input id="psbt-to" class="mono" type="text" required placeholder="coin1q... / coin1p... / C... / P..." />
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 110px;gap:8px;">
+              <div class="field">
+                <label for="psbt-amt">Amount (COIN)</label>
+                <input id="psbt-amt" class="mono" type="text" required placeholder="1.0" />
+              </div>
+              <div class="field">
+                <label for="psbt-rate">sat/vB</label>
+                <input id="psbt-rate" class="mono" type="number" min="1" value="2" />
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary">1. Build Unsigned PSBT</button>
+          </form>
+
+          <div class="field">
+            <label for="psbt-b64">PSBT Payload (BIP-174 Base64 / BIP-370 PSBTv2)</label>
+            <textarea id="psbt-b64" class="mono" rows="4" style="width:100%;background:#060a13;border:1px solid var(--border-strong);border-radius:9px;color:var(--text);padding:9px;font-size:0.76rem;resize:vertical;"></textarea>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn" id="btn-psbt-sign">2. Sign (Software Ledger APDU)</button>
+            <button type="button" class="btn" id="btn-psbt-sign-hw">2b. Sign (Speculos/Ledger)</button>
+            <button type="button" class="btn btn-green" id="btn-psbt-finalize">3. Finalize &amp; Broadcast</button>
+          </div>
+          <div id="psbt-msg" class="mono" style="font-size:0.78rem;color:var(--soft);word-break:break-all;"></div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <div class="toast" id="toast" role="status"></div>
@@ -573,8 +681,146 @@
             if (prevFrom && d.wallets.some((w) => w.address === prevFrom)) fromSel.value = prevFrom;
           }
         }
+
+        // Standalone LedgerHQ Accounts
+        if (d.standalone) {
+          document.getElementById('standalone-fpr').textContent = 'FPR: ' + (d.standalone.master_fingerprint || '—');
+          const accts = d.standalone.accounts || [];
+          const al = document.getElementById('st-account-list');
+          const psbtSel = document.getElementById('psbt-acct');
+          const prevAcct = psbtSel.value;
+          if (!accts.length) {
+            al.innerHTML = '<div style="color:var(--muted);font-size:0.82rem;padding:12px;">Init BIP39 vault and create a BIP84/86/49/44 account or import an xpub/Ledger device.</div>';
+            psbtSel.innerHTML = '<option value="">No accounts yet</option>';
+          } else {
+            al.innerHTML = accts.map((a) => `
+              <div class="wallet-item">
+                <div class="wallet-row">
+                  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                    <strong>${esc(a.name)}</strong>
+                    <span class="tag tag-sky">${esc(a.scheme)}</span>
+                    <span class="tag tag-amber">${esc(a.keystore)}</span>
+                  </div>
+                  <strong class="mono" style="color:var(--green);">${esc(a.balance?.confirmed_formatted || '0.00000000 COIN')}</strong>
+                </div>
+                <div class="addr-strip mono"><span>${esc(a.receive_address || '—')}</span></div>
+                <div class="mono" style="font-size:0.7rem;color:var(--muted);word-break:break-all;">${esc(a.descriptor)}</div>
+              </div>
+            `).join('');
+            psbtSel.innerHTML = accts.map((a) =>
+              `<option value="${esc(a.name)}">${esc(a.name)} (${esc(a.balance?.spendable_formatted || '0 COIN')})</option>`
+            ).join('');
+            if (prevAcct && accts.some((a) => a.name === prevAcct)) psbtSel.value = prevAcct;
+          }
+        }
       } catch {}
     }
+
+    document.getElementById('btn-st-init').addEventListener('click', async () => {
+      const d = await api('/api/standalone/init', 'POST', {});
+      if (d.error) return toast(d.error);
+      document.getElementById('st-seed-words').textContent = d.mnemonic;
+      document.getElementById('st-seed-box').hidden = false;
+      toast('Standalone BIP39 vault ready (FPR ' + d.fingerprint + ')');
+      await refresh();
+    });
+
+    document.getElementById('btn-st-sync').addEventListener('click', async () => {
+      toast('Scanning receive & change chains (gap limit 20)…');
+      const d = await api('/api/standalone/sync', 'POST', { gap: 20 });
+      if (d.error) return toast(d.error);
+      toast('Synced ' + (d.synced?.length || 0) + ' standalone account(s)');
+      await refresh();
+    });
+
+    document.getElementById('btn-st-ledger-info').addEventListener('click', async () => {
+      const d = await api('/api/standalone/ledger/info', 'POST', { target: 'speculos' });
+      if (d.error) return toast('Ledger check: ' + d.error);
+      toast(`Ledger connected: ${d.app} v${d.version} (FPR ${d.master_fingerprint})`);
+    });
+
+    document.getElementById('st-new-acct-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const d = await api('/api/standalone/account/new', 'POST', {
+        name: document.getElementById('st-acct-name').value.trim(),
+        scheme: document.getElementById('st-acct-scheme').value,
+        index: Number(document.getElementById('st-acct-idx').value || 0),
+      });
+      if (d.error) return toast(d.error);
+      document.getElementById('st-acct-name').value = '';
+      toast('Created account -> ' + d.address0);
+      await refresh();
+    });
+
+    document.getElementById('st-xpub-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const d = await api('/api/standalone/account/import-xpub', 'POST', {
+        name: document.getElementById('st-xpub-name').value.trim(),
+        xpub: document.getElementById('st-xpub-val').value.trim(),
+        scheme: document.getElementById('st-xpub-scheme').value,
+      });
+      if (d.error) return toast(d.error);
+      toast('Imported watch-only xpub -> ' + d.address0);
+      await refresh();
+    });
+
+    document.getElementById('btn-st-ledger-import').addEventListener('click', async () => {
+      const name = document.getElementById('st-xpub-name').value.trim() || 'ledger-0';
+      const scheme = document.getElementById('st-xpub-scheme').value;
+      const d = await api('/api/standalone/ledger/import', 'POST', { name, scheme, target: 'speculos', register: true });
+      if (d.error) return toast(d.error);
+      toast('Imported from Ledger -> ' + d.address0);
+      await refresh();
+    });
+
+    document.getElementById('st-psbt-create-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const d = await api('/api/standalone/psbt/create', 'POST', {
+        account: document.getElementById('psbt-acct').value,
+        to: document.getElementById('psbt-to').value.trim(),
+        amount: document.getElementById('psbt-amt').value.trim(),
+        fee_rate: Number(document.getElementById('psbt-rate').value || 2),
+        strategy: document.getElementById('psbt-strat').value,
+      });
+      if (d.error) return toast(d.error);
+      document.getElementById('psbt-b64').value = d.psbt_v0_base64;
+      document.getElementById('psbt-msg').textContent = `Unsigned PSBT built | Fee: ${d.fee_formatted} | ${d.inputs.length} in -> ${d.outputs.length} out`;
+      toast('Unsigned PSBT created');
+    });
+
+    document.getElementById('btn-psbt-sign').addEventListener('click', async () => {
+      const d = await api('/api/standalone/psbt/sign', 'POST', {
+        account: document.getElementById('psbt-acct').value,
+        psbt: document.getElementById('psbt-b64').value.trim(),
+      });
+      if (d.error) return toast(d.error);
+      document.getElementById('psbt-b64').value = d.psbt_v0_base64;
+      document.getElementById('psbt-msg').textContent = `Signed via Ledger APDU Protocol (${d.signatures_added} signature(s) added)`;
+      toast('PSBT signed!');
+    });
+
+    document.getElementById('btn-psbt-sign-hw').addEventListener('click', async () => {
+      const d = await api('/api/standalone/psbt/sign', 'POST', {
+        account: document.getElementById('psbt-acct').value,
+        psbt: document.getElementById('psbt-b64').value.trim(),
+        ledger_target: 'speculos',
+      });
+      if (d.error) return toast(d.error);
+      document.getElementById('psbt-b64').value = d.psbt_v0_base64;
+      document.getElementById('psbt-msg').textContent = `Signed on Ledger hardware (${d.signatures_added} signature(s))`;
+      toast('Signed on Ledger device!');
+    });
+
+    document.getElementById('btn-psbt-finalize').addEventListener('click', async () => {
+      const d = await api('/api/standalone/psbt/finalize', 'POST', {
+        psbt: document.getElementById('psbt-b64').value.trim(),
+        broadcast: true,
+      });
+      if (d.error) return toast(d.error);
+      document.getElementById('psbt-msg').textContent = `Finalized & Broadcast! TXID: ${d.txid}`;
+      toast('Broadcast TXID ' + d.txid.slice(0, 14) + '…');
+      await refresh();
+    });
 
     refresh();
     setInterval(refresh, 1500);

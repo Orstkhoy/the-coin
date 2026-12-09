@@ -4,16 +4,31 @@ version = "0.5.1"
 edition = "2021"
 description = "The Coin (COIN) - A full-featured Bitcoin-architecture cryptocurrency built from scratch in Rust"
 
+[features]
+default = []
+# Enable physical USB HID Ledger hardware wallet support (requires hidapi / libudev on Linux).
+hardware-hid = ["dep:ledger-transport-hid", "dep:ledger-apdu", "dep:hidapi", "dep:pollster"]
+
 [dependencies]
+async-trait = "0.1"
+base64 = "0.22"
 bech32 = "0.11"
+bip388 = { version = "0.1.2", features = ["cleartext-decode"] }
 bip39 = { version = "2.1", default-features = false, features = ["std"] }
+bitcoin = { version = "0.32", features = ["std", "secp-recovery", "rand-std", "serde", "base64"] }
 bs58 = "0.5"
 chacha20poly1305 = "0.10"
 clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 hex = "0.4"
+hidapi = { version = "2.6", optional = true }
 hmac = "0.12"
 k256 = { version = "0.13", features = ["ecdsa", "schnorr", "sha256"] }
+ledger-apdu = { version = "0.11", optional = true }
+ledger-transport-hid = { version = "0.11", optional = true }
+ledger_bitcoin_client = { path = "vendor/ledger_bitcoin_client" }
+miniscript = { version = "12.2", features = ["std", "serde"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+pollster = { version = "1.0", optional = true }
 rand_core = { version = "0.6", features = ["getrandom"] }
 redb = "2.4"
 ripemd = "0.1"
@@ -21,3 +36,5 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
+ureq = { version = "2.12", features = ["tls", "json"] }
+zeroize = { version = "1.8", features = ["derive"] }

@@ -1,18 +1,23 @@
-//! The Coin Studio (`the-coin-wallet`) — Dedicated Local Non-Custodial Wallet & Multi-Threaded CPU Miner App.
+//! The Coin Studio & Standalone Crypto Wallet (`the-coin-wallet`)
+//!
+//! Powered by LedgerHQ's BIP-388 `WalletPolicy` + `BitcoinClient` (`LedgerHQ/app-bitcoin`),
+//! `PsbtV2` + `fastpsbt` (`LedgerHQ/vanadium`), and `CoinSelect` / `DeepFirst` / `Merge`
+//! (`LedgerHQ/wallet-btc`), plus an optional multi-threaded Mainnet CPU miner.
 //!
 //! Security model:
-//! - Strictly bound to 127.0.0.1 (never exposed to LAN or internet).
+//! - Studio UI binds strictly to 127.0.0.1 (never exposed to LAN or internet).
 //! - Protected by a random 256-bit per-session Bearer auth token (prevents CSRF / cross-origin access).
-//! - Supports ChaCha20-Poly1305 passphrase encryption (Lock / Unlock) for wallets on disk.
-//! - Mines blocks locally across N CPU threads and automatically broadcasts them to the live Mainnet seed node.
+//! - Supports ChaCha20-Poly1305 + PBKDF2 encryption for both `wallet_vault.json` and `wallets.json`.
+//! - Works 100% standalone against a remote Explorer HTTPS API, JSON-RPC node, P2P seed, local redb,
+//!   or completely offline (air-gapped cold-storage PSBT signing).
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,36 +29,754 @@ use the_coin::blockchain::Blockchain;
 use the_coin::constants::{block_subsidy, format_coins, parse_coins, Network};
 use the_coin::crypto::{is_valid_address, AddressType};
 use the_coin::difficulty::{difficulty_ratio, hash_meets_target};
+use the_coin::ledger::coin_select::PickingStrategy;
+use the_coin::ledger::networks::currency_spec_json;
+use the_coin::ledger::psbt_signer::{
+    combine_psbts, decode_psbt_json, finalize_psbt, parse_psbt_any,
+};
+use the_coin::ledger::psbt_v2::PsbtV2;
 use the_coin::merkle::compute_witness_commitment;
 use the_coin::network::{broadcast_block, broadcast_tx, sync_from_peer};
 use the_coin::script::Script;
+use the_coin::standalone_wallet::{
+    combine_and_finalize_psbts, create_psbt_for_account, encode_wif, ledger_device_info,
+    ledger_import_hd_account, ledger_sign_psbt, sign_psbt_for_account, sync_account,
+    AccountScheme, ChainBackend, KeystoreKind, LedgerTarget, StandaloneVault, DEFAULT_GAP_LIMIT,
+};
 use the_coin::storage::Storage;
 use the_coin::transaction::Transaction;
 
 const APP_HTML: &str = include_str!("studio.html");
+const DEFAULT_EXPLORER_URL: &str = "https://the-coin-mainnet-production.up.railway.app";
 
 #[derive(Parser)]
 #[command(
     name = "the-coin-wallet",
     version,
-    about = "The Coin Studio — Personal Desktop Wallet & Multi-Threaded Mainnet CPU Miner"
+    about = "The Coin Studio — Standalone LedgerHQ-Powered Wallet, PSBT Signer & CPU Miner"
 )]
 struct Cli {
     /// Network to connect to: mainnet (default), testnet, or regtest.
-    #[arg(long, default_value = "mainnet")]
+    #[arg(long, global = true, default_value = "mainnet")]
     network: String,
 
-    /// Local data directory for chain.redb and wallets.json.
-    #[arg(long, default_value = ".the-coin-mainnet")]
+    /// Local data directory for wallet_vault.json, wallets.json, and optional chain.redb.
+    #[arg(long, global = true, default_value = ".the-coin-mainnet")]
     data_dir: PathBuf,
 
-    /// Local port to bind the desktop app UI on 127.0.0.1.
-    #[arg(long, default_value_t = 9090)]
+    /// Optional separate directory for `wallet_vault.json` (defaults to --data-dir).
+    #[arg(long, global = true)]
+    wallet_dir: Option<PathBuf>,
+
+    /// Local port to bind The Coin Studio UI on 127.0.0.1.
+    #[arg(long, global = true, default_value_t = 9090)]
     port: u16,
 
     /// Optional custom P2P peer override (defaults to the network's public seed node).
-    #[arg(long)]
+    #[arg(long, global = true)]
     peer: Option<String>,
+
+    /// Connect standalone wallet to a public Explorer HTTP/HTTPS API (zero local node required).
+    #[arg(long, global = true)]
+    explorer_url: Option<String>,
+
+    /// Connect standalone wallet to a Bitcoin-compatible JSON-RPC endpoint.
+    #[arg(long, global = true)]
+    rpc_url: Option<String>,
+
+    /// Air-gapped offline cold-storage mode (never opens network connections).
+    #[arg(long, global = true, default_value_t = false)]
+    offline: bool,
+
+    /// Passphrase for unlocking/saving encrypted wallet vault.
+    #[arg(long, global = true)]
+    wallet_passphrase: Option<String>,
+
+    /// Optional BIP-39 25th-word passphrase (kept in memory only).
+    #[arg(long, global = true, default_value = "")]
+    bip39_passphrase: String,
+
+    /// Ledger hardware device transport (`speculos`, `speculos:127.0.0.1:9999`, or `hid`).
+    #[arg(long, global = true, default_value = "speculos")]
+    ledger: String,
+
+    #[command(subcommand)]
+    command: Option<WalletCliCommand>,
+}
+
+#[derive(Subcommand)]
+enum WalletCliCommand {
+    /// Launch The Coin Studio Desktop Web UI (default when no subcommand is passed).
+    Ui,
+    /// Initialize a fresh BIP-39 12/24-word mnemonic in standalone `wallet_vault.json`.
+    Init {
+        #[arg(long, default_value_t = 12)]
+        words: usize,
+    },
+    /// Restore a BIP-39 mnemonic phrase into `wallet_vault.json`.
+    Restore {
+        #[arg(long)]
+        mnemonic: String,
+    },
+    /// Encrypt `wallet_vault.json` at rest using ChaCha20-Poly1305 + PBKDF2.
+    Encrypt {
+        #[arg(long)]
+        passphrase: String,
+    },
+    /// Manage BIP-44/49/84/86, BIP-388 Wallet Policy, Watch-Only xpub, and WIF accounts.
+    Account {
+        #[command(subcommand)]
+        action: AccountCommand,
+    },
+    /// Derive a receive or change address for an account.
+    Address {
+        #[arg(long)]
+        account: String,
+        #[arg(long, default_value_t = false)]
+        change: bool,
+        #[arg(long)]
+        index: Option<u32>,
+    },
+    /// Sync UTXOs via Explorer HTTPS, JSON-RPC, P2P peer, or local node using BIP-44 gap limit.
+    Sync {
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_GAP_LIMIT)]
+        gap: u32,
+    },
+    /// Display cached/synced balance and UTXOs for an account.
+    Balance {
+        #[arg(long)]
+        account: String,
+    },
+    /// Build, sign, combine, finalize, and inspect BIP-174 (v0) & BIP-370 (v2) PSBTs.
+    Psbt {
+        #[command(subcommand)]
+        action: PsbtCommand,
+    },
+    /// One-shot standalone send: build PSBT -> sign via Ledger APDU engine -> finalize -> broadcast.
+    Send {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        amount: String,
+        #[arg(long, default_value_t = 2)]
+        fee_rate: u64,
+        #[arg(long, default_value = "bnb")]
+        strategy: String,
+        #[arg(long, default_value_t = false)]
+        no_rbf: bool,
+        #[arg(long)]
+        memo: Option<String>,
+    },
+    /// Broadcast a signed canonical Bitcoin-wire raw transaction hex.
+    Broadcast {
+        #[arg(long)]
+        tx: String,
+    },
+    /// Interact with a physical Ledger hardware wallet (USB HID) or Speculos emulator.
+    Ledger {
+        #[command(subcommand)]
+        action: LedgerCommand,
+    },
+    /// Print Ledger Live / BitcoinJS / Electrum / Sparrow currency specification JSON.
+    NetworkParams,
+}
+
+#[derive(Subcommand)]
+enum AccountCommand {
+    New {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "segwit")]
+        scheme: String,
+        #[arg(long, default_value_t = 0)]
+        index: u32,
+    },
+    ImportXpub {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        xpub: String,
+        #[arg(long, default_value = "segwit")]
+        scheme: String,
+    },
+    ImportPolicy {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        template: String,
+        #[arg(long, value_delimiter = ',')]
+        keys: Vec<String>,
+        #[arg(long)]
+        hmac: Option<String>,
+    },
+    ImportWif {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long, default_value = "segwit")]
+        scheme: String,
+    },
+    List,
+    Export {
+        #[arg(long)]
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PsbtCommand {
+    Create {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        amount: String,
+        #[arg(long, default_value_t = 2)]
+        fee_rate: u64,
+        #[arg(long, default_value = "bnb")]
+        strategy: String,
+        #[arg(long, default_value_t = false)]
+        no_rbf: bool,
+        #[arg(long)]
+        memo: Option<String>,
+    },
+    Sign {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        psbt: String,
+    },
+    Combine {
+        #[arg(long, value_delimiter = ',')]
+        psbts: Vec<String>,
+    },
+    Finalize {
+        #[arg(long)]
+        psbt: String,
+        #[arg(long, default_value_t = false)]
+        broadcast: bool,
+    },
+    Decode {
+        #[arg(long)]
+        psbt: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum LedgerCommand {
+    Info,
+    Import {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "segwit")]
+        scheme: String,
+        #[arg(long, default_value_t = 0)]
+        index: u32,
+        #[arg(long, default_value_t = true)]
+        register: bool,
+    },
+    Address {
+        #[arg(long)]
+        account: String,
+        #[arg(long, default_value_t = false)]
+        change: bool,
+        #[arg(long, default_value_t = 0)]
+        index: u32,
+        #[arg(long, default_value_t = false)]
+        display: bool,
+    },
+    Sign {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        psbt: String,
+        #[arg(long, default_value_t = false)]
+        finalize: bool,
+    },
+}
+
+fn parse_strategy(s: &str) -> Result<PickingStrategy, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "bnb" | "coinselect" => Ok(PickingStrategy::CoinSelectBnb),
+        "deep-first" | "deepfirst" => Ok(PickingStrategy::DeepFirst),
+        "merge" => Ok(PickingStrategy::Merge),
+        other => Err(format!("unknown picking strategy '{other}' (use bnb, deep-first, or merge)")),
+    }
+}
+
+fn parse_ledger_target(spec: &str) -> Result<LedgerTarget, String> {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("hid") || trimmed.eq_ignore_ascii_case("usb") {
+        #[cfg(feature = "hardware-hid")]
+        return Ok(LedgerTarget::UsbHid);
+        #[cfg(not(feature = "hardware-hid"))]
+        return Err(
+            "USB HID support requires rebuilding with `--features hardware-hid` (or use `speculos`)"
+                .into(),
+        );
+    }
+    let addr_str = trimmed
+        .strip_prefix("speculos:")
+        .unwrap_or(if trimmed.eq_ignore_ascii_case("speculos") {
+            "127.0.0.1:9999"
+        } else {
+            trimmed
+        });
+    let addr: SocketAddr = addr_str
+        .parse()
+        .map_err(|e| format!("invalid Speculos socket addr '{addr_str}': {e}"))?;
+    Ok(LedgerTarget::Speculos(addr))
+}
+
+fn resolve_backend(cli: &Cli, network: Network, storage: &Storage) -> ChainBackend {
+    if cli.offline {
+        return ChainBackend::Offline;
+    }
+    if let Some(ref url) = cli.explorer_url {
+        return ChainBackend::ExplorerHttp(url.clone());
+    }
+    if let Some(ref url) = cli.rpc_url {
+        return ChainBackend::JsonRpc(url.clone());
+    }
+    if let Some(ref peer) = cli.peer {
+        return ChainBackend::P2pPeer {
+            storage: storage.clone(),
+            peer: peer.clone(),
+        };
+    }
+    if storage.chain_exists() {
+        return ChainBackend::LocalStorage(storage.clone());
+    }
+    if network == Network::Mainnet {
+        return ChainBackend::ExplorerHttp(DEFAULT_EXPLORER_URL.into());
+    }
+    ChainBackend::LocalStorage(storage.clone())
+}
+
+fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
+    let network = Network::parse(&cli.network)?;
+    let wallet_dir = cli.wallet_dir.clone().unwrap_or_else(|| cli.data_dir.clone());
+    let storage = Storage::new(&cli.data_dir);
+    let backend = resolve_backend(&cli, network, &storage);
+    let pass = cli.wallet_passphrase.as_deref();
+    let bip39_pass = &cli.bip39_passphrase;
+
+    match cmd {
+        WalletCliCommand::Ui => unreachable!(),
+        WalletCliCommand::Init { words } => {
+            let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+            if vault.master_mnemonic.is_some() {
+                return Err("vault already holds a BIP39 mnemonic — pass a fresh --wallet-dir or use `restore`".into());
+            }
+            let phrase = vault.init_mnemonic(None, words, bip39_pass, network)?;
+            vault.save(&wallet_dir, pass)?;
+            println!("Initialized standalone BIP39 HD vault ({} words):", words);
+            println!("  Mnemonic:    {phrase}");
+            println!("  Fingerprint: {}", vault.master_fingerprint.as_deref().unwrap_or("-"));
+            println!("  Vault Path:  {}", StandaloneVault::vault_path(&wallet_dir).display());
+        }
+        WalletCliCommand::Restore { mnemonic } => {
+            let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+            let phrase = vault.init_mnemonic(Some(mnemonic), 12, bip39_pass, network)?;
+            vault.save(&wallet_dir, pass)?;
+            println!("Restored BIP39 HD vault:");
+            println!("  Fingerprint: {}", vault.master_fingerprint.as_deref().unwrap_or("-"));
+            println!("  Words:       {}", phrase.split_whitespace().count());
+        }
+        WalletCliCommand::Encrypt { passphrase } => {
+            if passphrase.len() < 8 {
+                return Err("passphrase must be at least 8 characters".into());
+            }
+            let vault = StandaloneVault::load(&wallet_dir, pass)?;
+            vault.save(&wallet_dir, Some(&passphrase))?;
+            println!("Vault encrypted with ChaCha20-Poly1305 + PBKDF2.");
+        }
+        WalletCliCommand::Account { action } => match action {
+            AccountCommand::New { name, scheme, index } => {
+                let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let sch = AccountScheme::parse(&scheme)?;
+                let acct = vault.create_hd_account(&name, sch, index, bip39_pass, network)?;
+                let addr0 = acct.derive_address(false, 0)?;
+                vault.save(&wallet_dir, pass)?;
+                println!("Created HD account '{}':", acct.name);
+                println!("  Scheme:     {:?}", acct.scheme);
+                println!("  Path:       {}", acct.derivation_path.as_deref().unwrap_or("-"));
+                println!("  Xpub:       {}", acct.xpub.as_deref().unwrap_or("-"));
+                println!("  Policy:     {}", acct.policy_template);
+                println!("  Descriptor: {}", acct.multipath_descriptor());
+                println!("  Address #0: {}", addr0.address);
+            }
+            AccountCommand::ImportXpub { name, xpub, scheme } => {
+                let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let sch = AccountScheme::parse(&scheme)?;
+                let acct = vault.import_watch_only_xpub(&name, &xpub, sch, network)?;
+                let addr0 = acct.derive_address(false, 0)?;
+                vault.save(&wallet_dir, pass)?;
+                println!("Imported watch-only account '{}':", acct.name);
+                println!("  Descriptor: {}", acct.multipath_descriptor());
+                println!("  Address #0: {}", addr0.address);
+            }
+            AccountCommand::ImportPolicy {
+                name,
+                template,
+                keys,
+                hmac,
+            } => {
+                let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let acct = vault.import_policy_account(
+                    &name,
+                    &template,
+                    keys,
+                    KeystoreKind::WatchOnly,
+                    hmac,
+                    network,
+                )?;
+                let addr0 = acct.derive_address(false, 0)?;
+                vault.save(&wallet_dir, pass)?;
+                println!("Imported BIP-388 WalletPolicy account '{}':", acct.name);
+                println!("  Descriptor: {}", acct.multipath_descriptor());
+                println!("  Address #0: {}", addr0.address);
+            }
+            AccountCommand::ImportWif { name, key, scheme } => {
+                let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let sch = AccountScheme::parse(&scheme)?;
+                let acct = vault.import_wif_or_hex(&name, &key, sch, network)?;
+                let addr0 = acct.derive_address(false, 0)?;
+                vault.save(&wallet_dir, pass)?;
+                println!("Imported standalone WIF/Hex key account '{}':", acct.name);
+                println!("  Address: {}", addr0.address);
+            }
+            AccountCommand::List => {
+                let vault = StandaloneVault::load(&wallet_dir, pass)?;
+                if vault.accounts.is_empty() {
+                    println!("No accounts in standalone vault.");
+                } else {
+                    for acct in vault.accounts.values() {
+                        let bal = acct.cached_balance();
+                        println!(
+                            "[{}] {:?} / {:?} | path={} | recv={} chg={} | cached={}",
+                            acct.name,
+                            acct.keystore,
+                            acct.scheme,
+                            acct.derivation_path.as_deref().unwrap_or("-"),
+                            acct.next_receive_index,
+                            acct.next_change_index,
+                            bal.confirmed_formatted
+                        );
+                    }
+                }
+            }
+            AccountCommand::Export { name } => {
+                let vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let acct = vault.resolve_account(&name)?;
+                let wif = acct
+                    .imported_privkey_hex
+                    .as_deref()
+                    .and_then(|h| hex::decode(h).ok())
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .map(|arr| encode_wif(&arr, acct.network));
+                let out = json!({
+                    "name": acct.name,
+                    "scheme": acct.scheme,
+                    "keystore": acct.keystore,
+                    "network": acct.network,
+                    "fingerprint": acct.fingerprint,
+                    "derivation_path": acct.derivation_path,
+                    "xpub": acct.xpub,
+                    "bip388_template": acct.policy_template,
+                    "bip388_keys": acct.policy_keys,
+                    "multipath_descriptor": acct.multipath_descriptor(),
+                    "ledger_hmac": acct.ledger_hmac_hex,
+                    "wif": wif,
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            }
+        },
+        WalletCliCommand::Address {
+            account,
+            change,
+            index,
+        } => {
+            let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+            let acct = vault.resolve_account_mut(&account)?;
+            let idx = index.unwrap_or_else(|| {
+                if change {
+                    acct.next_change_index
+                } else {
+                    acct.next_receive_index
+                }
+            });
+            let derived = acct.derive_address(change, idx)?;
+            if index.is_none() && acct.keystore != KeystoreKind::ImportedWif {
+                if change {
+                    acct.next_change_index = idx + 1;
+                } else {
+                    acct.next_receive_index = idx + 1;
+                }
+                vault.save(&wallet_dir, pass)?;
+            }
+            println!("Account: {}", account);
+            println!("Path:    {}", derived.full_path.as_deref().unwrap_or("single-key"));
+            println!("Address: {}", derived.address);
+        }
+        WalletCliCommand::Sync { account, gap } => {
+            let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+            let names: Vec<String> = match account {
+                Some(n) => vec![n],
+                None => vault.accounts.keys().cloned().collect(),
+            };
+            for name in names {
+                let acct = vault.resolve_account_mut(&name)?;
+                let bal = sync_account(acct, &backend, gap)?;
+                println!(
+                    "[{}] synced to #{} | confirmed={} | spendable={} | UTXOs={}",
+                    bal.account,
+                    bal.synced_height,
+                    bal.confirmed_formatted,
+                    bal.spendable_formatted,
+                    bal.utxo_count
+                );
+            }
+            vault.save(&wallet_dir, pass)?;
+        }
+        WalletCliCommand::Balance { account } => {
+            let vault = StandaloneVault::load(&wallet_dir, pass)?;
+            let acct = vault.resolve_account(&account)?;
+            let bal = acct.cached_balance();
+            println!("Account:   {}", bal.account);
+            println!("Confirmed: {}", bal.confirmed_formatted);
+            println!("Spendable: {}", bal.spendable_formatted);
+            println!("Immature:  {}", bal.immature_formatted);
+            println!("UTXOs:     {} (synced height #{})", bal.utxo_count, bal.synced_height);
+            for u in &acct.utxo_cache {
+                println!(
+                    "  - {}:{} => {} ({}, idx={}/{})",
+                    &u.txid[..16.min(u.txid.len())],
+                    u.vout,
+                    format_coins(u.value),
+                    u.address,
+                    if u.is_change { 1 } else { 0 },
+                    u.index
+                );
+            }
+        }
+        WalletCliCommand::Psbt { action } => match action {
+            PsbtCommand::Create {
+                account,
+                to,
+                amount,
+                fee_rate,
+                strategy,
+                no_rbf,
+                memo,
+            } => {
+                let vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let acct = vault.resolve_account(&account)?;
+                let amount_units = parse_coins(&amount)?;
+                let strat = parse_strategy(&strategy)?;
+                let (psbt, fee) = create_psbt_for_account(
+                    acct,
+                    &to,
+                    amount_units,
+                    fee_rate,
+                    !no_rbf,
+                    0,
+                    memo.map(|m| m.into_bytes()),
+                    strat,
+                )?;
+                let v2 = PsbtV2::from_bitcoin_psbt(&psbt).map_err(|e| e.to_string())?;
+                let v2_b64 = base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    v2.serialize(),
+                );
+                println!("{}", serde_json::to_string_pretty(&json!({
+                    "fee_units": fee,
+                    "fee_formatted": format_coins(fee),
+                    "psbt_v0_base64": psbt.to_string(),
+                    "psbt_v2_base64": v2_b64,
+                })).unwrap());
+            }
+            PsbtCommand::Sign { account, psbt } => {
+                let vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let acct = vault.resolve_account(&account)?;
+                let mut parsed = parse_psbt_any(&psbt)?;
+                let sigs = sign_psbt_for_account(&mut parsed, acct, &vault, bip39_pass)?;
+                println!("{}", serde_json::to_string_pretty(&json!({
+                    "signatures_added": sigs,
+                    "psbt_v0_base64": parsed.to_string(),
+                })).unwrap());
+            }
+            PsbtCommand::Combine { psbts } => {
+                let mut parsed = Vec::with_capacity(psbts.len());
+                for p in &psbts {
+                    parsed.push(parse_psbt_any(p)?);
+                }
+                let combined = combine_psbts(&parsed)?;
+                println!("{}", combined);
+            }
+            PsbtCommand::Finalize { psbt, broadcast } => {
+                let mut parsed = parse_psbt_any(&psbt)?;
+                let btc_tx = finalize_psbt(&mut parsed)?;
+                let raw_hex = hex::encode(bitcoin::consensus::encode::serialize(&btc_tx));
+                let coin_tx = Transaction::from_bitcoin_tx(&btc_tx).map_err(|e| e.to_string())?;
+                let txid = coin_tx.txid_hex();
+                let broadcast_res = if broadcast {
+                    Some(backend.broadcast_raw_hex(&raw_hex, network)?)
+                } else {
+                    None
+                };
+                println!("{}", serde_json::to_string_pretty(&json!({
+                    "txid": txid,
+                    "raw_hex": raw_hex,
+                    "broadcast": broadcast_res,
+                })).unwrap());
+            }
+            PsbtCommand::Decode { psbt } => {
+                let parsed = parse_psbt_any(&psbt)?;
+                println!("{}", serde_json::to_string_pretty(&decode_psbt_json(&parsed, network)).unwrap());
+            }
+        },
+        WalletCliCommand::Send {
+            account,
+            to,
+            amount,
+            fee_rate,
+            strategy,
+            no_rbf,
+            memo,
+        } => {
+            let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+            let acct = vault.resolve_account_mut(&account)?;
+            if !cli.offline {
+                let _ = sync_account(acct, &backend, DEFAULT_GAP_LIMIT)?;
+            }
+            let amount_units = parse_coins(&amount)?;
+            let strat = parse_strategy(&strategy)?;
+            let (mut psbt, fee) = create_psbt_for_account(
+                acct,
+                &to,
+                amount_units,
+                fee_rate,
+                !no_rbf,
+                0,
+                memo.map(|m| m.into_bytes()),
+                strat,
+            )?;
+            let acct_clone = acct.clone();
+            sign_psbt_for_account(&mut psbt, &acct_clone, &vault, bip39_pass)?;
+            let btc_tx = finalize_psbt(&mut psbt)?;
+            let raw_hex = hex::encode(bitcoin::consensus::encode::serialize(&btc_tx));
+            let res = backend.broadcast_raw_hex(&raw_hex, network)?;
+            vault.save(&wallet_dir, pass)?;
+            println!("Signed & broadcast via LedgerHQ PSBT pipeline:");
+            println!("  TXID: {}", res);
+            println!("  Fee:  {}", format_coins(fee));
+        }
+        WalletCliCommand::Broadcast { tx } => {
+            let res = backend.broadcast_raw_hex(&tx, network)?;
+            println!("Broadcast txid: {res}");
+        }
+        WalletCliCommand::Ledger { action } => {
+            let target = parse_ledger_target(&cli.ledger)?;
+            match action {
+                LedgerCommand::Info => {
+                    let info = ledger_device_info(&target)?;
+                    println!("{}", serde_json::to_string_pretty(&info).unwrap());
+                }
+                LedgerCommand::Import {
+                    name,
+                    scheme,
+                    index,
+                    register,
+                } => {
+                    let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+                    let sch = AccountScheme::parse(&scheme)?;
+                    let acct = ledger_import_hd_account(
+                        &mut vault,
+                        &name,
+                        sch,
+                        index,
+                        network,
+                        &target,
+                        register,
+                    )?;
+                    let addr0 = acct.derive_address(false, 0)?;
+                    vault.save(&wallet_dir, pass)?;
+                    println!("Imported Ledger hardware account '{}':", acct.name);
+                    println!("  Fingerprint: {}", acct.fingerprint.as_deref().unwrap_or("-"));
+                    println!("  Descriptor:  {}", acct.multipath_descriptor());
+                    println!("  HMAC:        {}", acct.ledger_hmac_hex.as_deref().unwrap_or("(standard)"));
+                    println!("  Address #0:  {}", addr0.address);
+                }
+                LedgerCommand::Address {
+                    account,
+                    change,
+                    index,
+                    display,
+                } => {
+                    let vault = StandaloneVault::load(&wallet_dir, pass)?;
+                    let acct = vault.resolve_account(&account)?;
+                    let policy = acct.to_ledger_policy()?;
+                    let hmac = acct.ledger_hmac_bytes()?;
+                    let btc_addr = match &target {
+                        LedgerTarget::Speculos(addr) => {
+                            let client = ledger_bitcoin_client::client::BitcoinClient::new(
+                                the_coin::ledger::transport::SpeculosTransport::new(*addr),
+                            );
+                            client
+                                .get_wallet_address(&policy, hmac.as_ref(), change, index, display)
+                                .map_err(|e| e.to_string())?
+                        }
+                        #[cfg(feature = "hardware-hid")]
+                        LedgerTarget::UsbHid => {
+                            let tr = the_coin::ledger::transport::HardwareHidTransport::open()?;
+                            let client = ledger_bitcoin_client::client::BitcoinClient::new(tr);
+                            client
+                                .get_wallet_address(&policy, hmac.as_ref(), change, index, display)
+                                .map_err(|e| e.to_string())?
+                        }
+                    };
+                    let coin_addr =
+                        the_coin::ledger::networks::convert_bitcoin_address_to_coin(&btc_addr, network)?;
+                    println!("Ledger-verified Address: {coin_addr}");
+                }
+                LedgerCommand::Sign {
+                    account,
+                    psbt,
+                    finalize,
+                } => {
+                    let vault = StandaloneVault::load(&wallet_dir, pass)?;
+                    let acct = vault.resolve_account(&account)?;
+                    let mut parsed = parse_psbt_any(&psbt)?;
+                    let count = ledger_sign_psbt(&mut parsed, acct, &target)?;
+                    if finalize {
+                        let btc_tx = finalize_psbt(&mut parsed)?;
+                        let raw_hex = hex::encode(bitcoin::consensus::encode::serialize(&btc_tx));
+                        println!("{}", serde_json::to_string_pretty(&json!({
+                            "signatures_added": count,
+                            "raw_hex": raw_hex,
+                            "psbt_v0_base64": parsed.to_string(),
+                        })).unwrap());
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&json!({
+                            "signatures_added": count,
+                            "psbt_v0_base64": parsed.to_string(),
+                        })).unwrap());
+                    }
+                }
+            }
+        }
+        WalletCliCommand::NetworkParams => {
+            println!("{}", serde_json::to_string_pretty(&currency_spec_json(network)).unwrap());
+        }
+    }
+    Ok(())
 }
 
 struct MinerState {
@@ -91,11 +814,32 @@ impl MinerState {
 struct AppContext {
     network: Network,
     storage: Storage,
+    wallet_dir: PathBuf,
+    explorer_url: Option<String>,
+    offline: bool,
     peer: Option<String>,
     auth_token: String,
     passphrase: Mutex<Option<String>>,
+    bip39_passphrase: Mutex<String>,
     chain_lock: Mutex<()>,
     miner: MinerState,
+}
+
+impl AppContext {
+    fn backend(&self) -> ChainBackend {
+        if self.offline {
+            ChainBackend::Offline
+        } else if let Some(ref url) = self.explorer_url {
+            ChainBackend::ExplorerHttp(url.clone())
+        } else if let Some(ref peer) = self.peer {
+            ChainBackend::P2pPeer {
+                storage: self.storage.clone(),
+                peer: peer.clone(),
+            }
+        } else {
+            ChainBackend::LocalStorage(self.storage.clone())
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -145,26 +889,143 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Deserialize)]
+struct InitStandaloneReq {
+    mnemonic: Option<String>,
+    #[serde(default = "default_12")]
+    words: usize,
+}
+fn default_12() -> usize {
+    12
+}
+
+#[derive(Deserialize)]
+struct NewAccountReq {
+    name: String,
+    #[serde(default = "default_segwit")]
+    scheme: String,
+    #[serde(default)]
+    index: u32,
+}
+
+#[derive(Deserialize)]
+struct ImportXpubReq {
+    name: String,
+    xpub: String,
+    #[serde(default = "default_segwit")]
+    scheme: String,
+}
+
+#[derive(Deserialize)]
+struct AccountSyncReq {
+    account: Option<String>,
+    #[serde(default = "default_gap")]
+    gap: u32,
+}
+fn default_gap() -> u32 {
+    DEFAULT_GAP_LIMIT
+}
+
+#[derive(Deserialize)]
+struct PsbtCreateReq {
+    account: String,
+    to: String,
+    amount: String,
+    #[serde(default = "default_rate")]
+    fee_rate: u64,
+    #[serde(default = "default_bnb")]
+    strategy: String,
+    #[serde(default = "default_true")]
+    rbf: bool,
+    memo: Option<String>,
+}
+fn default_rate() -> u64 {
+    2
+}
+fn default_bnb() -> String {
+    "bnb".into()
+}
+
+#[derive(Deserialize)]
+struct PsbtSignReq {
+    account: String,
+    psbt: String,
+    #[serde(default)]
+    ledger_target: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PsbtCombineReq {
+    psbts: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PsbtFinalizeReq {
+    psbt: String,
+    #[serde(default)]
+    broadcast: bool,
+}
+
+#[derive(Deserialize)]
+struct LedgerImportReq {
+    name: String,
+    #[serde(default = "default_segwit")]
+    scheme: String,
+    #[serde(default)]
+    index: u32,
+    #[serde(default = "default_speculos")]
+    target: String,
+    #[serde(default = "default_true")]
+    register: bool,
+}
+fn default_speculos() -> String {
+    "speculos".into()
+}
+
 fn main() {
     let cli = Cli::parse();
+    if let Some(cmd) = cli.command.as_ref() {
+        if !matches!(cmd, WalletCliCommand::Ui) {
+            let cmd_owned = Cli::parse().command.unwrap();
+            if let Err(e) = run_cli_command(cli, cmd_owned) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
+
     let network = Network::parse(&cli.network).unwrap_or_else(|e| {
         eprintln!("Error: {e}");
         std::process::exit(1);
     });
+    let wallet_dir = cli.wallet_dir.clone().unwrap_or_else(|| cli.data_dir.clone());
     let storage = Storage::new(&cli.data_dir);
 
-    // Initialize canonical Genesis Block on first run so the user is instantly ready to sync & mine.
-    if !storage.chain_exists() {
+    if !cli.offline && cli.explorer_url.is_none() && cli.rpc_url.is_none() && !storage.chain_exists()
+    {
         let chain = Blockchain::init_canonical_genesis(network);
         storage.save_chain(&chain).expect("failed to initialize redb chain");
     }
 
-    let peer = cli.peer.or_else(|| {
-        network
-            .params()
-            .default_seeds
-            .first()
-            .map(|s| (*s).to_string())
+    let peer = if cli.offline {
+        None
+    } else {
+        cli.peer.or_else(|| {
+            network
+                .params()
+                .default_seeds
+                .first()
+                .map(|s| (*s).to_string())
+        })
+    };
+
+    let explorer_url = cli.explorer_url.or_else(|| {
+        if !cli.offline && network == Network::Mainnet && !storage.chain_exists() {
+            Some(DEFAULT_EXPLORER_URL.into())
+        } else {
+            None
+        }
     });
 
     // Generate a 256-bit per-session secret token so no external site can call local APIs.
@@ -175,27 +1036,32 @@ fn main() {
     let ctx = Arc::new(AppContext {
         network,
         storage,
+        wallet_dir,
+        explorer_url: explorer_url.clone(),
+        offline: cli.offline,
         peer: peer.clone(),
         auth_token: auth_token.clone(),
-        passphrase: Mutex::new(None),
+        passphrase: Mutex::new(cli.wallet_passphrase),
+        bip39_passphrase: Mutex::new(cli.bip39_passphrase),
         chain_lock: Mutex::new(()),
         miner: MinerState::new(),
     });
 
-    // Initial background sync with public Mainnet seed.
-    if let Some(ref p) = peer {
-        let _lock = ctx.chain_lock.lock().unwrap();
-        if let Ok(mut chain) = ctx.storage.load_chain() {
-            match sync_from_peer(p, &mut chain) {
-                Ok(true) => {
-                    let _ = ctx.storage.save_chain(&chain);
-                    ctx.miner.log(format!("Synced with seed {p} -> height #{}", chain.height()));
-                }
-                Ok(false) => {
-                    ctx.miner.log(format!("Connected to seed {p} (height #{})", chain.height()));
-                }
-                Err(e) => {
-                    ctx.miner.log(format!("Seed {p} unreachable on startup: {e}"));
+    if !cli.offline && explorer_url.is_none() {
+        if let Some(ref p) = peer {
+            let _lock = ctx.chain_lock.lock().unwrap();
+            if let Ok(mut chain) = ctx.storage.load_chain() {
+                match sync_from_peer(p, &mut chain) {
+                    Ok(true) => {
+                        let _ = ctx.storage.save_chain(&chain);
+                        ctx.miner.log(format!("Synced with seed {p} -> height #{}", chain.height()));
+                    }
+                    Ok(false) => {
+                        ctx.miner.log(format!("Connected to seed {p} (height #{})", chain.height()));
+                    }
+                    Err(e) => {
+                        ctx.miner.log(format!("Seed {p} unreachable on startup: {e}"));
+                    }
                 }
             }
         }
@@ -209,12 +1075,15 @@ fn main() {
 
     let launch_url = format!("http://{bind_addr}/?token={auth_token}");
     println!("================================================================");
-    println!("  The Coin Studio — Personal Wallet & CPU Miner ({network:?})");
+    println!("  The Coin Studio — Standalone Wallet & CPU Miner ({network:?})");
     println!("  Open in browser: {launch_url}");
     if let Some(ref p) = peer {
         println!("  Public Seed Peer: {p}");
     }
-    println!("  Storage: {} (redb ACID B-tree)", cli.data_dir.display());
+    if let Some(ref ex) = explorer_url {
+        println!("  Standalone Explorer: {ex}");
+    }
+    println!("  Vault Dir: {}", ctx.wallet_dir.display());
     println!("================================================================");
 
     for incoming in listener.incoming() {
@@ -289,7 +1158,6 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
         return;
     }
 
-    // All /api/* routes require our per-session random Bearer token!
     let expected_auth = format!("Bearer {}", ctx.auth_token);
     let authed = headers
         .iter()
@@ -305,6 +1173,338 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/api/state") => send_json(stream, "200 OK", &build_state(ctx)),
+        ("GET", "/api/network-params") => {
+            send_json(stream, "200 OK", &currency_spec_json(ctx.network));
+        }
+        // --- Standalone LedgerHQ Vault / BIP-388 Accounts / PSBT / Hardware Wallet API ---
+        ("POST", "/api/standalone/init") => {
+            let req = serde_json::from_str::<InitStandaloneReq>(&body).unwrap_or(InitStandaloneReq {
+                mnemonic: None,
+                words: 12,
+            });
+            let pass = ctx.passphrase.lock().unwrap().clone();
+            let b39 = ctx.bip39_passphrase.lock().unwrap().clone();
+            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+                Ok(mut vault) => {
+                    if let Some(ref existing) = vault.master_mnemonic {
+                        send_json(
+                            stream,
+                            "200 OK",
+                            &json!({
+                                "mnemonic": existing,
+                                "fingerprint": vault.master_fingerprint,
+                                "existing": true,
+                            }),
+                        );
+                        return;
+                    }
+                    match vault.init_mnemonic(req.mnemonic, req.words, &b39, ctx.network) {
+                        Ok(phrase) => {
+                            let _ = vault.save(&ctx.wallet_dir, pass.as_deref());
+                            send_json(
+                                stream,
+                                "200 OK",
+                                &json!({
+                                    "mnemonic": phrase,
+                                    "fingerprint": vault.master_fingerprint,
+                                    "existing": false,
+                                }),
+                            );
+                        }
+                        Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+                    }
+                }
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/standalone/account/new") => {
+            let Ok(req) = serde_json::from_str::<NewAccountReq>(&body) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+                return;
+            };
+            let Ok(scheme) = AccountScheme::parse(&req.scheme) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid scheme" }));
+                return;
+            };
+            let pass = ctx.passphrase.lock().unwrap().clone();
+            let b39 = ctx.bip39_passphrase.lock().unwrap().clone();
+            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+                Ok(mut vault) => match vault.create_hd_account(
+                    req.name.trim(),
+                    scheme,
+                    req.index,
+                    &b39,
+                    ctx.network,
+                ) {
+                    Ok(acct) => {
+                        let addr0 = acct.derive_address(false, 0).map(|d| d.address).unwrap_or_default();
+                        let _ = vault.save(&ctx.wallet_dir, pass.as_deref());
+                        send_json(
+                            stream,
+                            "200 OK",
+                            &json!({
+                                "name": acct.name,
+                                "address0": addr0,
+                                "descriptor": acct.multipath_descriptor(),
+                                "xpub": acct.xpub,
+                            }),
+                        );
+                    }
+                    Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+                },
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/standalone/account/import-xpub") => {
+            let Ok(req) = serde_json::from_str::<ImportXpubReq>(&body) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+                return;
+            };
+            let Ok(scheme) = AccountScheme::parse(&req.scheme) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid scheme" }));
+                return;
+            };
+            let pass = ctx.passphrase.lock().unwrap().clone();
+            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+                Ok(mut vault) => match vault.import_watch_only_xpub(
+                    req.name.trim(),
+                    &req.xpub,
+                    scheme,
+                    ctx.network,
+                ) {
+                    Ok(acct) => {
+                        let addr0 = acct.derive_address(false, 0).map(|d| d.address).unwrap_or_default();
+                        let _ = vault.save(&ctx.wallet_dir, pass.as_deref());
+                        send_json(
+                            stream,
+                            "200 OK",
+                            &json!({ "name": acct.name, "address0": addr0, "descriptor": acct.multipath_descriptor() }),
+                        );
+                    }
+                    Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+                },
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/standalone/sync") => {
+            let req = serde_json::from_str::<AccountSyncReq>(&body).unwrap_or(AccountSyncReq {
+                account: None,
+                gap: DEFAULT_GAP_LIMIT,
+            });
+            let pass = ctx.passphrase.lock().unwrap().clone();
+            let backend = ctx.backend();
+            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+                Ok(mut vault) => {
+                    let names: Vec<String> = match req.account {
+                        Some(n) => vec![n],
+                        None => vault.accounts.keys().cloned().collect(),
+                    };
+                    let mut summaries = Vec::new();
+                    for name in names {
+                        match vault.resolve_account_mut(&name) {
+                            Ok(acct) => match sync_account(acct, &backend, req.gap) {
+                                Ok(bal) => summaries.push(json!(bal)),
+                                Err(e) => {
+                                    send_json(stream, "502 Bad Gateway", &json!({ "error": e }));
+                                    return;
+                                }
+                            },
+                            Err(e) => {
+                                send_json(stream, "404 Not Found", &json!({ "error": e }));
+                                return;
+                            }
+                        }
+                    }
+                    let _ = vault.save(&ctx.wallet_dir, pass.as_deref());
+                    send_json(stream, "200 OK", &json!({ "synced": summaries }));
+                }
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/standalone/psbt/create") => {
+            let Ok(req) = serde_json::from_str::<PsbtCreateReq>(&body) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+                return;
+            };
+            let pass = ctx.passphrase.lock().unwrap().clone();
+            match (
+                parse_coins(&req.amount),
+                parse_strategy(&req.strategy),
+                StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()),
+            ) {
+                (Ok(amt), Ok(strat), Ok(vault)) => match vault.resolve_account(&req.account) {
+                    Ok(acct) => match create_psbt_for_account(
+                        acct,
+                        req.to.trim(),
+                        amt,
+                        req.fee_rate,
+                        req.rbf,
+                        0,
+                        req.memo.filter(|m| !m.trim().is_empty()).map(|m| m.into_bytes()),
+                        strat,
+                    ) {
+                        Ok((psbt, fee)) => {
+                            let mut info = decode_psbt_json(&psbt, ctx.network);
+                            if let Some(obj) = info.as_object_mut() {
+                                obj.insert("fee_formatted".into(), json!(format_coins(fee)));
+                            }
+                            send_json(stream, "200 OK", &info);
+                        }
+                        Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+                    },
+                    Err(e) => send_json(stream, "404 Not Found", &json!({ "error": e })),
+                },
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                }
+            }
+        }
+        ("POST", "/api/standalone/psbt/sign") => {
+            let Ok(req) = serde_json::from_str::<PsbtSignReq>(&body) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+                return;
+            };
+            let pass = ctx.passphrase.lock().unwrap().clone();
+            let b39 = ctx.bip39_passphrase.lock().unwrap().clone();
+            match (
+                parse_psbt_any(&req.psbt),
+                StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()),
+            ) {
+                (Ok(mut psbt), Ok(vault)) => match vault.resolve_account(&req.account) {
+                    Ok(acct) => {
+                        let res = if let Some(ref tspec) = req.ledger_target {
+                            parse_ledger_target(tspec)
+                                .and_then(|t| ledger_sign_psbt(&mut psbt, acct, &t))
+                        } else {
+                            sign_psbt_for_account(&mut psbt, acct, &vault, &b39)
+                        };
+                        match res {
+                            Ok(sigs) => {
+                                let mut out = decode_psbt_json(&psbt, ctx.network);
+                                if let Some(obj) = out.as_object_mut() {
+                                    obj.insert("signatures_added".into(), json!(sigs));
+                                }
+                                send_json(stream, "200 OK", &out);
+                            }
+                            Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+                        }
+                    }
+                    Err(e) => send_json(stream, "404 Not Found", &json!({ "error": e })),
+                },
+                (Err(e), _) | (_, Err(e)) => {
+                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                }
+            }
+        }
+        ("POST", "/api/standalone/psbt/combine") => {
+            let Ok(req) = serde_json::from_str::<PsbtCombineReq>(&body) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+                return;
+            };
+            match combine_and_finalize_psbts(&req.psbts) {
+                Ok((combined, raw_hex, txid)) => {
+                    let mut out = decode_psbt_json(&combined, ctx.network);
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("complete".into(), json!(raw_hex.is_some()));
+                        obj.insert("final_raw_hex".into(), json!(raw_hex));
+                        obj.insert("final_txid".into(), json!(txid));
+                    }
+                    send_json(stream, "200 OK", &out);
+                }
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/standalone/psbt/finalize") => {
+            let Ok(req) = serde_json::from_str::<PsbtFinalizeReq>(&body) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+                return;
+            };
+            match parse_psbt_any(&req.psbt).and_then(|mut p| {
+                let btc_tx = finalize_psbt(&mut p)?;
+                let raw_hex = hex::encode(bitcoin::consensus::encode::serialize(&btc_tx));
+                let coin_tx = Transaction::from_bitcoin_tx(&btc_tx).map_err(|e| e.to_string())?;
+                Ok((raw_hex, coin_tx.txid_hex(), p))
+            }) {
+                Ok((raw_hex, txid, _)) => {
+                    let broadcast_res = if req.broadcast {
+                        match ctx.backend().broadcast_raw_hex(&raw_hex, ctx.network) {
+                            Ok(id) => Some(id),
+                            Err(e) => {
+                                send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    send_json(
+                        stream,
+                        "200 OK",
+                        &json!({
+                            "txid": txid,
+                            "raw_hex": raw_hex,
+                            "broadcast": broadcast_res,
+                        }),
+                    );
+                }
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/standalone/ledger/info") => {
+            let spec = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("target").and_then(|x| x.as_str()).map(String::from))
+                .unwrap_or_else(|| "speculos".into());
+            match parse_ledger_target(&spec).and_then(|t| ledger_device_info(&t)) {
+                Ok(info) => send_json(stream, "200 OK", &info),
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/standalone/ledger/import") => {
+            let Ok(req) = serde_json::from_str::<LedgerImportReq>(&body) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+                return;
+            };
+            let pass = ctx.passphrase.lock().unwrap().clone();
+            match (
+                AccountScheme::parse(&req.scheme),
+                parse_ledger_target(&req.target),
+                StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()),
+            ) {
+                (Ok(sch), Ok(target), Ok(mut vault)) => {
+                    match ledger_import_hd_account(
+                        &mut vault,
+                        req.name.trim(),
+                        sch,
+                        req.index,
+                        ctx.network,
+                        &target,
+                        req.register,
+                    ) {
+                        Ok(acct) => {
+                            let addr0 = acct.derive_address(false, 0).map(|d| d.address).unwrap_or_default();
+                            let _ = vault.save(&ctx.wallet_dir, pass.as_deref());
+                            send_json(
+                                stream,
+                                "200 OK",
+                                &json!({
+                                    "name": acct.name,
+                                    "address0": addr0,
+                                    "fingerprint": acct.fingerprint,
+                                    "descriptor": acct.multipath_descriptor(),
+                                    "hmac": acct.ledger_hmac_hex,
+                                }),
+                            );
+                        }
+                        Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+                    }
+                }
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                }
+            }
+        }
+        // --- Existing Studio Wallet + Miner Endpoints ---
         ("POST", "/api/sync") => {
             let Some(ref peer) = ctx.peer else {
                 send_json(stream, "400 Bad Request", &json!({ "error": "No seed peer configured" }));
@@ -335,12 +1535,15 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
             };
-            match ctx.storage.load_wallets(Some(&req.passphrase)) {
-                Ok(_) => {
-                    *ctx.passphrase.lock().unwrap() = Some(req.passphrase);
-                    send_json(stream, "200 OK", &json!({ "unlocked": true }));
-                }
-                Err(e) => send_json(stream, "401 Unauthorized", &json!({ "error": e.to_string() })),
+            let vault_ok = !StandaloneVault::is_encrypted(&ctx.wallet_dir)
+                || StandaloneVault::load(&ctx.wallet_dir, Some(&req.passphrase)).is_ok();
+            let legacy_ok = !ctx.storage.is_wallet_encrypted()
+                || ctx.storage.load_wallets(Some(&req.passphrase)).is_ok();
+            if vault_ok && legacy_ok {
+                *ctx.passphrase.lock().unwrap() = Some(req.passphrase);
+                send_json(stream, "200 OK", &json!({ "unlocked": true }));
+            } else {
+                send_json(stream, "401 Unauthorized", &json!({ "error": "Wrong passphrase" }));
             }
         }
         ("POST", "/api/wallets/encrypt") => {
@@ -353,6 +1556,9 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 return;
             }
             let cur_pass = ctx.passphrase.lock().unwrap().clone();
+            if let Ok(vault) = StandaloneVault::load(&ctx.wallet_dir, cur_pass.as_deref()) {
+                let _ = vault.save(&ctx.wallet_dir, Some(&req.passphrase));
+            }
             match ctx.storage.load_wallets(cur_pass.as_deref()) {
                 Ok(store) => match ctx.storage.save_wallets(&store, Some(&req.passphrase)) {
                     Ok(()) => {
@@ -547,7 +1753,6 @@ fn run_miner_loop(ctx: Arc<AppContext>) {
         let threads = ctx.miner.threads.load(Ordering::Relaxed).clamp(1, 16) as usize;
         let payout = ctx.miner.payout_address.lock().unwrap().clone();
 
-        // 1. Sync with public seed peer before building block template.
         let chain = {
             let _lock = ctx.chain_lock.lock().unwrap();
             let Ok(mut c) = ctx.storage.load_chain() else {
@@ -563,7 +1768,6 @@ fn run_miner_loop(ctx: Arc<AppContext>) {
             c
         };
 
-        // 2. Build candidate block template.
         let Ok(tip) = chain.tip() else { break };
         let height = tip.height + 1;
         let prev_hash = tip.hash();
@@ -610,7 +1814,6 @@ fn run_miner_loop(ctx: Arc<AppContext>) {
 
         let mut template = Block::new(height, prev_hash, all_txs, bits, min_ts);
 
-        // 3. Mine across N worker threads (interruptible immediately on stop).
         let started = Instant::now();
         let round_done = Arc::new(AtomicBool::new(false));
         let round_hashes = Arc::new(AtomicU64::new(0));
@@ -663,11 +1866,10 @@ fn run_miner_loop(ctx: Arc<AppContext>) {
             .store((rh as f64 / elapsed) as u64, Ordering::Relaxed);
 
         let Some(winning_hdr) = winner.lock().unwrap().take() else {
-            break; // Stopped cleanly
+            break;
         };
         template.header = winning_hdr;
 
-        // 4. Append locally, persist to redb, and broadcast to public Mainnet seed!
         let _lock = ctx.chain_lock.lock().unwrap();
         if let Ok(mut latest_chain) = ctx.storage.load_chain() {
             if latest_chain.append_block(template.clone()).is_ok() {
@@ -696,7 +1898,8 @@ fn run_miner_loop(ctx: Arc<AppContext>) {
 }
 
 fn build_state(ctx: &AppContext) -> Value {
-    let encrypted = ctx.storage.is_wallet_encrypted();
+    let encrypted =
+        ctx.storage.is_wallet_encrypted() || StandaloneVault::is_encrypted(&ctx.wallet_dir);
     let pass = ctx.passphrase.lock().unwrap().clone();
     let unlocked = !encrypted || pass.is_some();
 
@@ -758,11 +1961,42 @@ fn build_state(ctx: &AppContext) -> Value {
         (false, Vec::new())
     };
 
+    let (standalone_hd, standalone_fpr, standalone_accounts) = if unlocked {
+        match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+            Ok(v) => {
+                let list: Vec<Value> = v
+                    .accounts
+                    .values()
+                    .map(|a| {
+                        let bal = a.cached_balance();
+                        let recv0 = a.derive_address(false, a.next_receive_index).ok().map(|d| d.address);
+                        json!({
+                            "name": a.name,
+                            "scheme": format!("{:?}", a.scheme),
+                            "keystore": format!("{:?}", a.keystore),
+                            "derivation_path": a.derivation_path,
+                            "xpub": a.xpub,
+                            "descriptor": a.multipath_descriptor(),
+                            "receive_address": recv0,
+                            "balance": bal,
+                        })
+                    })
+                    .collect();
+                (v.master_mnemonic.is_some(), v.master_fingerprint, list)
+            }
+            Err(_) => (false, None, Vec::new()),
+        }
+    } else {
+        (false, None, Vec::new())
+    };
+
     let logs: Vec<String> = ctx.miner.logs.lock().unwrap().iter().cloned().collect();
 
     json!({
         "network": format!("{:?}", ctx.network),
         "peer": ctx.peer,
+        "explorer_url": ctx.explorer_url,
+        "offline": ctx.offline,
         "height": height,
         "difficulty": difficulty,
         "best_hash": best_hash,
@@ -771,6 +2005,11 @@ fn build_state(ctx: &AppContext) -> Value {
         "wallet_unlocked": unlocked,
         "hd_enabled": hd_enabled,
         "wallets": wallets_json,
+        "standalone": {
+            "hd_initialized": standalone_hd,
+            "master_fingerprint": standalone_fpr,
+            "accounts": standalone_accounts,
+        },
         "miner": {
             "running": ctx.miner.running.load(Ordering::Relaxed),
             "threads": ctx.miner.threads.load(Ordering::Relaxed),

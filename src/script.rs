@@ -141,6 +141,14 @@ impl Script {
         ])
     }
 
+    /// Standard Native SegWit v0 P2WSH locking script: `OP_0 <32-byte script_hash>`.
+    pub fn p2wsh(script_hash: Hash256) -> Self {
+        Self::new(vec![
+            Opcode::OpFalse,
+            Opcode::PushBytes(script_hash.to_vec()),
+        ])
+    }
+
     /// Standard Taproot v1 P2TR locking script: `OP_1 <32-byte xonly_pubkey>`.
     pub fn p2tr(xonly_pubkey: Hash256) -> Self {
         Self::new(vec![
@@ -201,6 +209,17 @@ impl Script {
 
     /// Build the appropriate locking `scriptPubKey` from any valid address string.
     pub fn from_address(address: &str, network: Network) -> Result<Self, ScriptError> {
+        let params = network.params();
+        let prefix = format!("{}1", params.bech32_hrp);
+        if address.to_ascii_lowercase().starts_with(&prefix) {
+            if let Ok((hrp, ver, prog)) = bech32::segwit::decode(address) {
+                if hrp.as_str() == params.bech32_hrp && ver.to_u8() == 0 && prog.len() == 32 {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&prog);
+                    return Ok(Self::p2wsh(h));
+                }
+            }
+        }
         match decode_address(address, network)? {
             DecodedAddress::P2pkh(h) => Ok(Self::p2pkh(h)),
             DecodedAddress::P2sh(h) => Ok(Self::p2sh(h)),
@@ -220,6 +239,20 @@ impl Script {
             if let Opcode::PushBytes(ref b) = self.ops[1] {
                 if b.len() == 20 {
                     let mut h = [0u8; 20];
+                    h.copy_from_slice(b);
+                    return Some(h);
+                }
+            }
+        }
+        None
+    }
+
+    /// Check if this script is a Native SegWit v0 P2WSH output (`OP_0 <32 bytes>`).
+    pub fn is_p2wsh(&self) -> Option<Hash256> {
+        if self.ops.len() == 2 && self.ops[0] == Opcode::OpFalse {
+            if let Opcode::PushBytes(ref b) = self.ops[1] {
+                if b.len() == 32 {
+                    let mut h = [0u8; 32];
                     h.copy_from_slice(b);
                     return Some(h);
                 }
@@ -342,6 +375,150 @@ impl Script {
     pub fn script_hash(&self) -> Hash160 {
         hash160(&self.to_bytes())
     }
+
+    /// Convert to canonical Bitcoin consensus `ScriptBuf` bytes (`bitcoin::ScriptBuf`).
+    pub fn to_bitcoin_script(&self) -> bitcoin::ScriptBuf {
+        use bitcoin::opcodes::all::*;
+        use bitcoin::script::{Builder, PushBytesBuf};
+
+        let mut b = Builder::new();
+        for op in &self.ops {
+            b = match op {
+                Opcode::OpFalse => b.push_opcode(OP_PUSHBYTES_0),
+                Opcode::PushBytes(bytes) => {
+                    if let Ok(pb) = PushBytesBuf::try_from(bytes.clone()) {
+                        b.push_slice(pb)
+                    } else {
+                        // Fall back to raw append for oversized pushes (>520 bytes)
+                        let mut raw = b.into_script().into_bytes();
+                        raw.push(0x4e); // OP_PUSHDATA4
+                        raw.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                        raw.extend_from_slice(bytes);
+                        return bitcoin::ScriptBuf::from_bytes(raw);
+                    }
+                }
+                Opcode::Op1 => b.push_opcode(OP_PUSHNUM_1),
+                Opcode::Op2 => b.push_opcode(OP_PUSHNUM_2),
+                Opcode::Op3 => b.push_opcode(OP_PUSHNUM_3),
+                Opcode::Op4 => b.push_opcode(OP_PUSHNUM_4),
+                Opcode::Op5 => b.push_opcode(OP_PUSHNUM_5),
+                Opcode::Op6 => b.push_opcode(OP_PUSHNUM_6),
+                Opcode::Op7 => b.push_opcode(OP_PUSHNUM_7),
+                Opcode::Op8 => b.push_opcode(OP_PUSHNUM_8),
+                Opcode::Op9 => b.push_opcode(OP_PUSHNUM_9),
+                Opcode::Op10 => b.push_opcode(OP_PUSHNUM_10),
+                Opcode::Op11 => b.push_opcode(OP_PUSHNUM_11),
+                Opcode::Op12 => b.push_opcode(OP_PUSHNUM_12),
+                Opcode::Op13 => b.push_opcode(OP_PUSHNUM_13),
+                Opcode::Op14 => b.push_opcode(OP_PUSHNUM_14),
+                Opcode::Op15 => b.push_opcode(OP_PUSHNUM_15),
+                Opcode::Op16 => b.push_opcode(OP_PUSHNUM_16),
+                Opcode::OpIf => b.push_opcode(OP_IF),
+                Opcode::OpElse => b.push_opcode(OP_ELSE),
+                Opcode::OpEndIf => b.push_opcode(OP_ENDIF),
+                Opcode::OpVerify => b.push_opcode(OP_VERIFY),
+                Opcode::OpReturn => b.push_opcode(OP_RETURN),
+                Opcode::OpDup => b.push_opcode(OP_DUP),
+                Opcode::OpDrop => b.push_opcode(OP_DROP),
+                Opcode::OpSwap => b.push_opcode(OP_SWAP),
+                Opcode::OpOver => b.push_opcode(OP_OVER),
+                Opcode::OpEqual => b.push_opcode(OP_EQUAL),
+                Opcode::OpEqualVerify => b.push_opcode(OP_EQUALVERIFY),
+                Opcode::OpAdd => b.push_opcode(OP_ADD),
+                Opcode::OpSub => b.push_opcode(OP_SUB),
+                Opcode::Op1Add => b.push_opcode(OP_1ADD),
+                Opcode::Op1Sub => b.push_opcode(OP_1SUB),
+                Opcode::OpNumEqual => b.push_opcode(OP_NUMEQUAL),
+                Opcode::OpLessThan => b.push_opcode(OP_LESSTHAN),
+                Opcode::OpGreaterThan => b.push_opcode(OP_GREATERTHAN),
+                Opcode::OpSha256 => b.push_opcode(OP_SHA256),
+                Opcode::OpHash160 => b.push_opcode(OP_HASH160),
+                Opcode::OpHash256 => b.push_opcode(OP_HASH256),
+                Opcode::OpCheckSig => b.push_opcode(OP_CHECKSIG),
+                Opcode::OpCheckMultiSig => b.push_opcode(OP_CHECKMULTISIG),
+                Opcode::OpCheckLockTimeVerify => b.push_opcode(OP_CLTV),
+                Opcode::OpCheckSequenceVerify => b.push_opcode(OP_CSV),
+            };
+        }
+        b.into_script()
+    }
+
+    /// Parse standard Bitcoin consensus `Script` bytes into The Coin's `Script` AST.
+    pub fn from_bitcoin_script(script: &bitcoin::Script) -> Result<Self, ScriptError> {
+        use bitcoin::opcodes::all::*;
+        use bitcoin::script::Instruction;
+
+        let mut ops = Vec::new();
+        for inst in script.instructions() {
+            match inst {
+                Ok(Instruction::PushBytes(bytes)) => {
+                    if bytes.is_empty() {
+                        ops.push(Opcode::OpFalse);
+                    } else {
+                        ops.push(Opcode::PushBytes(bytes.as_bytes().to_vec()));
+                    }
+                }
+                Ok(Instruction::Op(op)) => {
+                    let mapped = match op {
+                        OP_PUSHBYTES_0 => Opcode::OpFalse,
+                        OP_PUSHNUM_1 => Opcode::Op1,
+                        OP_PUSHNUM_2 => Opcode::Op2,
+                        OP_PUSHNUM_3 => Opcode::Op3,
+                        OP_PUSHNUM_4 => Opcode::Op4,
+                        OP_PUSHNUM_5 => Opcode::Op5,
+                        OP_PUSHNUM_6 => Opcode::Op6,
+                        OP_PUSHNUM_7 => Opcode::Op7,
+                        OP_PUSHNUM_8 => Opcode::Op8,
+                        OP_PUSHNUM_9 => Opcode::Op9,
+                        OP_PUSHNUM_10 => Opcode::Op10,
+                        OP_PUSHNUM_11 => Opcode::Op11,
+                        OP_PUSHNUM_12 => Opcode::Op12,
+                        OP_PUSHNUM_13 => Opcode::Op13,
+                        OP_PUSHNUM_14 => Opcode::Op14,
+                        OP_PUSHNUM_15 => Opcode::Op15,
+                        OP_PUSHNUM_16 => Opcode::Op16,
+                        OP_IF => Opcode::OpIf,
+                        OP_ELSE => Opcode::OpElse,
+                        OP_ENDIF => Opcode::OpEndIf,
+                        OP_VERIFY => Opcode::OpVerify,
+                        OP_RETURN => Opcode::OpReturn,
+                        OP_DUP => Opcode::OpDup,
+                        OP_DROP => Opcode::OpDrop,
+                        OP_SWAP => Opcode::OpSwap,
+                        OP_OVER => Opcode::OpOver,
+                        OP_EQUAL => Opcode::OpEqual,
+                        OP_EQUALVERIFY => Opcode::OpEqualVerify,
+                        OP_ADD => Opcode::OpAdd,
+                        OP_SUB => Opcode::OpSub,
+                        OP_1ADD => Opcode::Op1Add,
+                        OP_1SUB => Opcode::Op1Sub,
+                        OP_NUMEQUAL => Opcode::OpNumEqual,
+                        OP_LESSTHAN => Opcode::OpLessThan,
+                        OP_GREATERTHAN => Opcode::OpGreaterThan,
+                        OP_SHA256 => Opcode::OpSha256,
+                        OP_HASH160 => Opcode::OpHash160,
+                        OP_HASH256 => Opcode::OpHash256,
+                        OP_CHECKSIG => Opcode::OpCheckSig,
+                        OP_CHECKMULTISIG => Opcode::OpCheckMultiSig,
+                        OP_CLTV => Opcode::OpCheckLockTimeVerify,
+                        OP_CSV => Opcode::OpCheckSequenceVerify,
+                        _ => {
+                            return Err(ScriptError::WitnessError(format!(
+                                "unsupported Bitcoin opcode {op:?}"
+                            )))
+                        }
+                    };
+                    ops.push(mapped);
+                }
+                Err(e) => {
+                    return Err(ScriptError::WitnessError(format!(
+                        "malformed Bitcoin script: {e}"
+                    )))
+                }
+            }
+        }
+        Ok(Self::new(ops))
+    }
 }
 
 /// Verify an input's `script_sig` + `witness` against the previous output's `script_pubkey`.
@@ -414,6 +591,7 @@ pub fn verify_script(
             .pop()
             .ok_or(ScriptError::StackUnderflow("P2SH redeemScript"))?;
         let redeem_script: Script = serde_json::from_slice(&redeem_bytes)
+            .or_else(|_| Script::from_bitcoin_script(bitcoin::Script::from_bytes(&redeem_bytes)))
             .map_err(|_| ScriptError::EvalFalse)?;
         execute_ops(&redeem_script.ops, &mut p2sh_stack, ctx)?;
         if !stack_top_is_true(&p2sh_stack) {
@@ -424,10 +602,53 @@ pub fn verify_script(
     Ok(())
 }
 
+/// Execute a parsed Bitcoin Script using canonical prehashed ECDSA signatures
+/// (`<der_sig || sighash_byte>`, as produced by Bitcoin Core / Ledger / PSBTs).
+pub fn execute_bitcoin_script(
+    ops: &[Opcode],
+    stack: &mut Vec<Vec<u8>>,
+    ctx: &ScriptContext<'_>,
+) -> Result<(), ScriptError> {
+    execute_ops_with_mode(ops, stack, ctx, true)?;
+    if !stack_top_is_true(stack) {
+        return Err(ScriptError::EvalFalse);
+    }
+    Ok(())
+}
+
+fn verify_sig_dispatch(pubkey: &[u8], sighash: &Hash256, sig: &[u8], bitcoin_prehash: bool) -> bool {
+    if !bitcoin_prehash {
+        return verify_ecdsa(pubkey, sighash, sig);
+    }
+    let Some((_hash_ty, der_bytes)) = sig.split_last() else {
+        return false;
+    };
+    let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+    let Ok(pk) = bitcoin::secp256k1::PublicKey::from_slice(pubkey) else {
+        return false;
+    };
+    let Ok(ecdsa_sig) = bitcoin::secp256k1::ecdsa::Signature::from_der(der_bytes) else {
+        return false;
+    };
+    let Ok(msg) = bitcoin::secp256k1::Message::from_digest_slice(sighash) else {
+        return false;
+    };
+    secp.verify_ecdsa(&msg, &ecdsa_sig, &pk).is_ok()
+}
+
 fn execute_ops(
     ops: &[Opcode],
     stack: &mut Vec<Vec<u8>>,
     ctx: &ScriptContext<'_>,
+) -> Result<(), ScriptError> {
+    execute_ops_with_mode(ops, stack, ctx, false)
+}
+
+fn execute_ops_with_mode(
+    ops: &[Opcode],
+    stack: &mut Vec<Vec<u8>>,
+    ctx: &ScriptContext<'_>,
+    bitcoin_prehash: bool,
 ) -> Result<(), ScriptError> {
     let mut cond_stack: Vec<bool> = Vec::new();
 
@@ -623,7 +844,7 @@ fn execute_ops(
                 let sig = stack
                     .pop()
                     .ok_or(ScriptError::StackUnderflow("OP_CHECKSIG"))?;
-                let ok = verify_ecdsa(&pubkey, &ctx.sighash, &sig);
+                let ok = verify_sig_dispatch(&pubkey, &ctx.sighash, &sig, bitcoin_prehash);
                 push(stack, if ok { vec![1] } else { vec![] })?;
             }
             Opcode::OpCheckMultiSig => {
@@ -668,7 +889,8 @@ fn execute_ops(
                 let mut matched = 0usize;
                 for sig in &sigs {
                     while pk_idx < pubkeys.len() {
-                        let ok = verify_ecdsa(&pubkeys[pk_idx], &ctx.sighash, sig);
+                        let ok =
+                            verify_sig_dispatch(&pubkeys[pk_idx], &ctx.sighash, sig, bitcoin_prehash);
                         pk_idx += 1;
                         if ok {
                             matched += 1;

@@ -11,10 +11,19 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-use crate::constants::{format_coins, parse_coins};
+use crate::constants::{format_coins, parse_coins, UNITS_PER_COIN};
 use crate::crypto::{decode_address, hash_to_hex, AddressType, DecodedAddress};
 use crate::difficulty::difficulty_ratio;
+use crate::ledger::networks::{
+    address_from_bitcoin_script, bitcoin_script_from_address, currency_spec_json,
+    to_bitcoin_network,
+};
+use crate::ledger::psbt_signer::{
+    combine_psbts, decode_psbt_json, finalize_psbt, parse_psbt_any, sign_psbt_with_raw_key,
+};
+use crate::script::Script;
 use crate::storage::Storage;
+use crate::transaction::{OutPoint, Transaction};
 
 #[derive(Debug, Deserialize)]
 struct RpcRequest {
@@ -349,6 +358,473 @@ pub fn dispatch_rpc(
                 Err(e) => Ok(json!({ "isvalid": false, "error": e.to_string() })),
             }
         }
+        "getnetworkinfo" => {
+            let chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let spec = currency_spec_json(chain.network);
+            Ok(json!({
+                "version": crate::constants::PROTOCOL_VERSION,
+                "subversion": "/TheCoin:0.5.1(LedgerHQ-PSBT)/",
+                "protocolversion": crate::constants::PROTOCOL_VERSION,
+                "chain": format!("{:?}", chain.network).to_lowercase(),
+                "currency_spec": spec,
+            }))
+        }
+        "getcurrencyspec" => {
+            let chain = storage.load_chain().map_err(|e| e.to_string())?;
+            Ok(currency_spec_json(chain.network))
+        }
+        "estimatesmartfee" => {
+            let chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let rates: Vec<f64> = chain
+                .mempool
+                .entries
+                .values()
+                .map(|e| e.fee_rate())
+                .collect();
+            let sat_per_vb = if rates.is_empty() {
+                2.0
+            } else {
+                let avg = rates.iter().sum::<f64>() / rates.len() as f64;
+                avg.max(1.0)
+            };
+            // feerate in COIN/kB (matching Bitcoin Core `estimatesmartfee`)
+            let coin_per_kb = (sat_per_vb * 1000.0) / UNITS_PER_COIN as f64;
+            Ok(json!({
+                "feerate": coin_per_kb,
+                "sat_per_vb": sat_per_vb.ceil() as u64,
+                "blocks": params.first().and_then(|v| v.as_u64()).unwrap_or(6),
+            }))
+        }
+        "getrawtransaction" => {
+            let chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let txid_hex = params
+                .first()
+                .and_then(|v| v.as_str())
+                .ok_or("missing txid parameter")?
+                .to_ascii_lowercase();
+            let verbose = params
+                .get(1)
+                .and_then(|v| v.as_bool())
+                .or_else(|| params.get(1).and_then(|v| v.as_u64()).map(|n| n != 0))
+                .unwrap_or(false);
+
+            let mut found: Option<(Transaction, Option<u64>, Option<String>)> = None;
+            for b in &chain.blocks {
+                if let Some(tx) = b.transactions.iter().find(|t| t.txid_hex() == txid_hex) {
+                    found = Some((tx.clone(), Some(b.height), Some(b.hash_hex())));
+                    break;
+                }
+            }
+            if found.is_none() {
+                for entry in chain.mempool.entries.values() {
+                    if entry.tx.txid_hex() == txid_hex {
+                        found = Some((entry.tx.clone(), None, None));
+                        break;
+                    }
+                }
+            }
+            let (tx, block_h, block_hash) = found.ok_or("transaction not found")?;
+            let raw_hex = tx.to_bitcoin_hex();
+            if !verbose {
+                return Ok(json!(raw_hex));
+            }
+            let confirmations = block_h
+                .map(|h| chain.height().saturating_sub(h) + 1)
+                .unwrap_or(0);
+            Ok(tx_to_rpc_json(&tx, chain.network, block_hash, confirmations, raw_hex))
+        }
+        "decoderawtransaction" => {
+            let chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let raw_hex = params
+                .first()
+                .and_then(|v| v.as_str())
+                .ok_or("missing raw tx hex parameter")?;
+            let tx = Transaction::from_bitcoin_hex(raw_hex).map_err(|e| e.to_string())?;
+            Ok(tx_to_rpc_json(&tx, chain.network, None, 0, raw_hex.to_string()))
+        }
+        "sendrawtransaction" => {
+            let mut chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let raw_hex = params
+                .first()
+                .and_then(|v| v.as_str())
+                .ok_or("missing raw signed transaction hex parameter")?;
+            let tx = Transaction::from_bitcoin_hex(raw_hex).map_err(|e| e.to_string())?;
+            let txid = tx.txid_hex();
+            chain.add_to_mempool(tx).map_err(|e| e.to_string())?;
+            storage.save_chain(&chain).map_err(|e| e.to_string())?;
+            Ok(json!(txid))
+        }
+        "listunspent" => {
+            let chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let min_conf = params.first().and_then(|v| v.as_u64()).unwrap_or(1);
+            let max_conf = params.get(1).and_then(|v| v.as_u64()).unwrap_or(9_999_999);
+            let filter_addrs: Option<Vec<String>> = params
+                .get(2)
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                });
+            let tip_h = chain.height();
+            let maturity = chain.network.params().coinbase_maturity;
+            let mut list = Vec::new();
+            for (op, entry) in &chain.utxo_set.utxos {
+                let conf = tip_h.saturating_sub(entry.height) + 1;
+                if conf < min_conf || conf > max_conf {
+                    continue;
+                }
+                let btc_spk = entry.output.script_pubkey.to_bitcoin_script();
+                let addr = address_from_bitcoin_script(&btc_spk, chain.network).ok();
+                if let Some(ref want) = filter_addrs {
+                    if !addr.as_ref().is_some_and(|a| want.contains(a)) {
+                        continue;
+                    }
+                }
+                let spendable = !entry.is_coinbase || (tip_h + 1).saturating_sub(entry.height) >= maturity;
+                list.push(json!({
+                    "txid": hash_to_hex(&op.txid),
+                    "vout": op.vout,
+                    "address": addr,
+                    "scriptPubKey": hex::encode(btc_spk.as_bytes()),
+                    "amount": entry.output.value as f64 / UNITS_PER_COIN as f64,
+                    "amount_units": entry.output.value,
+                    "confirmations": conf,
+                    "height": entry.height,
+                    "is_coinbase": entry.is_coinbase,
+                    "spendable": spendable,
+                }));
+            }
+            Ok(json!(list))
+        }
+        "scantxoutset" => {
+            let chain = storage.load_chain().map_err(|e| e.to_string())?;
+            // Accepts ["start", ["addr1", "wpkh(...)", ...]] or [["addr1", ...]]
+            let targets_val = params
+                .get(1)
+                .or_else(|| params.first())
+                .and_then(|v| v.as_array())
+                .ok_or("params: [\"start\", [address_or_descriptor...]]")?;
+            let mut scripts = Vec::new();
+            for t in targets_val {
+                if let Some(s) = t.as_str() {
+                    let clean = s.strip_prefix("addr(").and_then(|r| r.strip_suffix(')')).unwrap_or(s);
+                    if let Ok(sc) = Script::from_address(clean, chain.network) {
+                        scripts.push((clean.to_string(), sc));
+                    }
+                }
+            }
+            let mut total_units = 0u64;
+            let mut unspents = Vec::new();
+            for (op, entry) in &chain.utxo_set.utxos {
+                if let Some((addr, _)) = scripts.iter().find(|(_, sc)| sc == &entry.output.script_pubkey) {
+                    total_units = total_units.saturating_add(entry.output.value);
+                    unspents.push(json!({
+                        "txid": hash_to_hex(&op.txid),
+                        "vout": op.vout,
+                        "address": addr,
+                        "scriptPubKey": hex::encode(entry.output.script_pubkey.to_bitcoin_script().as_bytes()),
+                        "amount": entry.output.value as f64 / UNITS_PER_COIN as f64,
+                        "amount_units": entry.output.value,
+                        "height": entry.height,
+                    }));
+                }
+            }
+            Ok(json!({
+                "success": true,
+                "height": chain.height(),
+                "total_amount": total_units as f64 / UNITS_PER_COIN as f64,
+                "total_units": total_units,
+                "unspents": unspents,
+            }))
+        }
+        "getaddressinfo" => {
+            let chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let addr = params
+                .first()
+                .and_then(|v| v.as_str())
+                .ok_or("missing address parameter")?;
+            let spk = bitcoin_script_from_address(addr, chain.network)?;
+            Ok(json!({
+                "address": addr,
+                "scriptPubKey": hex::encode(spk.as_bytes()),
+                "iswitness": spk.is_witness_program(),
+                "isscript": spk.is_p2sh() || spk.is_p2wsh(),
+            }))
+        }
+        "getdescriptorinfo" => {
+            use std::str::FromStr;
+            let desc_str = params
+                .first()
+                .and_then(|v| v.as_str())
+                .ok_or("missing descriptor string")?;
+            let desc = miniscript::Descriptor::<miniscript::DescriptorPublicKey>::from_str(desc_str)
+                .map_err(|e| format!("invalid descriptor: {e}"))?;
+            let canonical = desc.to_string();
+            let checksum = canonical.split('#').nth(1).unwrap_or("").to_string();
+            Ok(json!({
+                "descriptor": canonical,
+                "checksum": checksum,
+                "isrange": desc.has_wildcard(),
+                "issolvable": true,
+            }))
+        }
+        "deriveaddresses" => {
+            use std::str::FromStr;
+            let chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let desc_str = params
+                .first()
+                .and_then(|v| v.as_str())
+                .ok_or("missing descriptor parameter")?;
+            let (start, end) = match params.get(1) {
+                Some(Value::Array(arr)) if arr.len() == 2 => (
+                    arr[0].as_u64().unwrap_or(0) as u32,
+                    arr[1].as_u64().unwrap_or(0) as u32,
+                ),
+                Some(Value::Number(n)) => {
+                    let idx = n.as_u64().unwrap_or(0) as u32;
+                    (idx, idx)
+                }
+                _ => (0, 0),
+            };
+            if end < start || end - start > 500 {
+                return Err("deriveaddresses range must be <= 500 addresses".into());
+            }
+            let desc = miniscript::Descriptor::<miniscript::DescriptorPublicKey>::from_str(desc_str)
+                .map_err(|e| format!("invalid descriptor: {e}"))?;
+            let btc_net = to_bitcoin_network(chain.network);
+            let mut addrs = Vec::new();
+            for idx in start..=end {
+                let d = desc
+                    .at_derivation_index(idx)
+                    .map_err(|e| format!("derive index {idx}: {e}"))?;
+                let btc_addr = d.address(btc_net).map_err(|e| e.to_string())?;
+                let spk = btc_addr.script_pubkey();
+                addrs.push(address_from_bitcoin_script(&spk, chain.network)?);
+            }
+            Ok(json!(addrs))
+        }
+        "createpsbt" => {
+            use bitcoin::{absolute::LockTime, hashes::Hash, transaction::Version, Amount, Sequence, TxIn, TxOut, Txid, Witness};
+            let chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let ins_arr = params
+                .first()
+                .and_then(|v| v.as_array())
+                .ok_or("params: [inputs, outputs, locktime?]")?;
+            let outs_obj = params
+                .get(1)
+                .and_then(|v| v.as_object())
+                .ok_or("missing outputs object { address: amount_coin_or_str }")?;
+            let locktime = params.get(2).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+
+            let mut tx_ins = Vec::new();
+            let mut witness_utxos = Vec::new();
+            for item in ins_arr {
+                let txid_hex = item
+                    .get("txid")
+                    .and_then(|v| v.as_str())
+                    .ok_or("input missing txid")?;
+                let vout = item
+                    .get("vout")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("input missing vout")? as u32;
+                let seq = item
+                    .get("sequence")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0xffff_fffd) as u32;
+                let raw_txid: [u8; 32] = hex::decode(txid_hex)
+                    .map_err(|e| e.to_string())?
+                    .try_into()
+                    .map_err(|_| "txid must be 32 bytes")?;
+                let op = OutPoint::new(raw_txid, vout);
+                let wutxo = chain.utxo_set.get(&op).map(|entry| TxOut {
+                    value: Amount::from_sat(entry.output.value),
+                    script_pubkey: entry.output.script_pubkey.to_bitcoin_script(),
+                });
+                witness_utxos.push(wutxo);
+                tx_ins.push(TxIn {
+                    previous_output: bitcoin::OutPoint {
+                        txid: Txid::from_byte_array(raw_txid),
+                        vout,
+                    },
+                    script_sig: bitcoin::ScriptBuf::new(),
+                    sequence: Sequence::from_consensus(seq),
+                    witness: Witness::new(),
+                });
+            }
+
+            let mut tx_outs = Vec::new();
+            for (addr, amt_val) in outs_obj {
+                let units = if let Some(s) = amt_val.as_str() {
+                    parse_coins(s)?
+                } else if let Some(f) = amt_val.as_f64() {
+                    (f * UNITS_PER_COIN as f64).round() as u64
+                } else if let Some(u) = amt_val.as_u64() {
+                    u
+                } else {
+                    return Err("invalid output amount".into());
+                };
+                let spk = bitcoin_script_from_address(addr, chain.network)?;
+                tx_outs.push(TxOut {
+                    value: Amount::from_sat(units),
+                    script_pubkey: spk,
+                });
+            }
+
+            let unsigned = bitcoin::Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::from_consensus(locktime),
+                input: tx_ins,
+                output: tx_outs,
+            };
+            let mut psbt = bitcoin::psbt::Psbt::from_unsigned_tx(unsigned)
+                .map_err(|e| e.to_string())?;
+            for (i, w) in witness_utxos.into_iter().enumerate() {
+                psbt.inputs[i].witness_utxo = w;
+            }
+            Ok(json!(psbt.to_string()))
+        }
+        "decodepsbt" => {
+            let chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let psbt_str = params
+                .first()
+                .and_then(|v| v.as_str())
+                .ok_or("missing base64 or hex PSBT")?;
+            let psbt = parse_psbt_any(psbt_str)?;
+            Ok(decode_psbt_json(&psbt, chain.network))
+        }
+        "walletprocesspsbt" => {
+            let wallets = storage.load_wallets(passphrase).map_err(|e| e.to_string())?;
+            let psbt_str = params
+                .first()
+                .and_then(|v| v.as_str())
+                .ok_or("missing base64 or hex PSBT")?;
+            let sign = params.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
+            let mut psbt = parse_psbt_any(psbt_str)?;
+            let mut sigs_added = 0usize;
+            if sign {
+                if let Some(ref phrase) = wallets.hd_mnemonic {
+                    let seed = crate::hd_wallet::mnemonic_to_seed(phrase, "")
+                        .map_err(|e| e.to_string())?;
+                    let net = storage.load_chain().map(|c| c.network).unwrap_or_default();
+                    let xprv = bitcoin::bip32::Xpriv::new_master(to_bitcoin_network(net), &seed)
+                        .map_err(|e| e.to_string())?;
+                    sigs_added += crate::ledger::psbt_signer::sign_psbt_with_xpriv(&mut psbt, &xprv)?;
+                }
+                for w in wallets.wallets.values() {
+                    if let Ok(pk) = w.private_key_bytes() {
+                        sigs_added += sign_psbt_with_raw_key(&mut psbt, &pk)?;
+                    }
+                }
+            }
+            let mut complete = false;
+            if finalize_psbt(&mut psbt.clone()).is_ok() {
+                complete = true;
+            }
+            Ok(json!({
+                "psbt": psbt.to_string(),
+                "complete": complete,
+                "signatures_added": sigs_added,
+            }))
+        }
+        "combinepsbt" => {
+            let arr = params
+                .first()
+                .and_then(|v| v.as_array())
+                .ok_or("params: [[psbt1, psbt2, ...]]")?;
+            let mut parsed = Vec::with_capacity(arr.len());
+            for v in arr {
+                let s = v.as_str().ok_or("psbt array items must be strings")?;
+                parsed.push(parse_psbt_any(s)?);
+            }
+            let combined = combine_psbts(&parsed)?;
+            Ok(json!(combined.to_string()))
+        }
+        "finalizepsbt" => {
+            let psbt_str = params
+                .first()
+                .and_then(|v| v.as_str())
+                .ok_or("missing base64 or hex PSBT")?;
+            let extract = params.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
+            let mut psbt = parse_psbt_any(psbt_str)?;
+            match finalize_psbt(&mut psbt) {
+                Ok(btc_tx) => {
+                    let raw_hex = hex::encode(bitcoin::consensus::encode::serialize(&btc_tx));
+                    let coin_tx = Transaction::from_bitcoin_tx(&btc_tx).map_err(|e| e.to_string())?;
+                    Ok(json!({
+                        "psbt": psbt.to_string(),
+                        "hex": if extract { Some(raw_hex) } else { None },
+                        "txid": coin_tx.txid_hex(),
+                        "complete": true,
+                    }))
+                }
+                Err(e) => Ok(json!({
+                    "psbt": psbt.to_string(),
+                    "complete": false,
+                    "error": e,
+                })),
+            }
+        }
         other => Err(format!("method '{other}' not found")),
     }
+}
+
+fn tx_to_rpc_json(
+    tx: &Transaction,
+    network: crate::constants::Network,
+    blockhash: Option<String>,
+    confirmations: u64,
+    raw_hex: String,
+) -> Value {
+    let vin: Vec<Value> = tx
+        .inputs
+        .iter()
+        .map(|inp| {
+            if tx.is_coinbase() {
+                json!({
+                    "coinbase": hex::encode(inp.script_sig.to_bytes()),
+                    "sequence": inp.sequence,
+                })
+            } else {
+                json!({
+                    "txid": hash_to_hex(&inp.prev_txid),
+                    "vout": inp.prev_vout,
+                    "scriptSig": { "hex": hex::encode(inp.script_sig.to_bitcoin_script().as_bytes()) },
+                    "txinwitness": inp.witness.iter().map(hex::encode).collect::<Vec<_>>(),
+                    "sequence": inp.sequence,
+                })
+            }
+        })
+        .collect();
+    let vout: Vec<Value> = tx
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(n, out)| {
+            let btc_spk = out.script_pubkey.to_bitcoin_script();
+            let addr = address_from_bitcoin_script(&btc_spk, network).ok();
+            json!({
+                "value": out.value as f64 / UNITS_PER_COIN as f64,
+                "value_units": out.value,
+                "n": n,
+                "scriptPubKey": {
+                    "hex": hex::encode(btc_spk.as_bytes()),
+                    "address": addr,
+                }
+            })
+        })
+        .collect();
+    json!({
+        "txid": tx.txid_hex(),
+        "hash": hash_to_hex(&tx.wtxid()),
+        "version": tx.version,
+        "vsize": tx.vsize(),
+        "weight": tx.weight(),
+        "locktime": tx.lock_time,
+        "vin": vin,
+        "vout": vout,
+        "blockhash": blockhash,
+        "confirmations": confirmations,
+        "hex": raw_hex,
+    })
 }

@@ -8,11 +8,13 @@ pub mod difficulty;
 pub mod explorer;
 pub mod genesis;
 pub mod hd_wallet;
+pub mod ledger;
 pub mod mempool;
 pub mod merkle;
 pub mod network;
 pub mod rpc;
 pub mod script;
+pub mod standalone_wallet;
 pub mod storage;
 pub mod transaction;
 pub mod utxo;
@@ -359,5 +361,346 @@ mod tests {
         assert!(attempts > 0);
         assert!(b1.header.has_valid_pow());
         chain.verify_chain().unwrap();
+    }
+
+    #[test]
+    fn ledger_apdu_protocol_and_paranoid_address_verification() {
+        use ledger_bitcoin_client::client::BitcoinClient;
+        use std::str::FromStr;
+
+        use crate::ledger::networks::convert_bitcoin_address_to_coin;
+        use crate::ledger::transport::SoftwareLedgerDevice;
+        use crate::standalone_wallet::{AccountScheme, StandaloneVault};
+
+        let mut vault = StandaloneVault::default();
+        vault.init_mnemonic(None, 12, "", Network::Mainnet).unwrap();
+        let xprv = vault.master_xpriv("", Network::Mainnet).unwrap();
+        let client = BitcoinClient::new(SoftwareLedgerDevice::from_xprv(xprv));
+
+        let (app_name, version, _) = client.get_version().unwrap();
+        assert_eq!(app_name, "Bitcoin");
+        assert!(!version.is_empty());
+
+        let fpr = client.get_master_fingerprint().unwrap();
+        assert_eq!(fpr.to_string(), vault.master_fingerprint.as_deref().unwrap());
+
+        for (name, scheme, prefix) in [
+            ("segwit", AccountScheme::NativeSegwitBip84, "coin1q"),
+            ("taproot", AccountScheme::TaprootBip86, "coin1p"),
+            ("nested", AccountScheme::NestedSegwitBip49, "P"),
+            ("legacy", AccountScheme::LegacyBip44, "C"),
+        ] {
+            let acct = vault.create_hd_account(name, scheme, 0, "", Network::Mainnet).unwrap();
+            let path = bitcoin::bip32::DerivationPath::from_str(
+                acct.derivation_path.as_deref().unwrap(),
+            )
+            .unwrap();
+            let xpub = client.get_extended_pubkey(&path, false).unwrap();
+            assert_eq!(xpub.to_string(), acct.xpub.as_deref().unwrap());
+
+            let policy = acct.to_ledger_policy().unwrap();
+            let (_id, hmac) = client.register_wallet(&policy).unwrap();
+            let btc_addr = client
+                .get_wallet_address(&policy, Some(&hmac), false, 0, false)
+                .unwrap();
+            let coin_addr = convert_bitcoin_address_to_coin(&btc_addr, Network::Mainnet).unwrap();
+            assert!(
+                coin_addr.starts_with(prefix),
+                "expected {coin_addr} to start with {prefix}"
+            );
+            assert_eq!(coin_addr, acct.derive_address(false, 0).unwrap().address);
+        }
+    }
+
+    #[test]
+    fn e2e_ledger_psbt_v0_v2_legacy_nested_segwit_and_taproot() {
+        use crate::ledger::coin_select::PickingStrategy;
+        use crate::ledger::fastpsbt;
+        use crate::ledger::psbt_signer::finalize_psbt;
+        use crate::ledger::psbt_v2::PsbtV2;
+        use crate::standalone_wallet::{
+            create_psbt_for_account, sign_psbt_for_account, sync_account, AccountScheme,
+            ChainBackend, StandaloneVault,
+        };
+        use crate::transaction::Transaction;
+
+        let net = Network::Regtest;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "the-coin-ledger-psbt-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let storage = Storage::new(&tmp_dir);
+
+        let mut vault = StandaloneVault::default();
+        vault.init_mnemonic(None, 12, "pass25", net).unwrap();
+
+        let segwit = vault.create_hd_account("segwit", AccountScheme::NativeSegwitBip84, 0, "pass25", net).unwrap();
+        let taproot = vault.create_hd_account("taproot", AccountScheme::TaprootBip86, 0, "pass25", net).unwrap();
+        let nested = vault.create_hd_account("nested", AccountScheme::NestedSegwitBip49, 0, "pass25", net).unwrap();
+        let legacy = vault.create_hd_account("legacy", AccountScheme::LegacyBip44, 0, "pass25", net).unwrap();
+        let receiver = vault.create_hd_account("recv", AccountScheme::TaprootBip86, 1, "pass25", net).unwrap();
+        let recv_addr = receiver.derive_address(false, 0).unwrap().address;
+
+        let mut chain = Blockchain::init_canonical_genesis(net);
+        for acct in [&segwit, &taproot, &nested, &legacy] {
+            let addr = acct.derive_address(false, 0).unwrap().address;
+            chain.mine_block(&addr).unwrap();
+        }
+        // One extra confirmation for coinbase maturity
+        let sink = Wallet::generate(None, AddressType::Segwit, net);
+        chain.mine_block(&sink.address).unwrap();
+        storage.save_chain(&chain).unwrap();
+
+        let backend = ChainBackend::LocalStorage(storage.clone());
+
+        for (acct_name, strat) in [
+            ("segwit", PickingStrategy::CoinSelectBnb),
+            ("taproot", PickingStrategy::DeepFirst),
+            ("nested", PickingStrategy::Merge),
+            ("legacy", PickingStrategy::CoinSelectBnb),
+        ] {
+            let acct = vault.resolve_account_mut(acct_name).unwrap();
+            let bal = sync_account(acct, &backend, 5).unwrap();
+            assert_eq!(bal.spendable_units, 50 * UNITS_PER_COIN);
+
+            let acct_ro = acct.clone();
+            let (psbt_v0, _fee) = create_psbt_for_account(
+                &acct_ro,
+                &recv_addr,
+                parse_coins("12.5").unwrap(),
+                2,
+                true,
+                0,
+                Some(format!("psbt:{acct_name}").into_bytes()),
+                strat,
+            )
+            .unwrap();
+
+            // Verify lossless Ledger PSBTv0 <-> BIP-370 PSBTv2 <-> fastpsbt conversion!
+            let v2 = PsbtV2::from_bitcoin_psbt(&psbt_v0).unwrap();
+            let v2_bytes = v2.serialize();
+            let fast = fastpsbt::Psbt::parse(&v2_bytes).unwrap();
+            assert_eq!(fast.inputs.len(), 1);
+            let mut roundtripped_psbt = v2.to_bitcoin_psbt().unwrap();
+
+            // Sign via full LedgerHQ BitcoinClient + SoftwareLedgerDevice APDU protocol!
+            let sigs = sign_psbt_for_account(&mut roundtripped_psbt, &acct_ro, &vault, "pass25").unwrap();
+            assert!(sigs >= 1);
+
+            let btc_tx = finalize_psbt(&mut roundtripped_psbt).unwrap();
+            let coin_tx = Transaction::from_bitcoin_tx(&btc_tx).unwrap();
+
+            let mut chain = storage.load_chain().unwrap();
+            chain.add_to_mempool(coin_tx).unwrap();
+            chain.mine_block(&sink.address).unwrap();
+            chain.verify_chain().unwrap();
+            storage.save_chain(&chain).unwrap();
+        }
+
+        let final_chain = storage.load_chain().unwrap();
+        assert_eq!(
+            final_chain.utxo_set.balance_of(&recv_addr, net).unwrap(),
+            parse_coins("50").unwrap() // 4 * 12.5 COIN
+        );
+        final_chain.verify_chain().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn e2e_bip388_multisig_psbt_combine_and_finalize() {
+        use crate::ledger::coin_select::PickingStrategy;
+        use crate::ledger::networks::derive_account_xpub;
+        use crate::standalone_wallet::{
+            combine_and_finalize_psbts, create_psbt_for_account, sign_psbt_for_account, sync_account,
+            ChainBackend, KeystoreKind, StandaloneVault,
+        };
+        use crate::transaction::Transaction;
+        use std::str::FromStr;
+
+        let net = Network::Regtest;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "the-coin-bip388-multisig-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let storage = Storage::new(&tmp_dir);
+
+        let mut cosigner_a = StandaloneVault::default();
+        let phrase_a = cosigner_a.init_mnemonic(None, 12, "", net).unwrap();
+        let seed_a = mnemonic_to_seed(&phrase_a, "").unwrap();
+        let path_str = "m/48'/1'/0'/2'";
+        let path = bitcoin::bip32::DerivationPath::from_str(path_str).unwrap();
+        let (fpr_a, xpub_a) = derive_account_xpub(&seed_a, &path, net).unwrap();
+
+        let mut cosigner_b = StandaloneVault::default();
+        let phrase_b = cosigner_b.init_mnemonic(None, 12, "", net).unwrap();
+        let seed_b = mnemonic_to_seed(&phrase_b, "").unwrap();
+        let (fpr_b, xpub_b) = derive_account_xpub(&seed_b, &path, net).unwrap();
+
+        let key_a = format!("[{fpr_a}/48'/1'/0'/2']{xpub_a}");
+        let key_b = format!("[{fpr_b}/48'/1'/0'/2']{xpub_b}");
+
+        let acct_a = cosigner_a
+            .import_policy_account(
+                "vault-2of2",
+                "wsh(sortedmulti(2,@0/**,@1/**))",
+                vec![key_a.clone(), key_b.clone()],
+                KeystoreKind::SoftwareHd,
+                None,
+                net,
+            )
+            .unwrap();
+        let acct_b = cosigner_b
+            .import_policy_account(
+                "vault-2of2",
+                "wsh(sortedmulti(2,@0/**,@1/**))",
+                vec![key_a, key_b],
+                KeystoreKind::SoftwareHd,
+                None,
+                net,
+            )
+            .unwrap();
+
+        let ms_addr = acct_a.derive_address(false, 0).unwrap().address;
+        assert_eq!(ms_addr, acct_b.derive_address(false, 0).unwrap().address);
+
+        let mut chain = Blockchain::init_canonical_genesis(net);
+        chain.mine_block(&ms_addr).unwrap();
+        let sink = Wallet::generate(None, AddressType::Segwit, net);
+        chain.mine_block(&sink.address).unwrap();
+        storage.save_chain(&chain).unwrap();
+
+        let backend = ChainBackend::LocalStorage(storage.clone());
+        let mut acct_synced = acct_a.clone();
+        let bal = sync_account(&mut acct_synced, &backend, 5).unwrap();
+        assert_eq!(bal.spendable_units, 50 * UNITS_PER_COIN);
+
+        let dest = Wallet::generate(None, AddressType::Taproot, net);
+        let (psbt, _) = create_psbt_for_account(
+            &acct_synced,
+            &dest.address,
+            parse_coins("25").unwrap(),
+            2,
+            true,
+            0,
+            None,
+            PickingStrategy::CoinSelectBnb,
+        )
+        .unwrap();
+
+        // Co-signer A and Co-signer B each sign independently!
+        let mut psbt_a = psbt.clone();
+        let mut psbt_b = psbt;
+        sign_psbt_for_account(&mut psbt_a, &acct_a, &cosigner_a, "").unwrap();
+        sign_psbt_for_account(&mut psbt_b, &acct_b, &cosigner_b, "").unwrap();
+
+        let (_combined, raw_hex_opt, _txid) =
+            combine_and_finalize_psbts(&[psbt_a.to_string(), psbt_b.to_string()]).unwrap();
+        let raw_hex = raw_hex_opt.expect("2-of-2 combined PSBT must finalize cleanly");
+        let coin_tx = Transaction::from_bitcoin_hex(&raw_hex).unwrap();
+
+        let mut chain = storage.load_chain().unwrap();
+        chain.add_to_mempool(coin_tx).unwrap();
+        chain.mine_block(&sink.address).unwrap();
+        assert_eq!(
+            chain.utxo_set.balance_of(&dest.address, net).unwrap(),
+            parse_coins("25").unwrap()
+        );
+        chain.verify_chain().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn e2e_watch_only_wif_vault_encryption_and_bitcoin_rpcs() {
+        use crate::standalone_wallet::{
+            decode_wif, encode_wif, sign_psbt_for_account, AccountScheme, StandaloneVault,
+        };
+
+        let net = Network::Regtest;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "the-coin-standalone-rpc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let storage = Storage::new(&tmp_dir);
+
+        // 1. WIF roundtrip
+        let w = Wallet::generate(None, AddressType::Segwit, net);
+        let wif = encode_wif(&w.private_key_bytes().unwrap(), net);
+        let (decoded_pk, compressed, decoded_net) = decode_wif(&wif).unwrap();
+        assert!(compressed);
+        assert_eq!(decoded_net, Network::Testnet); // 0xef shared for testnet/regtest
+        assert_eq!(decoded_pk, w.private_key_bytes().unwrap());
+
+        // 2. Watch-only xpub + ChaCha20 encrypted vault
+        let mut vault = StandaloneVault::default();
+        vault.init_mnemonic(None, 12, "", net).unwrap();
+        let hd = vault
+            .create_hd_account("hd-main", AccountScheme::NativeSegwitBip84, 0, "", net)
+            .unwrap();
+        let xpub_expr = hd.policy_keys[0].clone();
+        let watch = vault
+            .import_watch_only_xpub("watch", &xpub_expr, AccountScheme::NativeSegwitBip84, net)
+            .unwrap();
+        assert_eq!(
+            watch.derive_address(false, 3).unwrap().address,
+            hd.derive_address(false, 3).unwrap().address
+        );
+
+        vault.save(&tmp_dir, Some("strong-pass-123")).unwrap();
+        assert!(StandaloneVault::is_encrypted(&tmp_dir));
+        assert!(StandaloneVault::load(&tmp_dir, Some("wrong")).is_err());
+        let reloaded = StandaloneVault::load(&tmp_dir, Some("strong-pass-123")).unwrap();
+        let watch_reloaded = reloaded.resolve_account("watch").unwrap();
+
+        // Watch-only must refuse signing
+        let mut dummy_chain = Blockchain::init_canonical_genesis(net);
+        let dest = watch_reloaded.derive_address(false, 0).unwrap().address;
+        dummy_chain.mine_block(&dest).unwrap();
+        dummy_chain.mine_block(&dest).unwrap();
+        storage.save_chain(&dummy_chain).unwrap();
+
+        let (mut psbt, _) = {
+            let mut acct = watch_reloaded.clone();
+            crate::standalone_wallet::sync_account(
+                &mut acct,
+                &crate::standalone_wallet::ChainBackend::LocalStorage(storage.clone()),
+                2,
+            )
+            .unwrap();
+            crate::standalone_wallet::create_psbt_for_account(
+                &acct,
+                &dest,
+                parse_coins("1").unwrap(),
+                2,
+                true,
+                0,
+                None,
+                crate::ledger::coin_select::PickingStrategy::CoinSelectBnb,
+            )
+            .unwrap()
+        };
+        assert!(sign_psbt_for_account(&mut psbt, watch_reloaded, &reloaded, "").is_err());
+
+        // 3. New Bitcoin-compatible & PSBT JSON-RPC methods
+        let netinfo = dispatch_rpc("getnetworkinfo", &[], &storage, None).unwrap();
+        assert_eq!(netinfo["currency_spec"]["currency"]["ticker"], json!("COIN"));
+
+        let desc_info =
+            dispatch_rpc("getdescriptorinfo", &[json!(hd.multipath_descriptor())], &storage, None)
+                .unwrap();
+        assert_eq!(desc_info["isrange"], json!(true));
+
+        let unspents = dispatch_rpc("listunspent", &[json!(1), json!(999), json!([dest])], &storage, None).unwrap();
+        assert_eq!(unspents.as_array().unwrap().len(), 2);
+
+        let scan = dispatch_rpc("scantxoutset", &[json!("start"), json!([dest])], &storage, None).unwrap();
+        assert_eq!(scan["total_units"], json!(100 * UNITS_PER_COIN));
+
+        let decoded_psbt = dispatch_rpc("decodepsbt", &[json!(psbt.to_string())], &storage, None).unwrap();
+        assert_eq!(decoded_psbt["inputs"].as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

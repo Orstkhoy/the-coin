@@ -1,0 +1,1564 @@
+//! Standalone Non-Custodial Crypto Wallet Engine for The Coin (COIN).
+//!
+//! Powered by LedgerHQ's BIP-388 `WalletPolicy` + `BitcoinClient` (`LedgerHQ/app-bitcoin`),
+//! `PsbtV2` + `fastpsbt` (`LedgerHQ/vanadium`), and `CoinSelect` / `DeepFirst` / `Merge`
+//! (`LedgerHQ/wallet-btc`), completely independent of running a local full node.
+//!
+//! Supports:
+//! - BIP-39 12/24-word mnemonics + optional 25th-word passphrase
+//! - BIP-32 `xpub`/`tpub` + master fingerprint derivation (`m/44'`, `m/49'`, `m/84'`, `m/86'`)
+//! - BIP-380 Output Descriptors & BIP-388 Wallet Policies (including M-of-N `sortedmulti`)
+//! - Receive (`.../0/i`) & Change (`.../1/i`) chains with BIP-44 gap-limit scanning (GAP = 20)
+//! - Watch-only `xpub`/Descriptor/Policy accounts + WIF key import/export
+//! - Physical Ledger Hardware Devices (Speculos TCP & USB HID) + Software Ledger APDU Signer
+//! - Full BIP-174 (PSBTv0) & BIP-370 (PSBTv2) build / sign / combine / finalize / broadcast
+//! - Standalone backends: Remote Explorer HTTPS, Bitcoin JSON-RPC, P2P Peer, Local `redb`, or Offline
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use bitcoin::bip32::{ChildNumber, DerivationPath, KeySource, Xpriv, Xpub};
+use bitcoin::consensus::encode::deserialize as btc_deserialize;
+use bitcoin::psbt::Psbt as BitcoinPsbt;
+use bitcoin::secp256k1::Secp256k1;
+use bitcoin::{ScriptBuf, Transaction as BtcTransaction};
+use ledger_bitcoin_client::client::BitcoinClient;
+use ledger_bitcoin_client::psbt::apply_partial_signature;
+use ledger_bitcoin_client::wallet::{Version as PolicyVersion, WalletPolicy, WalletPubKey};
+use ledger_bitcoin_client::SignPsbtYieldedObject;
+use miniscript::{Descriptor, DescriptorPublicKey};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::blockchain::Blockchain;
+use crate::constants::{format_coins, Network};
+use crate::crypto::{sha256d, AddressType};
+use crate::hd_wallet::{
+    decrypt_with_passphrase, encrypt_with_passphrase, generate_mnemonic, mnemonic_to_seed,
+    EncryptedBlob,
+};
+use crate::ledger::coin_select::{PickingStrategy, ScriptFormat};
+use crate::ledger::networks::{
+    address_from_bitcoin_script, bip44_coin_type,
+    convert_bitcoin_address_to_coin, derive_account_xpub, to_bitcoin_network,
+};
+use crate::ledger::psbt_signer::{
+    build_unsigned_psbt, combine_psbts, decode_psbt_json, finalize_psbt, parse_psbt_any,
+    sign_psbt_with_raw_key, PsbtInputDescriptor,
+};
+use crate::ledger::psbt_v2::PsbtV2;
+use crate::ledger::transport::{SoftwareLedgerDevice, SpeculosTransport};
+use crate::network::{broadcast_tx, sync_from_peer};
+use crate::storage::Storage;
+use crate::transaction::Transaction;
+
+pub const DEFAULT_GAP_LIMIT: u32 = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountScheme {
+    LegacyBip44,
+    NestedSegwitBip49,
+    #[default]
+    NativeSegwitBip84,
+    TaprootBip86,
+    MultisigBip388,
+    CustomPolicy,
+}
+
+impl AccountScheme {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "legacy" | "bip44" | "pkh" => Ok(Self::LegacyBip44),
+            "nested" | "nested-segwit" | "bip49" | "sh-wpkh" => Ok(Self::NestedSegwitBip49),
+            "segwit" | "native" | "native-segwit" | "bip84" | "wpkh" => Ok(Self::NativeSegwitBip84),
+            "taproot" | "bip86" | "tr" => Ok(Self::TaprootBip86),
+            "multisig" | "bip388" | "wsh" => Ok(Self::MultisigBip388),
+            "custom" | "policy" => Ok(Self::CustomPolicy),
+            other => Err(format!(
+                "unknown account scheme '{other}' (expected legacy, nested-segwit, segwit, taproot, multisig, or custom)"
+            )),
+        }
+    }
+
+    pub fn script_format(self) -> ScriptFormat {
+        match self {
+            Self::LegacyBip44 => ScriptFormat::Legacy,
+            Self::NestedSegwitBip49 => ScriptFormat::NestedSegwit,
+            Self::NativeSegwitBip84 | Self::MultisigBip388 | Self::CustomPolicy => {
+                ScriptFormat::NativeSegwit
+            }
+            Self::TaprootBip86 => ScriptFormat::Taproot,
+        }
+    }
+
+    pub fn default_purpose(self) -> u32 {
+        match self {
+            Self::LegacyBip44 => 44,
+            Self::NestedSegwitBip49 => 49,
+            Self::NativeSegwitBip84 => 84,
+            Self::TaprootBip86 => 86,
+            Self::MultisigBip388 => 48,
+            Self::CustomPolicy => 84,
+        }
+    }
+
+    pub fn default_account_path(self, network: Network, account_index: u32) -> String {
+        let coin = bip44_coin_type(network);
+        let purpose = self.default_purpose();
+        if self == Self::MultisigBip388 {
+            format!("m/48'/{coin}'/{account_index}'/2'")
+        } else {
+            format!("m/{purpose}'/{coin}'/{account_index}'")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeystoreKind {
+    #[default]
+    SoftwareHd,
+    WatchOnly,
+    LedgerHardware,
+    ImportedWif,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredUtxo {
+    pub txid: String,
+    pub vout: u32,
+    pub value: u64,
+    pub height: u64,
+    pub is_coinbase: bool,
+    pub spendable: bool,
+    pub address: String,
+    pub is_change: bool,
+    pub index: u32,
+    #[serde(default)]
+    pub raw_tx_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalletAccount {
+    pub name: String,
+    pub scheme: AccountScheme,
+    pub keystore: KeystoreKind,
+    pub network: Network,
+    pub fingerprint: Option<String>,
+    pub derivation_path: Option<String>,
+    pub xpub: Option<String>,
+    /// Canonical BIP-388 descriptor template (e.g. `wpkh(@0/**)`, `tr(@0/**)`).
+    pub policy_template: String,
+    /// Canonical BIP-388 key information strings (`[fpr/path]xpub`).
+    pub policy_keys: Vec<String>,
+    /// Optional 32-byte HMAC returned by a Ledger hardware device on `register_wallet`.
+    pub ledger_hmac_hex: Option<String>,
+    /// Next unused external (receive) address index (`.../0/i`).
+    pub next_receive_index: u32,
+    /// Next unused internal (change) address index (`.../1/i`).
+    pub next_change_index: u32,
+    /// Single private key hex (only for `ImportedWif`).
+    pub imported_privkey_hex: Option<String>,
+    /// Cached UTXOs from last sync (allows offline PSBT creation).
+    #[serde(default)]
+    pub utxo_cache: Vec<DiscoveredUtxo>,
+    #[serde(default)]
+    pub last_synced_height: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DerivedAccountAddress {
+    pub address: String,
+    pub script_pubkey: ScriptBuf,
+    pub is_change: bool,
+    pub index: u32,
+    pub full_path: Option<String>,
+    pub pubkey_hex: Option<String>,
+    pub tap_internal_key_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountBalance {
+    pub account: String,
+    pub confirmed_units: u64,
+    pub spendable_units: u64,
+    pub immature_units: u64,
+    pub confirmed_formatted: String,
+    pub spendable_formatted: String,
+    pub immature_formatted: String,
+    pub utxo_count: usize,
+    pub next_receive_index: u32,
+    pub next_change_index: u32,
+    pub synced_height: u64,
+}
+
+impl WalletAccount {
+    /// Convert this account into Ledger's official `ledger_bitcoin_client::wallet::WalletPolicy`.
+    pub fn to_ledger_policy(&self) -> Result<WalletPolicy, String> {
+        let keys: Vec<WalletPubKey> = self
+            .policy_keys
+            .iter()
+            .map(|k| WalletPubKey::from_str(k).map_err(|e| format!("invalid policy key '{k}': {e}")))
+            .collect::<Result<_, _>>()?;
+        Ok(WalletPolicy::new(
+            self.name.clone(),
+            PolicyVersion::V2,
+            self.policy_template.clone(),
+            keys,
+        ))
+    }
+
+    pub fn ledger_hmac_bytes(&self) -> Result<Option<[u8; 32]>, String> {
+        let Some(ref h) = self.ledger_hmac_hex else {
+            return Ok(None);
+        };
+        let raw = hex::decode(h).map_err(|e| format!("invalid ledger hmac hex: {e}"))?;
+        let arr: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| "ledger hmac must be 32 bytes".to_string())?;
+        Ok(Some(arr))
+    }
+
+    /// Export full BIP-380 multipath output descriptor string (`wpkh([fpr/path]xpub/<0;1>/*)`).
+    pub fn multipath_descriptor(&self) -> String {
+        let mut desc = self.policy_template.clone();
+        for (i, k) in self.policy_keys.iter().enumerate().rev() {
+            desc = desc.replace(&format!("@{i}"), k);
+        }
+        desc.replace("/**", "/<0;1>/*")
+    }
+
+    /// Derive a receive (`is_change = false`) or change (`is_change = true`) address at `index`.
+    pub fn derive_address(
+        &self,
+        is_change: bool,
+        index: u32,
+    ) -> Result<DerivedAccountAddress, String> {
+        if self.keystore == KeystoreKind::ImportedWif {
+            let pk_hex = self
+                .imported_privkey_hex
+                .as_deref()
+                .ok_or("imported WIF account missing private key")?;
+            let pk_bytes: [u8; 32] = hex::decode(pk_hex)
+                .map_err(|e| e.to_string())?
+                .try_into()
+                .map_err(|_| "private key must be 32 bytes".to_string())?;
+            let secp = Secp256k1::new();
+            let sk = bitcoin::secp256k1::SecretKey::from_slice(&pk_bytes).map_err(|e| e.to_string())?;
+            let pk = bitcoin::PublicKey::new(sk.public_key(&secp));
+            let spk = match self.scheme {
+                AccountScheme::LegacyBip44 => ScriptBuf::new_p2pkh(&pk.pubkey_hash()),
+                AccountScheme::NestedSegwitBip49 => {
+                    let inner = ScriptBuf::new_p2wpkh(&pk.wpubkey_hash().map_err(|e| e.to_string())?);
+                    ScriptBuf::new_p2sh(&inner.script_hash())
+                }
+                AccountScheme::NativeSegwitBip84 => {
+                    ScriptBuf::new_p2wpkh(&pk.wpubkey_hash().map_err(|e| e.to_string())?)
+                }
+                AccountScheme::TaprootBip86 => {
+                    let kp = bitcoin::key::Keypair::from_secret_key(&secp, &sk);
+                    let tweaked = bitcoin::key::TapTweak::tap_tweak(kp, &secp, None);
+                    let xonly = tweaked.to_keypair().x_only_public_key().0;
+                    ScriptBuf::new_p2tr_tweaked(bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(xonly))
+                }
+                _ => ScriptBuf::new_p2wpkh(&pk.wpubkey_hash().map_err(|e| e.to_string())?),
+            };
+            let address = address_from_bitcoin_script(&spk, self.network)?;
+            return Ok(DerivedAccountAddress {
+                address,
+                script_pubkey: spk,
+                is_change: false,
+                index: 0,
+                full_path: None,
+                pubkey_hex: Some(hex::encode(pk.to_bytes())),
+                tap_internal_key_hex: if self.scheme == AccountScheme::TaprootBip86 {
+                    Some(hex::encode(
+                        bitcoin::key::Keypair::from_secret_key(&secp, &sk)
+                            .x_only_public_key()
+                            .0
+                            .serialize(),
+                    ))
+                } else {
+                    None
+                },
+            });
+        }
+
+        let policy = self.to_ledger_policy()?;
+        let desc_str = policy
+            .get_descriptor(is_change)
+            .map_err(|e| format!("policy descriptor error: {e:?}"))?;
+        let desc = Descriptor::<DescriptorPublicKey>::from_str(&desc_str)
+            .map_err(|e| format!("invalid descriptor '{desc_str}': {e}"))?;
+        let derived = desc
+            .at_derivation_index(index)
+            .map_err(|e| format!("descriptor derivation error: {e}"))?;
+        let spk = derived.script_pubkey();
+        let btc_addr = derived
+            .address(to_bitcoin_network(self.network))
+            .map_err(|e| e.to_string())?;
+        // Verify with Ledger's paranoid_client independent check!
+        policy
+            .check_address(is_change, index, &btc_addr.as_unchecked())
+            .map_err(|e| format!("paranoid address check failed: {e}"))?;
+        let address = address_from_bitcoin_script(&spk, self.network)?;
+
+        let change_step = if is_change { 1 } else { 0 };
+        let full_path = self
+            .derivation_path
+            .as_ref()
+            .map(|p| format!("{p}/{change_step}/{index}"));
+
+        let (pubkey_hex, tap_internal_key_hex) = if let Some(ref xpub_str) = self.xpub {
+            let xpub = Xpub::from_str(xpub_str).map_err(|e| e.to_string())?;
+            let secp = Secp256k1::verification_only();
+            let child = xpub
+                .derive_pub(
+                    &secp,
+                    &[
+                        ChildNumber::from_normal_idx(change_step).unwrap(),
+                        ChildNumber::from_normal_idx(index).unwrap(),
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            (
+                Some(hex::encode(child.public_key.serialize())),
+                Some(hex::encode(child.to_x_only_pub().serialize())),
+            )
+        } else {
+            (None, None)
+        };
+
+        Ok(DerivedAccountAddress {
+            address,
+            script_pubkey: spk,
+            is_change,
+            index,
+            full_path,
+            pubkey_hex,
+            tap_internal_key_hex,
+        })
+    }
+
+    pub fn cached_balance(&self) -> AccountBalance {
+        let confirmed: u64 = self.utxo_cache.iter().map(|u| u.value).sum();
+        let spendable: u64 = self
+            .utxo_cache
+            .iter()
+            .filter(|u| u.spendable)
+            .map(|u| u.value)
+            .sum();
+        let immature = confirmed.saturating_sub(spendable);
+        AccountBalance {
+            account: self.name.clone(),
+            confirmed_units: confirmed,
+            spendable_units: spendable,
+            immature_units: immature,
+            confirmed_formatted: format_coins(confirmed),
+            spendable_formatted: format_coins(spendable),
+            immature_formatted: format_coins(immature),
+            utxo_count: self.utxo_cache.len(),
+            next_receive_index: self.next_receive_index,
+            next_change_index: self.next_change_index,
+            synced_height: self.last_synced_height,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StandaloneVault {
+    pub master_mnemonic: Option<String>,
+    pub master_fingerprint: Option<String>,
+    pub accounts: BTreeMap<String, WalletAccount>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "format", rename_all = "lowercase")]
+enum StoredVaultFile {
+    Plain { vault: StandaloneVault },
+    Encrypted { blob: EncryptedBlob },
+}
+
+impl StandaloneVault {
+    pub fn vault_path(dir: &Path) -> PathBuf {
+        dir.join("wallet_vault.json")
+    }
+
+    pub fn is_encrypted(dir: &Path) -> bool {
+        let path = Self::vault_path(dir);
+        let Ok(raw) = fs::read_to_string(path) else {
+            return false;
+        };
+        matches!(
+            serde_json::from_str::<StoredVaultFile>(&raw),
+            Ok(StoredVaultFile::Encrypted { .. })
+        )
+    }
+
+    pub fn load(dir: &Path, passphrase: Option<&str>) -> Result<Self, String> {
+        let path = Self::vault_path(dir);
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| format!("failed to read vault: {e}"))?;
+        let file: StoredVaultFile =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid vault JSON: {e}"))?;
+        match file {
+            StoredVaultFile::Plain { vault } => Ok(vault),
+            StoredVaultFile::Encrypted { blob } => {
+                let pass = passphrase.ok_or_else(|| {
+                    "wallet vault is encrypted — provide passphrase to unlock".to_string()
+                })?;
+                let bytes = decrypt_with_passphrase(&blob, pass).map_err(|e| e.to_string())?;
+                serde_json::from_slice(&bytes).map_err(|e| format!("corrupt decrypted vault: {e}"))
+            }
+        }
+    }
+
+    pub fn save(&self, dir: &Path, passphrase: Option<&str>) -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        let path = Self::vault_path(dir);
+        let stored = match passphrase {
+            Some(pass) => {
+                let plaintext = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+                let blob = encrypt_with_passphrase(&plaintext, pass).map_err(|e| e.to_string())?;
+                StoredVaultFile::Encrypted { blob }
+            }
+            None => StoredVaultFile::Plain {
+                vault: self.clone(),
+            },
+        };
+        let json_str = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json_str).map_err(|e| e.to_string())?;
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Initialize a fresh BIP-39 12/24-word mnemonic (or restore an existing phrase).
+    pub fn init_mnemonic(
+        &mut self,
+        mnemonic: Option<String>,
+        word_count: usize,
+        bip39_passphrase: &str,
+        network: Network,
+    ) -> Result<String, String> {
+        let phrase = match mnemonic {
+            Some(p) => {
+                let _ = mnemonic_to_seed(&p, bip39_passphrase).map_err(|e| e.to_string())?;
+                p.trim().to_string()
+            }
+            None => generate_mnemonic(word_count).map_err(|e| e.to_string())?,
+        };
+        let seed = mnemonic_to_seed(&phrase, bip39_passphrase).map_err(|e| e.to_string())?;
+        let secp = Secp256k1::new();
+        let master = Xpriv::new_master(to_bitcoin_network(network), &seed).map_err(|e| e.to_string())?;
+        self.master_fingerprint = Some(master.fingerprint(&secp).to_string());
+        self.master_mnemonic = Some(phrase.clone());
+        Ok(phrase)
+    }
+
+    pub fn master_xpriv(
+        &self,
+        bip39_passphrase: &str,
+        network: Network,
+    ) -> Result<Xpriv, String> {
+        let phrase = self
+            .master_mnemonic
+            .as_deref()
+            .ok_or("no BIP39 mnemonic initialized in vault — run `init` or `restore` first")?;
+        let seed = mnemonic_to_seed(phrase, bip39_passphrase).map_err(|e| e.to_string())?;
+        Xpriv::new_master(to_bitcoin_network(network), &seed).map_err(|e| e.to_string())
+    }
+
+    /// Create a new standard BIP-44/49/84/86 software HD account using Ledger's `WalletPolicy` format.
+    pub fn create_hd_account(
+        &mut self,
+        name: &str,
+        scheme: AccountScheme,
+        account_index: u32,
+        bip39_passphrase: &str,
+        network: Network,
+    ) -> Result<WalletAccount, String> {
+        if self.accounts.contains_key(name) {
+            return Err(format!("account '{name}' already exists"));
+        }
+        let phrase = self
+            .master_mnemonic
+            .as_deref()
+            .ok_or("no BIP39 mnemonic initialized in vault — run `init` first")?;
+        let seed = mnemonic_to_seed(phrase, bip39_passphrase).map_err(|e| e.to_string())?;
+        let path_str = scheme.default_account_path(network, account_index);
+        let path = DerivationPath::from_str(&path_str).map_err(|e| e.to_string())?;
+        let (fpr, xpub) = derive_account_xpub(&seed, &path, network)?;
+        let path_no_m = path_str.strip_prefix("m/").unwrap_or(&path_str);
+        let key_expr = format!("[{fpr}/{path_no_m}]{xpub}");
+
+        let template = match scheme {
+            AccountScheme::LegacyBip44 => "pkh(@0/**)".to_string(),
+            AccountScheme::NestedSegwitBip49 => "sh(wpkh(@0/**))".to_string(),
+            AccountScheme::NativeSegwitBip84 => "wpkh(@0/**)".to_string(),
+            AccountScheme::TaprootBip86 => "tr(@0/**)".to_string(),
+            AccountScheme::MultisigBip388 | AccountScheme::CustomPolicy => {
+                return Err("use `import-policy` for multisig or custom BIP-388 policies".into())
+            }
+        };
+
+        let account = WalletAccount {
+            name: name.to_string(),
+            scheme,
+            keystore: KeystoreKind::SoftwareHd,
+            network,
+            fingerprint: Some(fpr.to_string()),
+            derivation_path: Some(path_str),
+            xpub: Some(xpub.to_string()),
+            policy_template: template,
+            policy_keys: vec![key_expr],
+            ledger_hmac_hex: None,
+            next_receive_index: 0,
+            next_change_index: 0,
+            imported_privkey_hex: None,
+            utxo_cache: Vec::new(),
+            last_synced_height: 0,
+        };
+        // Sanity verify address 0 with Ledger's paranoid_client check
+        let _ = account.derive_address(false, 0)?;
+        self.accounts.insert(name.to_string(), account.clone());
+        Ok(account)
+    }
+
+    /// Import a watch-only `xpub`/`tpub` (or `[fpr/path]xpub`) from Ledger Live, Sparrow, or Electrum.
+    pub fn import_watch_only_xpub(
+        &mut self,
+        name: &str,
+        key_expr: &str,
+        scheme: AccountScheme,
+        network: Network,
+    ) -> Result<WalletAccount, String> {
+        if self.accounts.contains_key(name) {
+            return Err(format!("account '{name}' already exists"));
+        }
+        let wpk = WalletPubKey::from_str(key_expr.trim())
+            .map_err(|e| format!("invalid xpub or [fpr/path]xpub expression: {e}"))?;
+        let template = match scheme {
+            AccountScheme::LegacyBip44 => "pkh(@0/**)".to_string(),
+            AccountScheme::NestedSegwitBip49 => "sh(wpkh(@0/**))".to_string(),
+            AccountScheme::NativeSegwitBip84 => "wpkh(@0/**)".to_string(),
+            AccountScheme::TaprootBip86 => "tr(@0/**)".to_string(),
+            _ => return Err("specify legacy, nested-segwit, segwit, or taproot for single-xpub import".into()),
+        };
+
+        let (fpr, path, xpub_str) = match &wpk.source {
+            None => (None, None, wpk.inner.to_string()),
+            Some((fpr, p)) => (
+                Some(fpr.to_string()),
+                Some(format!("m/{p}")),
+                wpk.inner.to_string(),
+            ),
+        };
+
+        let account = WalletAccount {
+            name: name.to_string(),
+            scheme,
+            keystore: KeystoreKind::WatchOnly,
+            network,
+            fingerprint: fpr,
+            derivation_path: path,
+            xpub: Some(xpub_str),
+            policy_template: template,
+            policy_keys: vec![wpk.to_string()],
+            ledger_hmac_hex: None,
+            next_receive_index: 0,
+            next_change_index: 0,
+            imported_privkey_hex: None,
+            utxo_cache: Vec::new(),
+            last_synced_height: 0,
+        };
+        let _ = account.derive_address(false, 0)?;
+        self.accounts.insert(name.to_string(), account.clone());
+        Ok(account)
+    }
+
+    /// Import a full BIP-388 WalletPolicy (`template` + `keys`, or full descriptor string with `/<0;1>/*`).
+    pub fn import_policy_account(
+        &mut self,
+        name: &str,
+        template: &str,
+        keys: Vec<String>,
+        keystore: KeystoreKind,
+        ledger_hmac_hex: Option<String>,
+        network: Network,
+    ) -> Result<WalletAccount, String> {
+        if self.accounts.contains_key(name) {
+            return Err(format!("account '{name}' already exists"));
+        }
+        let scheme = if template.contains("sortedmulti") || template.contains("multi(") {
+            AccountScheme::MultisigBip388
+        } else if template.starts_with("tr(") {
+            AccountScheme::TaprootBip86
+        } else if template.starts_with("wpkh(") {
+            AccountScheme::NativeSegwitBip84
+        } else if template.starts_with("sh(wpkh(") {
+            AccountScheme::NestedSegwitBip49
+        } else if template.starts_with("pkh(") {
+            AccountScheme::LegacyBip44
+        } else {
+            AccountScheme::CustomPolicy
+        };
+
+        let (fpr, path, xpub_str) = if keys.len() == 1 {
+            let wpk = WalletPubKey::from_str(&keys[0]).map_err(|e| format!("{e}"))?;
+            match &wpk.source {
+                None => (None, None, Some(wpk.inner.to_string())),
+                Some((f, p)) => (
+                    Some(f.to_string()),
+                    Some(format!("m/{p}")),
+                    Some(wpk.inner.to_string()),
+                ),
+            }
+        } else {
+            (None, None, None)
+        };
+
+        let account = WalletAccount {
+            name: name.to_string(),
+            scheme,
+            keystore,
+            network,
+            fingerprint: fpr,
+            derivation_path: path,
+            xpub: xpub_str,
+            policy_template: template.to_string(),
+            policy_keys: keys,
+            ledger_hmac_hex,
+            next_receive_index: 0,
+            next_change_index: 0,
+            imported_privkey_hex: None,
+            utxo_cache: Vec::new(),
+            last_synced_height: 0,
+        };
+        let _ = account.derive_address(false, 0)?;
+        self.accounts.insert(name.to_string(), account.clone());
+        Ok(account)
+    }
+
+    /// Import a standard WIF or 64-hex private key as a standalone account.
+    pub fn import_wif_or_hex(
+        &mut self,
+        name: &str,
+        secret: &str,
+        scheme: AccountScheme,
+        network: Network,
+    ) -> Result<WalletAccount, String> {
+        if self.accounts.contains_key(name) {
+            return Err(format!("account '{name}' already exists"));
+        }
+        let priv_bytes = if secret.trim().len() == 64 && hex::decode(secret.trim()).is_ok() {
+            let raw = hex::decode(secret.trim()).unwrap();
+            let arr: [u8; 32] = raw.try_into().unwrap();
+            arr
+        } else {
+            decode_wif(secret.trim())?.0
+        };
+        let account = WalletAccount {
+            name: name.to_string(),
+            scheme,
+            keystore: KeystoreKind::ImportedWif,
+            network,
+            fingerprint: None,
+            derivation_path: None,
+            xpub: None,
+            policy_template: String::new(),
+            policy_keys: Vec::new(),
+            ledger_hmac_hex: None,
+            next_receive_index: 0,
+            next_change_index: 0,
+            imported_privkey_hex: Some(hex::encode(priv_bytes)),
+            utxo_cache: Vec::new(),
+            last_synced_height: 0,
+        };
+        let _ = account.derive_address(false, 0)?;
+        self.accounts.insert(name.to_string(), account.clone());
+        Ok(account)
+    }
+
+    pub fn resolve_account(&self, name: &str) -> Result<&WalletAccount, String> {
+        self.accounts
+            .get(name)
+            .ok_or_else(|| format!("account '{name}' not found in standalone vault"))
+    }
+
+    pub fn resolve_account_mut(&mut self, name: &str) -> Result<&mut WalletAccount, String> {
+        self.accounts
+            .get_mut(name)
+            .ok_or_else(|| format!("account '{name}' not found in standalone vault"))
+    }
+}
+
+/// Encode a 32-byte secp256k1 private key in standard compressed Base58Check WIF.
+pub fn encode_wif(privkey: &[u8; 32], network: Network) -> String {
+    let version = match network {
+        Network::Mainnet => 0x80u8,
+        Network::Testnet | Network::Regtest => 0xefu8,
+    };
+    let mut payload = Vec::with_capacity(38);
+    payload.push(version);
+    payload.extend_from_slice(privkey);
+    payload.push(0x01); // compressed pubkey flag
+    let chk = sha256d(&payload);
+    payload.extend_from_slice(&chk[..4]);
+    bs58::encode(payload).into_string()
+}
+
+/// Decode a compressed or uncompressed Base58Check WIF private key.
+pub fn decode_wif(wif: &str) -> Result<([u8; 32], bool, Network), String> {
+    let bytes = bs58::decode(wif.trim())
+        .into_vec()
+        .map_err(|e| format!("invalid WIF base58: {e}"))?;
+    if bytes.len() != 37 && bytes.len() != 38 {
+        return Err("invalid WIF decoded length".into());
+    }
+    let body_len = bytes.len() - 4;
+    let chk = sha256d(&bytes[..body_len]);
+    if &bytes[body_len..] != &chk[..4] {
+        return Err("WIF checksum mismatch".into());
+    }
+    let net = match bytes[0] {
+        0x80 => Network::Mainnet,
+        0xef => Network::Testnet,
+        other => return Err(format!("unknown WIF version byte 0x{other:02x}")),
+    };
+    let compressed = bytes.len() == 38;
+    if compressed && bytes[33] != 0x01 {
+        return Err("invalid WIF compression flag".into());
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes[1..33]);
+    Ok((key, compressed, net))
+}
+
+/// Chain data backend allowing `the-coin-wallet` to operate completely standalone
+/// (against public HTTPS Explorer, JSON-RPC, P2P seed, local `redb`, or air-gapped Offline).
+#[derive(Clone)]
+pub enum ChainBackend {
+    Offline,
+    LocalStorage(Storage),
+    ExplorerHttp(String),
+    JsonRpc(String),
+    P2pPeer {
+        storage: Storage,
+        peer: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct BackendUtxo {
+    pub txid: String,
+    pub vout: u32,
+    pub value: u64,
+    pub height: u64,
+    pub is_coinbase: bool,
+    pub spendable: bool,
+}
+
+impl ChainBackend {
+    pub fn current_height(&self, network: Network) -> Result<u64, String> {
+        match self {
+            Self::Offline => Ok(0),
+            Self::LocalStorage(s) => Ok(s.load_chain().map_err(|e| e.to_string())?.height()),
+            Self::P2pPeer { storage, peer } => {
+                let mut chain = if storage.chain_exists() {
+                    storage.load_chain().map_err(|e| e.to_string())?
+                } else {
+                    Blockchain::init_canonical_genesis(network)
+                };
+                if sync_from_peer(peer, &mut chain).unwrap_or(false) {
+                    let _ = storage.save_chain(&chain);
+                }
+                Ok(chain.height())
+            }
+            Self::ExplorerHttp(base) => {
+                let url = format!("{}/api/status", base.trim_end_matches('/'));
+                let v: Value = http_agent()
+                    .get(&url)
+                    .call()
+                    .map_err(|e| format!("GET {url}: {e}"))?
+                    .into_json()
+                    .map_err(|e| format!("parse {url}: {e}"))?;
+                Ok(v.get("height").and_then(|x| x.as_u64()).unwrap_or(0))
+            }
+            Self::JsonRpc(url) => {
+                let res = rpc_call(url, "getblockcount", json!([]))?;
+                Ok(res.as_u64().unwrap_or(0))
+            }
+        }
+    }
+
+    pub fn address_utxos(
+        &self,
+        addr: &str,
+        _network: Network,
+    ) -> Result<(Vec<BackendUtxo>, bool), String> {
+        match self {
+            Self::Offline => Err("cannot query UTXOs while in --offline mode".into()),
+            Self::LocalStorage(s) | Self::P2pPeer { storage: s, .. } => {
+                let chain = s.load_chain().map_err(|e| e.to_string())?;
+                utxos_from_chain(&chain, addr)
+            }
+            Self::ExplorerHttp(base) => {
+                let url = format!(
+                    "{}/api/address/{}/utxo",
+                    base.trim_end_matches('/'),
+                    addr
+                );
+                let arr: Value = http_agent()
+                    .get(&url)
+                    .call()
+                    .map_err(|e| format!("GET {url}: {e}"))?
+                    .into_json()
+                    .map_err(|e| format!("parse {url}: {e}"))?;
+                let mut out = Vec::new();
+                if let Some(items) = arr.as_array() {
+                    for u in items {
+                        let txid = u.get("txid").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let vout = u.get("vout").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                        let value = u.get("value").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let height = u
+                            .pointer("/status/block_height")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0);
+                        let is_coinbase = u
+                            .get("is_coinbase")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
+                        let spendable = u
+                            .get("spendable")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true);
+                        out.push(BackendUtxo {
+                            txid,
+                            vout,
+                            value,
+                            height,
+                            is_coinbase,
+                            spendable,
+                        });
+                    }
+                }
+                let had_history = if !out.is_empty() {
+                    true
+                } else {
+                    let txs_url =
+                        format!("{}/api/address/{}/txs", base.trim_end_matches('/'), addr);
+                    http_agent()
+                        .get(&txs_url)
+                        .call()
+                        .ok()
+                        .and_then(|r| r.into_json::<Value>().ok())
+                        .and_then(|v| v.as_array().map(|a| !a.is_empty()))
+                        .unwrap_or(false)
+                };
+                Ok((out, had_history))
+            }
+            Self::JsonRpc(url) => {
+                let res = rpc_call(url, "scantxoutset", json!(["start", [addr]]))?;
+                let mut out = Vec::new();
+                if let Some(items) = res.get("unspents").and_then(|v| v.as_array()) {
+                    for u in items {
+                        out.push(BackendUtxo {
+                            txid: u.get("txid").and_then(|x| x.as_str()).unwrap_or("").into(),
+                            vout: u.get("vout").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                            value: u.get("amount_units").and_then(|x| x.as_u64()).unwrap_or(0),
+                            height: u.get("height").and_then(|x| x.as_u64()).unwrap_or(0),
+                            is_coinbase: false,
+                            spendable: true,
+                        });
+                    }
+                }
+                let had_history = !out.is_empty();
+                Ok((out, had_history))
+            }
+        }
+    }
+
+    pub fn raw_tx_hex(&self, txid: &str) -> Result<Option<String>, String> {
+        match self {
+            Self::Offline => Ok(None),
+            Self::LocalStorage(s) | Self::P2pPeer { storage: s, .. } => {
+                let chain = s.load_chain().map_err(|e| e.to_string())?;
+                for b in &chain.blocks {
+                    if let Some(tx) = b.transactions.iter().find(|t| t.txid_hex() == txid) {
+                        return Ok(Some(tx.to_bitcoin_hex()));
+                    }
+                }
+                Ok(None)
+            }
+            Self::ExplorerHttp(base) => {
+                let url = format!("{}/api/tx/{}/hex", base.trim_end_matches('/'), txid);
+                match http_agent().get(&url).call() {
+                    Ok(resp) => Ok(Some(resp.into_string().map_err(|e| e.to_string())?)),
+                    Err(_) => Ok(None),
+                }
+            }
+            Self::JsonRpc(url) => {
+                match rpc_call(url, "getrawtransaction", json!([txid, false])) {
+                    Ok(v) => Ok(v.as_str().map(String::from)),
+                    Err(_) => Ok(None),
+                }
+            }
+        }
+    }
+
+    pub fn estimate_fee_sat_per_vb(&self) -> u64 {
+        match self {
+            Self::ExplorerHttp(base) => {
+                let url = format!("{}/api/fee-estimates", base.trim_end_matches('/'));
+                http_agent()
+                    .get(&url)
+                    .call()
+                    .ok()
+                    .and_then(|r| r.into_json::<Value>().ok())
+                    .and_then(|v| v.get("1").and_then(|x| x.as_u64()))
+                    .unwrap_or(2)
+                    .max(1)
+            }
+            Self::JsonRpc(url) => rpc_call(url, "estimatesmartfee", json!([6]))
+                .ok()
+                .and_then(|v| v.get("sat_per_vb").and_then(|x| x.as_u64()))
+                .unwrap_or(2)
+                .max(1),
+            _ => 2,
+        }
+    }
+
+    pub fn broadcast_raw_hex(&self, raw_hex: &str, network: Network) -> Result<String, String> {
+        match self {
+            Self::Offline => Err("cannot broadcast in --offline mode; copy raw transaction hex".into()),
+            Self::LocalStorage(s) => {
+                let mut chain = s.load_chain().map_err(|e| e.to_string())?;
+                let tx = Transaction::from_bitcoin_hex(raw_hex).map_err(|e| e.to_string())?;
+                let txid = tx.txid_hex();
+                chain.add_to_mempool(tx).map_err(|e| e.to_string())?;
+                s.save_chain(&chain).map_err(|e| e.to_string())?;
+                Ok(txid)
+            }
+            Self::P2pPeer { storage, peer } => {
+                let tx = Transaction::from_bitcoin_hex(raw_hex).map_err(|e| e.to_string())?;
+                let txid = tx.txid_hex();
+                if storage.chain_exists() {
+                    if let Ok(mut chain) = storage.load_chain() {
+                        if chain.add_to_mempool(tx.clone()).is_ok() {
+                            let _ = storage.save_chain(&chain);
+                        }
+                    }
+                }
+                let _ = broadcast_tx(peer, &tx, network)?;
+                Ok(txid)
+            }
+            Self::ExplorerHttp(base) => {
+                let url = format!("{}/api/tx", base.trim_end_matches('/'));
+                let resp: Value = http_agent()
+                    .post(&url)
+                    .send_json(json!({ "tx": raw_hex }))
+                    .map_err(|e| format!("POST {url}: {e}"))?
+                    .into_json()
+                    .map_err(|e| format!("parse {url}: {e}"))?;
+                if let Some(err) = resp.get("error").and_then(|x| x.as_str()) {
+                    return Err(err.to_string());
+                }
+                Ok(resp
+                    .get("txid")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("broadcast")
+                    .to_string())
+            }
+            Self::JsonRpc(url) => {
+                let res = rpc_call(url, "sendrawtransaction", json!([raw_hex]))?;
+                Ok(res.as_str().unwrap_or("broadcast").to_string())
+            }
+        }
+    }
+}
+
+fn utxos_from_chain(chain: &Blockchain, addr: &str) -> Result<(Vec<BackendUtxo>, bool), String> {
+    let spk = crate::script::Script::from_address(addr, chain.network).map_err(|e| e.to_string())?;
+    let maturity = chain.network.params().coinbase_maturity;
+    let tip_h = chain.height();
+    let utxos = chain.utxo_set.find_by_script(&spk);
+    let out: Vec<BackendUtxo> = utxos
+        .into_iter()
+        .map(|(op, e)| BackendUtxo {
+            txid: crate::crypto::hash_to_hex(&op.txid),
+            vout: op.vout,
+            value: e.output.value,
+            height: e.height,
+            is_coinbase: e.is_coinbase,
+            spendable: !e.is_coinbase || (tip_h + 1).saturating_sub(e.height) >= maturity,
+        })
+        .collect();
+    let had_history = !out.is_empty()
+        || chain
+            .blocks
+            .iter()
+            .any(|b| b.transactions.iter().any(|t| t.outputs.iter().any(|o| o.script_pubkey == spk)));
+    Ok((out, had_history))
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(12))
+        .build()
+}
+
+fn rpc_call(url: &str, method: &str, params: Value) -> Result<Value, String> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let resp: Value = http_agent()
+        .post(url)
+        .send_json(body)
+        .map_err(|e| format!("RPC {method} failed: {e}"))?
+        .into_json()
+        .map_err(|e| format!("RPC {method} parse failed: {e}"))?;
+    if let Some(err) = resp.get("error").filter(|v| !v.is_null()) {
+        return Err(format!("RPC {method} error: {err}"));
+    }
+    Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// Synchronize an account's receive & change address chains using BIP-44 gap-limit discovery (`GAP = 20`),
+/// modeled after `LedgerHQ/wallet-btc/src/xpub.ts`.
+pub fn sync_account(
+    account: &mut WalletAccount,
+    backend: &ChainBackend,
+    gap_limit: u32,
+) -> Result<AccountBalance, String> {
+    let height = backend.current_height(account.network)?;
+    let mut discovered = Vec::new();
+
+    if account.keystore == KeystoreKind::ImportedWif {
+        let addr = account.derive_address(false, 0)?;
+        let (utxos, _) = backend.address_utxos(&addr.address, account.network)?;
+        for u in utxos {
+            let raw_tx_hex = if account.scheme == AccountScheme::LegacyBip44 {
+                backend.raw_tx_hex(&u.txid).ok().flatten()
+            } else {
+                None
+            };
+            discovered.push(DiscoveredUtxo {
+                txid: u.txid,
+                vout: u.vout,
+                value: u.value,
+                height: u.height,
+                is_coinbase: u.is_coinbase,
+                spendable: u.spendable,
+                address: addr.address.clone(),
+                is_change: false,
+                index: 0,
+                raw_tx_hex,
+            });
+        }
+    } else {
+        let gap = gap_limit.max(1);
+        for is_change in [false, true] {
+            let mut idx = 0u32;
+            let mut empty_streak = 0u32;
+            let mut highest_used: Option<u32> = None;
+            while empty_streak < gap {
+                let addr = account.derive_address(is_change, idx)?;
+                let (utxos, had_history) = backend.address_utxos(&addr.address, account.network)?;
+                if had_history || !utxos.is_empty() {
+                    highest_used = Some(idx);
+                    empty_streak = 0;
+                    for u in utxos {
+                        let raw_tx_hex = if account.scheme == AccountScheme::LegacyBip44
+                            || account.scheme == AccountScheme::NestedSegwitBip49
+                        {
+                            backend.raw_tx_hex(&u.txid).ok().flatten()
+                        } else {
+                            None
+                        };
+                        discovered.push(DiscoveredUtxo {
+                            txid: u.txid,
+                            vout: u.vout,
+                            value: u.value,
+                            height: u.height,
+                            is_coinbase: u.is_coinbase,
+                            spendable: u.spendable,
+                            address: addr.address.clone(),
+                            is_change,
+                            index: idx,
+                            raw_tx_hex,
+                        });
+                    }
+                } else {
+                    empty_streak += 1;
+                }
+                idx += 1;
+            }
+            if let Some(h) = highest_used {
+                if is_change {
+                    account.next_change_index = account.next_change_index.max(h + 1);
+                } else {
+                    account.next_receive_index = account.next_receive_index.max(h + 1);
+                }
+            }
+        }
+    }
+
+    account.utxo_cache = discovered;
+    account.last_synced_height = height;
+    Ok(account.cached_balance())
+}
+
+/// Build an unsigned BIP-174 / BIP-370 PSBT from an account's cached spendable UTXOs.
+#[allow(clippy::too_many_arguments)]
+pub fn create_psbt_for_account(
+    account: &WalletAccount,
+    recipient_address: &str,
+    amount_units: u64,
+    fee_rate_sat_per_vb: u64,
+    rbf: bool,
+    lock_time: u32,
+    op_return_memo: Option<Vec<u8>>,
+    strategy: PickingStrategy,
+) -> Result<(BitcoinPsbt, u64), String> {
+    let spendable_utxos: Vec<&DiscoveredUtxo> =
+        account.utxo_cache.iter().filter(|u| u.spendable).collect();
+    if spendable_utxos.is_empty() {
+        return Err("no spendable UTXOs cached for this account (run sync first)".into());
+    }
+
+    let secp = Secp256k1::verification_only();
+    let mut input_descs = Vec::with_capacity(spendable_utxos.len());
+
+    for u in spendable_utxos {
+        let txid_bytes: [u8; 32] = hex::decode(&u.txid)
+            .map_err(|e| e.to_string())?
+            .try_into()
+            .map_err(|_| "txid must be 32 bytes".to_string())?;
+        let derived = account.derive_address(u.is_change, u.index)?;
+        let non_witness_tx = u
+            .raw_tx_hex
+            .as_deref()
+            .and_then(|h| hex::decode(h).ok())
+            .and_then(|b| btc_deserialize::<BtcTransaction>(&b).ok());
+
+        let mut bip32_derivations = Vec::new();
+        let mut tap_internal_key = None;
+        let mut tap_key_origins = Vec::new();
+        let mut redeem_script = None;
+        let mut witness_script = None;
+
+        if account.keystore != KeystoreKind::ImportedWif {
+            if let Ok(policy) = account.to_ledger_policy() {
+                if let Ok(desc_str) = policy.get_descriptor(u.is_change) {
+                    if let Ok(desc) = Descriptor::<DescriptorPublicKey>::from_str(&desc_str) {
+                        if let Ok(at_idx) = desc.at_derivation_index(u.index) {
+                            match &at_idx {
+                                Descriptor::Wsh(_) => {
+                                    if let Ok(ws) = at_idx.explicit_script() {
+                                        witness_script = Some(ws);
+                                    }
+                                }
+                                Descriptor::Sh(sh) => {
+                                    if let Ok(rs) = at_idx.explicit_script() {
+                                        redeem_script = Some(rs);
+                                    }
+                                    if let miniscript::descriptor::ShInner::Wsh(wsh) = sh.as_inner()
+                                    {
+                                        if let Ok(ws) = Descriptor::Wsh(wsh.clone()).explicit_script() {
+                                            witness_script = Some(ws);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            let change_step = if u.is_change { 1 } else { 0 };
+            for key_str in &account.policy_keys {
+                if let Ok(wpk) = WalletPubKey::from_str(key_str) {
+                    if let Some((fpr, acct_path)) = wpk.source {
+                        let xpub = wpk.inner;
+                        let full_steps: Vec<ChildNumber> = acct_path
+                            .into_iter()
+                            .copied()
+                            .chain([
+                                ChildNumber::from_normal_idx(change_step).unwrap(),
+                                ChildNumber::from_normal_idx(u.index).unwrap(),
+                            ])
+                            .collect();
+                        let full_path = DerivationPath::from(full_steps);
+                        let child = xpub
+                            .derive_pub(
+                                &secp,
+                                &[
+                                    ChildNumber::from_normal_idx(change_step).unwrap(),
+                                    ChildNumber::from_normal_idx(u.index).unwrap(),
+                                ],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        if account.scheme == AccountScheme::TaprootBip86 {
+                            let xpk = child.to_x_only_pub();
+                            tap_internal_key = Some(xpk);
+                            tap_key_origins.push((xpk, (Vec::new(), (fpr, full_path))));
+                        } else {
+                            bip32_derivations.push((child.public_key, (fpr, full_path)));
+                        }
+                        if account.scheme == AccountScheme::NestedSegwitBip49 && redeem_script.is_none() {
+                            let wpkh = bitcoin::PublicKey::new(child.public_key)
+                                .wpubkey_hash()
+                                .map_err(|e| e.to_string())?;
+                            redeem_script = Some(ScriptBuf::new_p2wpkh(&wpkh));
+                        }
+                    }
+                }
+            }
+        } else if let Some(ref pk_hex) = derived.pubkey_hex {
+            if let Ok(bytes) = hex::decode(pk_hex) {
+                if let Ok(pk) = bitcoin::PublicKey::from_slice(&bytes) {
+                    if account.scheme == AccountScheme::NestedSegwitBip49 {
+                        if let Ok(wpkh) = pk.wpubkey_hash() {
+                            redeem_script = Some(ScriptBuf::new_p2wpkh(&wpkh));
+                        }
+                    }
+                }
+            }
+        }
+
+        input_descs.push(PsbtInputDescriptor {
+            txid: txid_bytes,
+            vout: u.vout,
+            value: u.value,
+            height: u.height,
+            script_pubkey: derived.script_pubkey,
+            script_format: account.scheme.script_format(),
+            non_witness_tx,
+            redeem_script,
+            witness_script,
+            bip32_derivations,
+            tap_internal_key,
+            tap_key_origins,
+        });
+    }
+
+    let change_derived = account.derive_address(true, account.next_change_index)?;
+    let mut global_xpubs: Vec<(Xpub, KeySource)> = Vec::new();
+    let mut change_bip32 = None;
+    let mut change_tap = None;
+
+    if account.keystore != KeystoreKind::ImportedWif {
+        for key_str in &account.policy_keys {
+            if let Ok(wpk) = WalletPubKey::from_str(key_str) {
+                if let Some((fpr, acct_path)) = wpk.source {
+                    let xpub = wpk.inner;
+                    global_xpubs.push((xpub, (fpr, acct_path.clone())));
+                    if global_xpubs.len() == 1 {
+                        let full_steps: Vec<ChildNumber> = acct_path
+                            .into_iter()
+                            .copied()
+                            .chain([
+                                ChildNumber::from_normal_idx(1).unwrap(),
+                                ChildNumber::from_normal_idx(account.next_change_index).unwrap(),
+                            ])
+                            .collect();
+                        let full_path = DerivationPath::from(full_steps);
+                        let child = xpub
+                            .derive_pub(
+                                &secp,
+                                &[
+                                    ChildNumber::from_normal_idx(1).unwrap(),
+                                    ChildNumber::from_normal_idx(account.next_change_index).unwrap(),
+                                ],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        if account.scheme == AccountScheme::TaprootBip86 {
+                            change_tap = Some((child.to_x_only_pub(), (fpr, full_path)));
+                        } else {
+                            change_bip32 = Some((child.public_key, (fpr, full_path)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    build_unsigned_psbt(
+        &input_descs,
+        recipient_address,
+        amount_units,
+        fee_rate_sat_per_vb,
+        &change_derived.address,
+        change_bip32,
+        change_tap,
+        &global_xpubs,
+        rbf,
+        lock_time,
+        op_return_memo,
+        strategy,
+        account.network,
+    )
+}
+
+/// Sign a PSBT using `ledger_bitcoin_client::BitcoinClient` over ANY `Transport`
+/// (works identically for `SoftwareLedgerDevice`, `SpeculosTransport`, or `HardwareHidTransport`!).
+pub fn sign_psbt_with_ledger_client<T: ledger_bitcoin_client::client::Transport>(
+    psbt: &mut BitcoinPsbt,
+    account: &WalletAccount,
+    client: &BitcoinClient<T>,
+) -> Result<usize, String> {
+    let policy = account.to_ledger_policy()?;
+    let hmac = account.ledger_hmac_bytes()?;
+    let yielded = client
+        .sign_psbt(psbt, &policy, hmac.as_ref())
+        .map_err(|e| format!("Ledger sign_psbt failed: {e}"))?;
+    let mut applied = 0usize;
+    for (idx, obj) in yielded {
+        if let SignPsbtYieldedObject::Partial(ps) = obj {
+            apply_partial_signature(psbt, idx, ps)
+                .map_err(|e| format!("failed to apply partial signature at input {idx}: {e}"))?;
+            applied += 1;
+        }
+    }
+    Ok(applied)
+}
+
+/// Sign a PSBT using the appropriate signer for `account` (`SoftwareHd` runs through our
+/// full Ledger APDU protocol `BitcoinClient<SoftwareLedgerDevice>`, `ImportedWif` uses raw key).
+pub fn sign_psbt_for_account(
+    psbt: &mut BitcoinPsbt,
+    account: &WalletAccount,
+    vault: &StandaloneVault,
+    bip39_passphrase: &str,
+) -> Result<usize, String> {
+    match account.keystore {
+        KeystoreKind::SoftwareHd => {
+            let xprv = vault.master_xpriv(bip39_passphrase, account.network)?;
+            let dev = SoftwareLedgerDevice::from_xprv(xprv);
+            let client = BitcoinClient::new(dev);
+            sign_psbt_with_ledger_client(psbt, account, &client)
+        }
+        KeystoreKind::ImportedWif => {
+            let pk_hex = account
+                .imported_privkey_hex
+                .as_deref()
+                .ok_or("account missing imported private key")?;
+            let pk: [u8; 32] = hex::decode(pk_hex)
+                .map_err(|e| e.to_string())?
+                .try_into()
+                .map_err(|_| "invalid private key length".to_string())?;
+            sign_psbt_with_raw_key(psbt, &pk)
+        }
+        KeystoreKind::WatchOnly => Err(
+            "watch-only account holds no private keys; export PSBT to a hardware or air-gapped signer"
+                .into(),
+        ),
+        KeystoreKind::LedgerHardware => Err(
+            "hardware account requires a connected Ledger device (use `ledger sign` or Speculos/HID)"
+                .into(),
+        ),
+    }
+}
+
+/// Target transport selector for connecting to real Ledger devices or Speculos emulator.
+#[derive(Debug, Clone)]
+pub enum LedgerTarget {
+    Speculos(SocketAddr),
+    #[cfg(feature = "hardware-hid")]
+    UsbHid,
+}
+
+pub fn ledger_device_info(target: &LedgerTarget) -> Result<Value, String> {
+    match target {
+        LedgerTarget::Speculos(addr) => {
+            let client = BitcoinClient::new(SpeculosTransport::new(*addr));
+            let (app, ver, flags) = client.get_version().map_err(|e| e.to_string())?;
+            let fpr = client.get_master_fingerprint().map_err(|e| e.to_string())?;
+            Ok(json!({
+                "transport": format!("speculos:{addr}"),
+                "app": app,
+                "version": ver,
+                "flags": hex::encode(flags),
+                "master_fingerprint": fpr.to_string(),
+            }))
+        }
+        #[cfg(feature = "hardware-hid")]
+        LedgerTarget::UsbHid => {
+            let transport = crate::ledger::transport::HardwareHidTransport::open()?;
+            let client = BitcoinClient::new(transport);
+            let (app, ver, flags) = client.get_version().map_err(|e| e.to_string())?;
+            let fpr = client.get_master_fingerprint().map_err(|e| e.to_string())?;
+            Ok(json!({
+                "transport": "usb-hid",
+                "app": app,
+                "version": ver,
+                "flags": hex::encode(flags),
+                "master_fingerprint": fpr.to_string(),
+            }))
+        }
+    }
+}
+
+pub fn ledger_import_hd_account(
+    vault: &mut StandaloneVault,
+    name: &str,
+    scheme: AccountScheme,
+    account_index: u32,
+    network: Network,
+    target: &LedgerTarget,
+    register_on_device: bool,
+) -> Result<WalletAccount, String> {
+    match target {
+        LedgerTarget::Speculos(addr) => {
+            let client = BitcoinClient::new(SpeculosTransport::new(*addr));
+            ledger_import_with_client(vault, name, scheme, account_index, network, &client, register_on_device)
+        }
+        #[cfg(feature = "hardware-hid")]
+        LedgerTarget::UsbHid => {
+            let transport = crate::ledger::transport::HardwareHidTransport::open()?;
+            let client = BitcoinClient::new(transport);
+            ledger_import_with_client(vault, name, scheme, account_index, network, &client, register_on_device)
+        }
+    }
+}
+
+fn ledger_import_with_client<T: ledger_bitcoin_client::client::Transport>(
+    vault: &mut StandaloneVault,
+    name: &str,
+    scheme: AccountScheme,
+    account_index: u32,
+    network: Network,
+    client: &BitcoinClient<T>,
+    register_on_device: bool,
+) -> Result<WalletAccount, String> {
+    let fpr = client.get_master_fingerprint().map_err(|e| e.to_string())?;
+    let path_str = scheme.default_account_path(network, account_index);
+    let path = DerivationPath::from_str(&path_str).map_err(|e| e.to_string())?;
+    let xpub = client
+        .get_extended_pubkey(&path, false)
+        .map_err(|e| e.to_string())?;
+    let path_no_m = path_str.strip_prefix("m/").unwrap_or(&path_str);
+    let key_expr = format!("[{fpr}/{path_no_m}]{xpub}");
+    let template = match scheme {
+        AccountScheme::LegacyBip44 => "pkh(@0/**)".to_string(),
+        AccountScheme::NestedSegwitBip49 => "sh(wpkh(@0/**))".to_string(),
+        AccountScheme::NativeSegwitBip84 => "wpkh(@0/**)".to_string(),
+        AccountScheme::TaprootBip86 => "tr(@0/**)".to_string(),
+        _ => return Err("unsupported scheme for single-device Ledger import".into()),
+    };
+
+    let mut account = WalletAccount {
+        name: name.to_string(),
+        scheme,
+        keystore: KeystoreKind::LedgerHardware,
+        network,
+        fingerprint: Some(fpr.to_string()),
+        derivation_path: Some(path_str),
+        xpub: Some(xpub.to_string()),
+        policy_template: template,
+        policy_keys: vec![key_expr],
+        ledger_hmac_hex: None,
+        next_receive_index: 0,
+        next_change_index: 0,
+        imported_privkey_hex: None,
+        utxo_cache: Vec::new(),
+        last_synced_height: 0,
+    };
+
+    if register_on_device {
+        let policy = account.to_ledger_policy()?;
+        let (_id, hmac) = client.register_wallet(&policy).map_err(|e| e.to_string())?;
+        account.ledger_hmac_hex = Some(hex::encode(hmac));
+    }
+
+    // Verify address 0 directly against device + paranoid_client!
+    let policy = account.to_ledger_policy()?;
+    let hmac = account.ledger_hmac_bytes()?;
+    let btc_addr = client
+        .get_wallet_address(&policy, hmac.as_ref(), false, 0, false)
+        .map_err(|e| e.to_string())?;
+    let coin_addr = convert_bitcoin_address_to_coin(&btc_addr, network)?;
+    let local_addr = account.derive_address(false, 0)?.address;
+    if coin_addr != local_addr {
+        return Err(format!(
+            "Ledger address mismatch: device={coin_addr}, local={local_addr}"
+        ));
+    }
+
+    vault.accounts.insert(name.to_string(), account.clone());
+    Ok(account)
+}
+
+pub fn ledger_sign_psbt(
+    psbt: &mut BitcoinPsbt,
+    account: &WalletAccount,
+    target: &LedgerTarget,
+) -> Result<usize, String> {
+    match target {
+        LedgerTarget::Speculos(addr) => {
+            let client = BitcoinClient::new(SpeculosTransport::new(*addr));
+            sign_psbt_with_ledger_client(psbt, account, &client)
+        }
+        #[cfg(feature = "hardware-hid")]
+        LedgerTarget::UsbHid => {
+            let transport = crate::ledger::transport::HardwareHidTransport::open()?;
+            let client = BitcoinClient::new(transport);
+            sign_psbt_with_ledger_client(psbt, account, &client)
+        }
+    }
+}
+
+/// Convert legacy `AddressType` to `AccountScheme`.
+pub fn scheme_from_address_type(t: AddressType) -> AccountScheme {
+    match t {
+        AddressType::Legacy => AccountScheme::LegacyBip44,
+        AddressType::Segwit => AccountScheme::NativeSegwitBip84,
+        AddressType::Taproot => AccountScheme::TaprootBip86,
+    }
+}
+
+/// Re-export PSBT helpers for external callers.
+pub fn export_psbt_v0_and_v2(psbt: &BitcoinPsbt) -> Result<(String, String), String> {
+    let v0 = psbt.to_string();
+    let v2 = PsbtV2::from_bitcoin_psbt(psbt).map_err(|e| e.to_string())?;
+    let v2_b64 =
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, v2.serialize());
+    Ok((v0, v2_b64))
+}
+
+pub fn reexport_psbt_tools_summary(psbt_str: &str, network: Network) -> Result<Value, String> {
+    let psbt = parse_psbt_any(psbt_str)?;
+    Ok(decode_psbt_json(&psbt, network))
+}
+
+pub fn combine_and_finalize_psbts(
+    psbt_strs: &[String],
+) -> Result<(BitcoinPsbt, Option<String>, Option<String>), String> {
+    let mut parsed = Vec::with_capacity(psbt_strs.len());
+    for s in psbt_strs {
+        parsed.push(parse_psbt_any(s)?);
+    }
+    let mut combined = combine_psbts(&parsed)?;
+    match finalize_psbt(&mut combined) {
+        Ok(btc_tx) => {
+            let raw_hex = hex::encode(bitcoin::consensus::encode::serialize(&btc_tx));
+            let coin_tx = Transaction::from_bitcoin_tx(&btc_tx).map_err(|e| e.to_string())?;
+            Ok((combined, Some(raw_hex), Some(coin_tx.txid_hex())))
+        }
+        Err(_) => Ok((combined, None, None)),
+    }
+}
