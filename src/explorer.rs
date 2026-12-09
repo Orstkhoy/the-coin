@@ -427,9 +427,13 @@ fn build_status(chain: &Blockchain) -> Value {
     let tip = chain.tip().ok();
     let params = chain.network.params();
     let height = chain.height();
-    let diff = tip
-        .map(|b| difficulty_ratio(b.header.bits, params.pow_limit_bits))
-        .unwrap_or(1.0);
+    let emission = chain.emission_status();
+    let diff = difficulty_ratio(emission.effective_bits, params.pow_limit_bits);
+    let ceiling_pct = if emission.ceiling_24h_units > 0 {
+        ((emission.mined_24h_units as f64 / emission.ceiling_24h_units as f64) * 100.0).min(999.9)
+    } else {
+        0.0
+    };
 
     let circulating_units: u64 = chain.utxo_set.utxos.values().map(|e| e.output.value).sum();
     let circulating_pct = (circulating_units as f64 / MAX_SUPPLY as f64) * 100.0;
@@ -486,8 +490,24 @@ fn build_status(chain: &Blockchain) -> Value {
         "halving_interval": params.halving_interval,
         "blocks_until_halving": blocks_until_halving,
         "target_block_time_secs": params.target_block_time_secs,
+        "retarget_interval": params.retarget_interval,
         "coinbase_maturity": params.coinbase_maturity,
         "max_block_weight": MAX_BLOCK_WEIGHT,
+        "emission": {
+            "total_mined_units": emission.total_mined_units,
+            "total_mined_formatted": format_coins(emission.total_mined_units),
+            "mined_24h_units": emission.mined_24h_units,
+            "mined_24h_formatted": format_coins(emission.mined_24h_units),
+            "ceiling_24h_units": emission.ceiling_24h_units,
+            "ceiling_24h_formatted": format_coins(emission.ceiling_24h_units),
+            "ceiling_pct": (ceiling_pct * 100.0).round() / 100.0,
+            "throttled": emission.throttled,
+            "throttle_factor": emission.throttle_factor,
+            "blocks_in_24h": emission.blocks_in_24h,
+            "cooldown_secs": emission.cooldown_secs,
+            "base_bits": format!("0x{:08x}", emission.base_bits),
+            "effective_bits": format!("0x{:08x}", emission.effective_bits),
+        },
         "recent_blocks": recent_blocks,
         "mempool_txs": mempool_txs,
     })

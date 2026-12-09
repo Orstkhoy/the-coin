@@ -548,17 +548,17 @@ pub fn discover_hd_wallets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::{parse_coins, UNITS_PER_COIN};
+    use crate::constants::{parse_coins, INITIAL_SUBSIDY};
     use crate::crypto::AddressType;
     use crate::wallet::Wallet;
 
     fn wallet(label: &str) -> Wallet {
-        Wallet::generate(Some(label.into()), AddressType::Segwit, Network::Mainnet)
+        Wallet::generate(Some(label.into()), AddressType::Segwit, Network::Testnet)
     }
 
-    /// Mainnet parameters (6-block coinbase maturity) with `n` blocks mined to `miner`.
-    fn mainnet_chain(miner: &Wallet, n: usize) -> Blockchain {
-        let mut chain = Blockchain::init_canonical_genesis(Network::Mainnet);
+    /// Testnet parameters (same 6-block coinbase maturity as Mainnet, fast PoW for unit tests).
+    fn testnet_chain(miner: &Wallet, n: usize) -> Blockchain {
+        let mut chain = Blockchain::init_canonical_genesis(Network::Testnet);
         for _ in 0..n {
             chain.mine_block(&miner.address).unwrap();
         }
@@ -569,40 +569,44 @@ mod tests {
     fn balance_separates_mature_immature_and_pending() {
         let alice = wallet("alice");
         let bob = wallet("bob");
-        let mut chain = mainnet_chain(&alice, 8); // heights 1..=8; maturity 6
+        let mut chain = testnet_chain(&alice, 8); // heights 1..=8; maturity 6; 0.1 COIN/block
         let scripts = [alice.script_pubkey().unwrap(), bob.script_pubkey().unwrap()];
 
         let b = wallet_balances(&chain, &scripts);
-        let coin = UNITS_PER_COIN;
-        assert_eq!(b[0].confirmed, 400 * coin);
-        assert_eq!(b[0].spendable, 150 * coin); // blocks 1..=3 are mature
-        assert_eq!(b[0].immature, 250 * coin); // blocks 4..=8 still maturing
+        let sub = INITIAL_SUBSIDY; // 0.1 COIN
+        assert_eq!(b[0].confirmed, 8 * sub);
+        assert_eq!(b[0].spendable, 3 * sub); // blocks 1..=3 are mature
+        assert_eq!(b[0].immature, 5 * sub); // blocks 4..=8 still maturing
         assert_eq!(b[0].immature_utxo_count, 5);
         assert_eq!(b[0].next_maturity_blocks, Some(1));
-        assert_eq!(b[0].next_maturity_amount, 50 * coin);
-        assert_eq!(b[0].available, 150 * coin);
+        assert_eq!(b[0].next_maturity_amount, sub);
+        assert_eq!(b[0].available, 3 * sub);
         assert_eq!(b[0].pending_out + b[0].pending_in, 0);
         assert_eq!(b[1], BalanceBreakdown::default());
 
-        // Alice pays Bob 20 COIN; the transaction sits in the mempool.
+        // Alice pays Bob 0.04 COIN; the transaction sits in the mempool.
         let fee = 1_000;
+        let send1 = parse_coins("0.04").unwrap();
         let tx = chain
-            .create_and_queue_tx(&alice, &bob.address, parse_coins("20").unwrap(), fee, true, 0, None)
+            .create_and_queue_tx(&alice, &bob.address, send1, fee, true, 0, None)
             .unwrap();
         let b = wallet_balances(&chain, &scripts);
-        let change = 50 * coin - 20 * coin - fee;
-        assert_eq!(b[0].pending_out, 50 * coin, "one 50 COIN input is reserved");
+        let change = sub - send1 - fee;
+        assert_eq!(b[0].pending_out, sub, "one 0.1 COIN input is reserved");
         assert_eq!(b[0].pending_in, change);
-        assert_eq!(b[0].available, 100 * coin, "reserved input is no longer sendable");
-        assert_eq!(b[0].projected, 400 * coin - 50 * coin + change);
-        assert_eq!(b[0].confirmed, 400 * coin, "chain state is unchanged until mined");
-        assert_eq!(b[1].pending_in, 20 * coin);
+        assert_eq!(b[0].available, 2 * sub, "reserved input is no longer sendable");
+        assert_eq!(b[0].available_utxo_count, 2);
+        assert_eq!(b[0].pending_out_utxo_count, 1);
+        assert_eq!(b[0].projected, 8 * sub - sub + change);
+        assert_eq!(b[0].confirmed, 8 * sub, "chain state is unchanged until mined");
+        assert_eq!(b[1].pending_in, send1);
         assert_eq!(b[1].confirmed, 0);
-        assert_eq!(b[1].projected, 20 * coin);
+        assert_eq!(b[1].projected, send1);
 
         // A second payment must not reuse the reserved input.
+        let send2 = parse_coins("0.12").unwrap();
         let tx2 = chain
-            .create_and_queue_tx(&alice, &bob.address, parse_coins("60").unwrap(), fee, true, 0, None)
+            .create_and_queue_tx(&alice, &bob.address, send2, fee, true, 0, None)
             .unwrap();
         let spent1: Vec<_> = tx.inputs.iter().map(|i| (i.prev_txid, i.prev_vout)).collect();
         assert!(tx2.inputs.iter().all(|i| !spent1.contains(&(i.prev_txid, i.prev_vout))));
@@ -610,8 +614,8 @@ mod tests {
         // Mining confirms both; Bob now has confirmed (spendable-after-maturity irrelevant: not coinbase).
         chain.mine_block(&alice.address).unwrap();
         let b = wallet_balances(&chain, &scripts);
-        assert_eq!(b[1].confirmed, 80 * coin);
-        assert_eq!(b[1].spendable, 80 * coin);
+        assert_eq!(b[1].confirmed, send1 + send2);
+        assert_eq!(b[1].spendable, send1 + send2);
         assert_eq!(b[1].pending_in, 0);
         assert_eq!(b[0].pending_out, 0);
     }
@@ -620,16 +624,17 @@ mod tests {
     fn activity_reports_mined_sent_received_and_pending() {
         let alice = wallet("alice");
         let bob = wallet("bob");
-        let mut chain = mainnet_chain(&alice, 8);
+        let mut chain = testnet_chain(&alice, 8);
         let wallets_a = [(alice.address.clone(), alice.script_pubkey().unwrap())];
         let wallets_b = [(bob.address.clone(), bob.script_pubkey().unwrap())];
 
         let fee = 2_500;
+        let send_amt = parse_coins("0.075").unwrap();
         chain
             .create_and_queue_tx(
                 &alice,
                 &bob.address,
-                parse_coins("7.5").unwrap(),
+                send_amt,
                 fee,
                 true,
                 0,
@@ -642,9 +647,9 @@ mod tests {
         assert_eq!(a[0].kind, ActivityKind::Sent);
         assert_eq!(a[0].confirmations, 0);
         assert!(a[0].height.is_none());
-        assert_eq!(a[0].amount_units, parse_coins("7.5").unwrap());
+        assert_eq!(a[0].amount_units, send_amt);
         assert_eq!(a[0].fee_units, Some(fee));
-        assert_eq!(a[0].net_units, -((parse_coins("7.5").unwrap() + fee) as i64));
+        assert_eq!(a[0].net_units, -((send_amt + fee) as i64));
         assert_eq!(a[0].counterparty.as_deref(), Some(bob.address.as_str()));
         assert_eq!(a[0].memo.as_deref(), Some("rent"));
         assert_eq!(a.iter().filter(|x| x.kind == ActivityKind::Mined).count(), 8);
@@ -663,7 +668,7 @@ mod tests {
         let b = wallet_activity(&chain, &wallets_b);
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].kind, ActivityKind::Received);
-        assert_eq!(b[0].net_units, parse_coins("7.5").unwrap() as i64);
+        assert_eq!(b[0].net_units, send_amt as i64);
         assert_eq!(b[0].counterparty.as_deref(), Some(alice.address.as_str()));
     }
 
@@ -671,10 +676,10 @@ mod tests {
     fn transfers_between_own_addresses_are_classified_as_moved() {
         let a1 = wallet("a1");
         let a2 = wallet("a2");
-        let mut chain = mainnet_chain(&a1, 8);
+        let mut chain = testnet_chain(&a1, 8);
         let fee = 1_234;
         chain
-            .create_and_queue_tx(&a1, &a2.address, parse_coins("5").unwrap(), fee, true, 0, None)
+            .create_and_queue_tx(&a1, &a2.address, parse_coins("0.05").unwrap(), fee, true, 0, None)
             .unwrap();
         let both = [
             (a1.address.clone(), a1.script_pubkey().unwrap()),
@@ -730,13 +735,13 @@ mod tests {
         let mut orig = WalletStore::new();
         let phrase = orig.init_hd_seed(None, 12).unwrap();
         let w0 = orig
-            .derive_next_hd_wallet(Some("w0".into()), AddressType::Segwit, Network::Mainnet)
+            .derive_next_hd_wallet(Some("w0".into()), AddressType::Segwit, Network::Testnet)
             .unwrap();
         let w1 = orig
-            .derive_next_hd_wallet(Some("w1".into()), AddressType::Taproot, Network::Mainnet)
+            .derive_next_hd_wallet(Some("w1".into()), AddressType::Taproot, Network::Testnet)
             .unwrap();
 
-        let mut chain = Blockchain::init_canonical_genesis(Network::Mainnet);
+        let mut chain = Blockchain::init_canonical_genesis(Network::Testnet);
         chain.mine_block(&w0.address).unwrap();
         chain.mine_block(&w1.address).unwrap();
 
@@ -755,14 +760,14 @@ mod tests {
     fn fee_rate_and_sweep_transactions_work_cleanly() {
         let alice = wallet("alice");
         let bob = wallet("bob");
-        let mut chain = mainnet_chain(&alice, 8); // 3 mature UTXOs = 150 COIN
+        let mut chain = testnet_chain(&alice, 8); // 3 mature UTXOs = 0.3 COIN
 
         // Fee-rate payment (20 sat/vB)
         let tx = chain
             .create_and_queue_tx_with_fee_rate(
                 &alice,
                 &bob.address,
-                parse_coins("10").unwrap(),
+                parse_coins("0.05").unwrap(),
                 20,
                 true,
                 0,

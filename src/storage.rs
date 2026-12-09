@@ -237,6 +237,25 @@ impl Storage {
         Ok(())
     }
 
+    /// Load the stored chain if it exists and matches `network`'s canonical genesis & consensus rules;
+    /// otherwise atomically reset to a fresh canonical Genesis #0 (preserving wallets.json untouched).
+    /// Returns `(blockchain, was_reset)`.
+    pub fn load_or_reset_canonical_chain(
+        &self,
+        network: Network,
+    ) -> Result<(Blockchain, bool), StorageError> {
+        if self.chain_exists() {
+            if let Ok(chain) = self.load_chain() {
+                if chain.network == network {
+                    return Ok((chain, false));
+                }
+            }
+        }
+        let fresh = Blockchain::init_canonical_genesis(network);
+        self.save_chain(&fresh)?;
+        Ok((fresh, true))
+    }
+
     /// Load and verify the blockchain from `chain.redb` (automatically migrating legacy `chain.json` if present).
     pub fn load_chain(&self) -> Result<Blockchain, StorageError> {
         if !self.db_path().exists() && self.legacy_chain_path().exists() {

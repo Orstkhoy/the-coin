@@ -115,8 +115,8 @@ mod tests {
             .create_and_queue_tx(
                 &alice_segwit,
                 &bob_taproot.address,
-                parse_coins("20").unwrap(),
-                parse_coins("0.01").unwrap(),
+                parse_coins("0.06").unwrap(),
+                parse_coins("0.001").unwrap(),
                 true,
                 0,
                 Some(b"Hello The Coin!".to_vec()),
@@ -133,8 +133,8 @@ mod tests {
             .create_and_queue_tx(
                 &bob_taproot,
                 &carol_legacy.address,
-                parse_coins("5").unwrap(),
-                parse_coins("0.005").unwrap(),
+                parse_coins("0.02").unwrap(),
+                parse_coins("0.001").unwrap(),
                 true,
                 0,
                 None,
@@ -146,7 +146,7 @@ mod tests {
         // Verify Carol's balance and SPV Merkle inclusion proof for tx2.
         assert_eq!(
             chain.utxo_set.balance_of(&carol_legacy.address, net).unwrap(),
-            parse_coins("5").unwrap()
+            parse_coins("0.02").unwrap()
         );
         let proof = chain.merkle_proof_for_tx(&tx2.txid()).unwrap();
         assert!(verify_merkle_proof(&proof));
@@ -240,13 +240,13 @@ mod tests {
         let (mut chain, _) = Blockchain::init_genesis(&alice.address, net).unwrap();
         chain.mine_block(&alice.address).unwrap();
 
-        // 1. Alice sends 10 COIN to Bob with RBF enabled and low fee (0.001 COIN).
+        // 1. Alice sends 0.05 COIN to Bob with RBF enabled and low fee (0.0001 COIN).
         let tx_low = chain
             .create_and_queue_tx(
                 &alice,
                 &bob.address,
-                parse_coins("10").unwrap(),
-                parse_coins("0.001").unwrap(),
+                parse_coins("0.05").unwrap(),
+                parse_coins("0.0001").unwrap(),
                 true,
                 0,
                 None,
@@ -254,14 +254,14 @@ mod tests {
             .unwrap();
         assert_eq!(chain.mempool.len(), 1);
 
-        // 2. Alice replaces it with a higher-fee (0.05 COIN) RBF transaction spending the same UTXO!
+        // 2. Alice replaces it with a higher-fee (0.005 COIN) RBF transaction spending the same UTXO!
         let tx_high = chain
             .utxo_set
             .create_signed_transaction(
                 &alice,
                 &bob.address,
-                parse_coins("10").unwrap(),
                 parse_coins("0.05").unwrap(),
+                parse_coins("0.005").unwrap(),
                 true,
                 0,
                 None,
@@ -281,8 +281,8 @@ mod tests {
             .create_signed_transaction(
                 &bob,
                 &carol.address,
-                parse_coins("4").unwrap(),
-                parse_coins("0.1").unwrap(),
+                parse_coins("0.02").unwrap(),
+                parse_coins("0.001").unwrap(),
                 true,
                 0,
                 None,
@@ -299,7 +299,7 @@ mod tests {
         assert_eq!(block.transactions.len(), 3); // coinbase + parent + child
         assert_eq!(
             chain.utxo_set.balance_of(&carol.address, net).unwrap(),
-            parse_coins("4").unwrap()
+            parse_coins("0.02").unwrap()
         );
         chain.verify_chain().unwrap();
     }
@@ -325,9 +325,9 @@ mod tests {
         assert!(chain_a.replace_chain(chain_b.blocks.clone()).unwrap());
         assert_eq!(chain_a.height(), 2);
 
-        // 3. Bitcoin halving schedule.
-        assert_eq!(block_subsidy(0, 210_000), 50 * UNITS_PER_COIN);
-        assert_eq!(block_subsidy(210_000, 210_000), 25 * UNITS_PER_COIN);
+        // 3. Ultra-scarce halving schedule (0.1 COIN -> 0.05 COIN at block 210,000).
+        assert_eq!(block_subsidy(0, 210_000), INITIAL_SUBSIDY);
+        assert_eq!(block_subsidy(210_000, 210_000), INITIAL_SUBSIDY / 2);
 
         // 4. JSON-RPC server dispatch test.
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -464,13 +464,13 @@ mod tests {
         ] {
             let acct = vault.resolve_account_mut(acct_name).unwrap();
             let bal = sync_account(acct, &backend, 5).unwrap();
-            assert_eq!(bal.spendable_units, 50 * UNITS_PER_COIN);
+            assert_eq!(bal.spendable_units, INITIAL_SUBSIDY);
 
             let acct_ro = acct.clone();
             let (psbt_v0, _fee) = create_psbt_for_account(
                 &acct_ro,
                 &recv_addr,
-                parse_coins("12.5").unwrap(),
+                parse_coins("0.025").unwrap(),
                 2,
                 true,
                 0,
@@ -503,7 +503,7 @@ mod tests {
         let final_chain = storage.load_chain().unwrap();
         assert_eq!(
             final_chain.utxo_set.balance_of(&recv_addr, net).unwrap(),
-            parse_coins("50").unwrap() // 4 * 12.5 COIN
+            parse_coins("0.1").unwrap() // 4 * 0.025 COIN
         );
         final_chain.verify_chain().unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -576,13 +576,13 @@ mod tests {
         let backend = ChainBackend::LocalStorage(storage.clone());
         let mut acct_synced = acct_a.clone();
         let bal = sync_account(&mut acct_synced, &backend, 5).unwrap();
-        assert_eq!(bal.spendable_units, 50 * UNITS_PER_COIN);
+        assert_eq!(bal.spendable_units, INITIAL_SUBSIDY);
 
         let dest = Wallet::generate(None, AddressType::Taproot, net);
         let (psbt, _) = create_psbt_for_account(
             &acct_synced,
             &dest.address,
-            parse_coins("25").unwrap(),
+            parse_coins("0.05").unwrap(),
             2,
             true,
             0,
@@ -607,7 +607,7 @@ mod tests {
         chain.mine_block(&sink.address).unwrap();
         assert_eq!(
             chain.utxo_set.balance_of(&dest.address, net).unwrap(),
-            parse_coins("25").unwrap()
+            parse_coins("0.05").unwrap()
         );
         chain.verify_chain().unwrap();
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -674,7 +674,7 @@ mod tests {
             crate::standalone_wallet::create_psbt_for_account(
                 &acct,
                 &dest,
-                parse_coins("1").unwrap(),
+                parse_coins("0.05").unwrap(),
                 2,
                 true,
                 0,
@@ -698,7 +698,7 @@ mod tests {
         assert_eq!(unspents.as_array().unwrap().len(), 2);
 
         let scan = dispatch_rpc("scantxoutset", &[json!("start"), json!([dest])], &storage, None).unwrap();
-        assert_eq!(scan["total_units"], json!(100 * UNITS_PER_COIN));
+        assert_eq!(scan["total_units"], json!(2 * INITIAL_SUBSIDY));
 
         let decoded_psbt = dispatch_rpc("decodepsbt", &[json!(psbt.to_string())], &storage, None).unwrap();
         assert_eq!(decoded_psbt["inputs"].as_array().unwrap().len(), 1);
@@ -763,7 +763,7 @@ mod tests {
         let res = chain.create_and_queue_tx(
             &alice,
             &bob.address,
-            parse_coins("1").unwrap(),
+            parse_coins("0.05").unwrap(),
             parse_coins("0.001").unwrap(),
             true,
             future_ts,
@@ -786,13 +786,13 @@ mod tests {
         let (mut chain, _) = Blockchain::init_genesis(&alice.address, net).unwrap();
         chain.mine_block(&alice.address).unwrap();
 
-        // Parent RBF tx: Alice -> Bob (10 COIN, fee 0.001)
+        // Parent RBF tx: Alice -> Bob (0.05 COIN, fee 0.0001)
         let parent = chain
             .create_and_queue_tx(
                 &alice,
                 &bob.address,
-                parse_coins("10").unwrap(),
-                parse_coins("0.001").unwrap(),
+                parse_coins("0.05").unwrap(),
+                parse_coins("0.0001").unwrap(),
                 true,
                 0,
                 None,
@@ -800,7 +800,7 @@ mod tests {
             .unwrap();
         let parent_id = parent.txid();
 
-        // Child CPFP tx spending parent's unconfirmed output: Bob -> Carol (9 COIN, fee 0.002)
+        // Child CPFP tx spending parent's unconfirmed output: Bob -> Carol (0.04 COIN, fee 0.0002)
         let mut child = crate::transaction::Transaction {
             version: 2,
             inputs: vec![crate::transaction::TxInput {
@@ -811,8 +811,8 @@ mod tests {
                 witness: Vec::new(),
             }],
             outputs: vec![
-                crate::transaction::TxOutput::to_address(parse_coins("9").unwrap(), &carol.address, net).unwrap(),
-                crate::transaction::TxOutput::to_address(parse_coins("0.998").unwrap(), &bob.address, net).unwrap(),
+                crate::transaction::TxOutput::to_address(parse_coins("0.04").unwrap(), &carol.address, net).unwrap(),
+                crate::transaction::TxOutput::to_address(parse_coins("0.0098").unwrap(), &bob.address, net).unwrap(),
             ],
             lock_time: 0,
         };
@@ -829,7 +829,7 @@ mod tests {
 
         // RBF replacement of parent must pay > (parent_fee + child_fee) and evict BOTH parent & child
         let mut replacement = parent.clone();
-        replacement.outputs[0].value = parse_coins("9.99").unwrap(); // fee bumped to 0.011 > 0.003
+        replacement.outputs[0].value = parse_coins("0.049").unwrap(); // fee bumped to 0.0011 > 0.0003
         let prev_utxo = chain
             .utxo_set
             .get(&crate::transaction::OutPoint::new(
@@ -861,5 +861,132 @@ mod tests {
         let genesis = crate::genesis::canonical_genesis_block(Network::Regtest);
         forged.prev_block_hash = [0xFF; 32];
         assert!(crate::network::verified_headers_work(&[genesis.header, forged]).is_err());
+    }
+
+    #[test]
+    fn dynamic_24h_ceiling_and_10x_throttle_without_compounding() {
+        use crate::constants::{daily_ceiling_units, total_mined_supply, INITIAL_SUBSIDY, MAX_SUPPLY};
+
+        // 1. Mainnet v2 ultra-scarce economics: 0.1 COIN/blk, 10 blocks = 1 COIN, 42k max supply.
+        let mp = Network::Mainnet.params();
+        assert_eq!(INITIAL_SUBSIDY, UNITS_PER_COIN / 10);
+        assert_eq!(MAX_SUPPLY, 42_000 * UNITS_PER_COIN);
+        assert_eq!(mp.retarget_interval, 12);
+        assert_eq!(mp.magic, *b"CON2");
+        assert_eq!(total_mined_supply(0, mp.halving_interval), 0);
+        assert_eq!(total_mined_supply(10, mp.halving_interval), UNITS_PER_COIN);
+
+        // 2. Dynamic 24h ceiling decays smoothly with all-time mined COIN down to the 1 COIN floor.
+        let c0 = daily_ceiling_units(0, &mp);
+        let c500 = daily_ceiling_units(500 * UNITS_PER_COIN, &mp);
+        let c1000 = daily_ceiling_units(1_000 * UNITS_PER_COIN, &mp);
+        let c_huge = daily_ceiling_units(40_000 * UNITS_PER_COIN, &mp);
+        assert_eq!(c0, 15 * UNITS_PER_COIN);
+        assert_eq!(c500, 75 * UNITS_PER_COIN / 10); // 7.5 COIN / 24h
+        assert_eq!(c1000, 5 * UNITS_PER_COIN);      // 5.0 COIN / 24h
+        assert_eq!(c_huge, UNITS_PER_COIN);          // 1.0 COIN / 24h floor
+
+        // 3. Consensus 10x difficulty surge triggers once rolling 24h mined COIN hits ceiling,
+        //    does NOT compound across consecutive blocks, and recovers to 1x after 24h elapse.
+        let net = Network::Testnet; // ceiling at launch = 5.0 COIN = 50 blocks (0.1 COIN/blk)
+        let tp = net.params();
+        let mut blocks = vec![crate::genesis::canonical_genesis_block(net)];
+        let base_ts = blocks[0].header.timestamp + 60;
+
+        // Build 45 synthetic blocks within 1 hour (< 5.0 COIN ceiling): must stay unthrottled (1x).
+        for h in 1..=45u64 {
+            let prev = blocks.last().unwrap();
+            let mut b = prev.clone();
+            b.height = h;
+            b.header.timestamp = base_ts + h * 60;
+            blocks.push(b);
+        }
+        let s45 = Blockchain::emission_status_for_slice(&blocks, net);
+        assert!(!s45.throttled, "4.5 COIN in 24h should still be below ~4.58 COIN ceiling");
+        assert_eq!(s45.throttle_factor, 1);
+        assert_eq!(s45.effective_bits, s45.base_bits);
+
+        // Add 5 more blocks (total 5.0 COIN in 24h >= ~4.54 COIN ceiling): 10x throttle MUST trigger!
+        for h in 46..=50u64 {
+            let prev = blocks.last().unwrap();
+            let mut b = prev.clone();
+            b.height = h;
+            b.header.timestamp = base_ts + h * 60;
+            blocks.push(b);
+        }
+        let s50 = Blockchain::emission_status_for_slice(&blocks, net);
+        assert!(s50.throttled, "5.0 COIN in 24h must trigger 10x throttle");
+        assert_eq!(s50.throttle_factor, 10);
+        let ratio = difficulty_ratio(s50.effective_bits, tp.pow_limit_bits)
+            / difficulty_ratio(s50.base_bits, tp.pow_limit_bits);
+        assert!(
+            (9.5..=10.5).contains(&ratio),
+            "throttled difficulty should be ~10x base, got {ratio:.2}x"
+        );
+
+        // Add 2 more blocks while throttled (51, 52): difficulty MUST stay ~10x, NEVER 100x!
+        for h in 51..=52u64 {
+            let prev = blocks.last().unwrap();
+            let mut b = prev.clone();
+            b.height = h;
+            b.header.timestamp = base_ts + h * 60;
+            b.header.bits = s50.effective_bits;
+            blocks.push(b);
+        }
+        let s52 = Blockchain::emission_status_for_slice(&blocks, net);
+        assert!(s52.throttled);
+        let ratio52 = difficulty_ratio(s52.effective_bits, tp.pow_limit_bits)
+            / difficulty_ratio(s52.base_bits, tp.pow_limit_bits);
+        assert!(
+            (9.5..=10.5).contains(&ratio52),
+            "consecutive throttled blocks must NOT compound to 100x, got {ratio52:.2}x"
+        );
+
+        // Advance >24h later (one block aged out all 52 old blocks): throttle MUST clear back to 1x!
+        let prev = blocks.last().unwrap();
+        let mut cooled = prev.clone();
+        cooled.height = 53;
+        cooled.header.timestamp = prev.header.timestamp + tp.daily_window_secs + 120;
+        blocks.push(cooled);
+        let s53 = Blockchain::emission_status_for_slice(&blocks, net);
+        assert!(!s53.throttled, "after 24h cooldown, throttle must reset to 1x");
+        assert_eq!(s53.throttle_factor, 1);
+        assert_eq!(s53.effective_bits, s53.base_bits);
+        assert_eq!(s53.mined_24h_units, INITIAL_SUBSIDY);
+    }
+
+    #[test]
+    fn canonical_genesis_reset_replaces_incompatible_chain_cleanly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "the-coin-genesis-reset-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let storage = Storage::new(&tmp_dir);
+
+        // Save a Regtest chain into the directory, then request Mainnet canonical reset.
+        let reg = Blockchain::init_canonical_genesis(Network::Regtest);
+        storage.save_chain(&reg).unwrap();
+
+        let (main_chain, was_reset) = storage
+            .load_or_reset_canonical_chain(Network::Mainnet)
+            .unwrap();
+        assert!(was_reset);
+        assert_eq!(main_chain.network, Network::Mainnet);
+        assert_eq!(main_chain.height(), 0);
+        assert_eq!(main_chain.utxo_set.len(), 0);
+        assert_eq!(
+            main_chain.blocks[0].hash(),
+            crate::genesis::canonical_genesis_block(Network::Mainnet).hash()
+        );
+
+        // Subsequent load must NOT reset.
+        let (reloaded, was_reset_again) = storage
+            .load_or_reset_canonical_chain(Network::Mainnet)
+            .unwrap();
+        assert!(!was_reset_again);
+        assert_eq!(reloaded.blocks[0].hash(), main_chain.blocks[0].hash());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -1012,10 +1012,10 @@ fn main() {
     let wallet_dir = cli.wallet_dir.clone().unwrap_or_else(|| cli.data_dir.clone());
     let storage = Storage::new(&cli.data_dir);
 
-    if !cli.offline && cli.explorer_url.is_none() && cli.rpc_url.is_none() && !storage.chain_exists()
-    {
-        let chain = Blockchain::init_canonical_genesis(network);
-        storage.save_chain(&chain).expect("failed to initialize redb chain");
+    if !cli.offline && cli.explorer_url.is_none() && cli.rpc_url.is_none() {
+        let _ = storage
+            .load_or_reset_canonical_chain(network)
+            .expect("failed to initialize redb chain");
     }
 
     let peer = if cli.offline {

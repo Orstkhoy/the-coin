@@ -11,16 +11,16 @@ use crate::merkle::merkle_root_from_txs;
 use crate::script::{Opcode, Script};
 use crate::transaction::{Transaction, TxInput, TxOutput, SEQUENCE_FINAL};
 
-/// Fixed Unix timestamp for The Coin Genesis Block (2026-12-09 16:00:00 UTC).
-pub const GENESIS_TIMESTAMP: u64 = 1_796_832_000;
+/// Fixed Unix timestamp for The Coin Mainnet v2 Genesis Reset (2026-12-09 23:00:00 UTC).
+pub const GENESIS_TIMESTAMP: u64 = 1_796_857_200;
 
 /// Build the deterministic fair-launch Genesis Block for `network`.
 /// Every node computes the exact same Block #0 with the same hash!
 pub fn canonical_genesis_block(network: Network) -> Block {
     let params = network.params();
     let tag = match network {
-        Network::Mainnet => "The Coin Mainnet Genesis - Fair Launch 2026",
-        Network::Testnet => "The Coin Testnet Genesis - Fair Launch 2026",
+        Network::Mainnet => "The Coin Mainnet v2 Genesis - Ultra-Scarce Fair Launch Reset 2026",
+        Network::Testnet => "The Coin Testnet v2 Genesis - Ultra-Scarce Fair Launch Reset 2026",
         Network::Regtest => GENESIS_MESSAGE,
     };
 
@@ -49,7 +49,7 @@ pub fn canonical_genesis_block(network: Network) -> Block {
         prev_block_hash: [0u8; 32],
         merkle_root,
         timestamp: GENESIS_TIMESTAMP,
-        bits: params.initial_bits,
+        bits: params.genesis_bits,
         nonce: 0,
     };
 

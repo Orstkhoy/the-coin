@@ -447,12 +447,14 @@ fn run() -> Result<(), String> {
             web_listen,
             peers,
         } => {
-            if !storage.chain_exists() {
+            let (chain, was_reset) = storage
+                .load_or_reset_canonical_chain(network)
+                .map_err(|e| e.to_string())?;
+            if was_reset {
                 println!(
-                    "[Serve] Initializing canonical fair-launch {COIN_NAME} [{network:?}] Genesis Block..."
+                    "[Serve] Initialized canonical fair-launch {COIN_NAME} [{network:?}] v2 Genesis Block #0 (hash={})",
+                    chain.blocks[0].hash_hex()
                 );
-                let chain = Blockchain::init_canonical_genesis(network);
-                storage.save_chain(&chain).map_err(|e| e.to_string())?;
             }
             let web_addr = web_listen.unwrap_or_else(|| {
                 let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());

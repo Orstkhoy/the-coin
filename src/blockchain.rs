@@ -6,16 +6,19 @@
 //! - Coinbase maturity enforcement
 //! - SPV Merkle inclusion proofs & clean chain reorg handling
 
+use serde::Serialize;
 use std::collections::HashSet;
 use thiserror::Error;
 
 use crate::block::{current_unix_timestamp, Block, BlockHeader};
 use crate::constants::{
-    block_subsidy, Network, GENESIS_MESSAGE, MAX_BLOCK_WEIGHT, MAX_FUTURE_BLOCK_TIME_SECS,
-    MEDIAN_TIME_SPAN,
+    block_subsidy, daily_ceiling_units, total_mined_supply, Network, GENESIS_MESSAGE,
+    MAX_BLOCK_WEIGHT, MAX_FUTURE_BLOCK_TIME_SECS, MEDIAN_TIME_SPAN,
 };
 use crate::crypto::Hash256;
-use crate::difficulty::{calculate_next_bits, hash_meets_target, U256};
+use crate::difficulty::{
+    bits_to_target, calculate_next_bits, hash_meets_target, target_to_bits, U256,
+};
 use crate::genesis::canonical_genesis_block;
 use crate::mempool::{Mempool, MempoolError};
 use crate::merkle::{build_merkle_proof, compute_witness_commitment, MerkleProof};
@@ -59,6 +62,31 @@ pub enum ChainError {
     ExcessiveCoinbase { height: u64, got: u64, max: u64 },
     #[error("candidate chain does not have more cumulative Proof-of-Work")]
     InsufficientChainwork,
+    #[error("genesis block hash does not match the canonical network genesis")]
+    GenesisMismatch,
+}
+
+/// Consensus-enforced 24-hour global emission ceiling & 10x difficulty throttle snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct EmissionThrottleStatus {
+    /// All-time COIN issued across blocks `1..=tip` (base units).
+    pub total_mined_units: u64,
+    /// Rolling 24-hour COIN mined in blocks within `daily_window_secs` of the tip (base units).
+    pub mined_24h_units: u64,
+    /// Dynamic 24-hour ceiling computed from `total_mined_units` (base units).
+    pub ceiling_24h_units: u64,
+    /// True when `mined_24h_units >= ceiling_24h_units` (10x harder PoW active).
+    pub throttled: bool,
+    /// Active difficulty multiplier (`1` normally, `10` when throttled).
+    pub throttle_factor: u64,
+    /// Unthrottled epoch retarget `nBits`.
+    pub base_bits: u32,
+    /// Consensus-required `nBits` for the next block (includes 10x throttle when active).
+    pub effective_bits: u32,
+    /// Number of blocks mined inside the current 24-hour window.
+    pub blocks_in_24h: usize,
+    /// Approximate seconds until the oldest block in the 24-hour window ages out (`0` if unthrottled).
+    pub cooldown_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +119,7 @@ impl Blockchain {
         let subsidy = block_subsidy(0, params.halving_interval);
         let coinbase =
             Transaction::new_coinbase(miner_address, subsidy, 0, GENESIS_MESSAGE, None, network)?;
-        let mut genesis = Block::new(0, [0u8; 32], vec![coinbase], params.initial_bits, 0);
+        let mut genesis = Block::new(0, [0u8; 32], vec![coinbase], params.genesis_bits, 0);
         let (_, attempts) = genesis.mine();
 
         let mut utxo_set = UtxoSet::new();
@@ -161,35 +189,136 @@ impl Blockchain {
         times[times.len() / 2]
     }
 
-    /// Calculate the required compact target `nBits` for the next block.
+    /// Calculate the required compact target `nBits` for the next block (including 24h ceiling throttle).
     pub fn next_bits(&self) -> u32 {
         Self::expected_bits_for_slice(&self.blocks, self.network)
     }
 
-    fn expected_bits_for_slice(blocks: &[Block], network: Network) -> u32 {
+    /// Snapshot of the consensus-enforced 24-hour emission ceiling & 10x throttle for the next block.
+    pub fn emission_status(&self) -> EmissionThrottleStatus {
+        Self::emission_status_for_slice(&self.blocks, self.network)
+    }
+
+    /// Compute the unthrottled base `nBits` by walking completed retarget epochs from `params.initial_bits`.
+    /// This guarantees that temporary 10x 24h-ceiling surges never compound into subsequent epochs.
+    fn base_bits_for_slice(blocks: &[Block], network: Network) -> u32 {
         let params = network.params();
+        if blocks.is_empty() {
+            return params.genesis_bits;
+        }
+        let next_height = blocks.last().unwrap().height + 1;
+        let interval = params.retarget_interval.max(1);
+
+        let mut base_bits = params.initial_bits;
+        let mut boundary = interval;
+        while boundary <= next_height {
+            let end_idx = (boundary - 1) as usize;
+            let start_idx = if boundary == interval {
+                1usize.min(end_idx)
+            } else {
+                (boundary - interval - 1) as usize
+            };
+            if end_idx < blocks.len() && start_idx < blocks.len() {
+                let span_blocks = (end_idx - start_idx).max(1) as u64;
+                let expected_secs = params.target_block_time_secs.saturating_mul(span_blocks);
+                let actual_secs = blocks[end_idx]
+                    .header
+                    .timestamp
+                    .saturating_sub(blocks[start_idx].header.timestamp);
+                base_bits = calculate_next_bits(
+                    base_bits,
+                    actual_secs,
+                    expected_secs,
+                    params.pow_limit_bits,
+                );
+            }
+            boundary = boundary.saturating_add(interval);
+        }
+        base_bits
+    }
+
+    /// Deterministic consensus evaluation of the rolling 24-hour emission ceiling & 10x difficulty surge.
+    pub fn emission_status_for_slice(blocks: &[Block], network: Network) -> EmissionThrottleStatus {
+        let params = network.params();
+        let base_bits = Self::base_bits_for_slice(blocks, network);
         let Some(last) = blocks.last() else {
-            return params.initial_bits;
+            let ceiling = daily_ceiling_units(0, &params);
+            return EmissionThrottleStatus {
+                total_mined_units: 0,
+                mined_24h_units: 0,
+                ceiling_24h_units: ceiling,
+                throttled: false,
+                throttle_factor: 1,
+                base_bits,
+                effective_bits: base_bits,
+                blocks_in_24h: 0,
+                cooldown_secs: 0,
+            };
         };
-        let next_height = last.height + 1;
-        if next_height % params.retarget_interval != 0
-            || blocks.len() < params.retarget_interval as usize
-        {
-            return last.header.bits;
+
+        let total_mined_units = total_mined_supply(last.height, params.halving_interval);
+        let ceiling_24h_units = daily_ceiling_units(total_mined_units, &params);
+
+        let ref_ts = last.header.timestamp;
+        let window = params.daily_window_secs;
+        let scan_margin = window.saturating_add(MAX_FUTURE_BLOCK_TIME_SECS);
+        let mut mined_24h_units = 0u64;
+        let mut blocks_in_24h = 0usize;
+        let mut oldest_ts_in_window: Option<u64> = None;
+
+        for b in blocks.iter().rev() {
+            if b.height == 0 {
+                break;
+            }
+            if b.header.timestamp.saturating_add(window) > ref_ts {
+                mined_24h_units = mined_24h_units
+                    .saturating_add(block_subsidy(b.height, params.halving_interval));
+                blocks_in_24h += 1;
+                oldest_ts_in_window = Some(match oldest_ts_in_window {
+                    Some(cur) => cur.min(b.header.timestamp),
+                    None => b.header.timestamp,
+                });
+            } else if b.header.timestamp.saturating_add(scan_margin) < ref_ts {
+                break;
+            }
         }
 
-        let window_start = &blocks[blocks.len() - params.retarget_interval as usize];
-        let actual_secs = last
-            .header
-            .timestamp
-            .saturating_sub(window_start.header.timestamp);
-        let expected_secs = params.target_block_time_secs * params.retarget_interval;
-        calculate_next_bits(
-            last.header.bits,
-            actual_secs,
-            expected_secs,
-            params.pow_limit_bits,
-        )
+        let throttled = ceiling_24h_units > 0
+            && mined_24h_units >= ceiling_24h_units
+            && params.daily_throttle_factor > 1;
+
+        let (effective_bits, throttle_factor, cooldown_secs) = if throttled {
+            let base_target = bits_to_target(base_bits);
+            let harder_target = base_target
+                .div_u64(params.daily_throttle_factor)
+                .max(U256::ONE);
+            let cooldown = oldest_ts_in_window
+                .map(|ots| ots.saturating_add(window).saturating_sub(ref_ts))
+                .unwrap_or(0);
+            (
+                target_to_bits(harder_target),
+                params.daily_throttle_factor,
+                cooldown,
+            )
+        } else {
+            (base_bits, 1, 0)
+        };
+
+        EmissionThrottleStatus {
+            total_mined_units,
+            mined_24h_units,
+            ceiling_24h_units,
+            throttled,
+            throttle_factor,
+            base_bits,
+            effective_bits,
+            blocks_in_24h,
+            cooldown_secs,
+        }
+    }
+
+    fn expected_bits_for_slice(blocks: &[Block], network: Network) -> u32 {
+        Self::emission_status_for_slice(blocks, network).effective_bits
     }
 
     /// Validate and insert a transaction into the smart mempool (with RBF + CPFP support).
@@ -555,12 +684,17 @@ impl Blockchain {
         if blocks.is_empty() {
             return Err(ChainError::EmptyChain);
         }
+        if matches!(network, Network::Mainnet | Network::Testnet)
+            && blocks[0].hash() != canonical_genesis_block(network).hash()
+        {
+            return Err(ChainError::GenesisMismatch);
+        }
         let mut utxo_set = UtxoSet::new();
         let mut prev_hash = [0u8; 32];
 
         for (idx, block) in blocks.iter().enumerate() {
             let expected_bits = if idx == 0 {
-                network.params().initial_bits
+                network.params().genesis_bits
             } else {
                 Self::expected_bits_for_slice(&blocks[..idx], network)
             };

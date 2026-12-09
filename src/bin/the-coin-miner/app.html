@@ -508,7 +508,21 @@
         <div class="kpi">
           <div class="kpi-label">Network Difficulty</div>
           <div id="kpi-diff" class="kpi-val mono">1</div>
-          <div id="kpi-subsidy" class="kpi-sub mono">Reward: 50.00000000 COIN</div>
+          <div id="kpi-subsidy" class="kpi-sub mono">Reward: 0.10000000 COIN</div>
+        </div>
+      </div>
+
+      <!-- 24h Global Emission Ceiling & 10x Difficulty Throttle Meter -->
+      <div class="card" style="margin-bottom: 18px; padding: 14px 18px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 8px;">
+          <div>
+            <strong style="font-size: 0.88rem;">24-Hour Global Emission Ceiling</strong>
+            <span id="emission-meta" class="card-sub mono" style="margin-left: 8px;">Mined 24h: 0.00000000 / 15.00000000 COIN · All-time: 0.00000000 COIN</span>
+          </div>
+          <span id="emission-throttle-pill" class="pill pill-green">1x NORMAL SPEED</span>
+        </div>
+        <div class="balance-bar-track" style="height: 8px;">
+          <div id="emission-bar-fill" class="balance-seg-avail" style="width: 0%;"></div>
         </div>
       </div>
 
@@ -1693,6 +1707,24 @@
         document.getElementById("kpi-subsidy").textContent = `Reward: ${s.subsidy_formatted}`;
         document.getElementById("miner-payout-hint").textContent =
           `Block rewards (currently ${s.subsidy_formatted}) mature after ${s.coinbase_maturity} confirmation${s.coinbase_maturity === 1 ? "" : "s"} on ${s.network}.`;
+
+        if (s.emission) {
+          const em = s.emission;
+          document.getElementById("emission-meta").textContent =
+            `Mined 24h: ${em.mined_24h_formatted} / ${em.ceiling_24h_formatted} (${Number(em.ceiling_pct || 0).toFixed(1)}%) · All-time: ${em.total_mined_formatted}`;
+          const fill = document.getElementById("emission-bar-fill");
+          fill.style.width = `${Math.min(Number(em.ceiling_pct || 0), 100)}%`;
+          fill.className = em.throttled ? "balance-seg-pending-out" : Number(em.ceiling_pct || 0) >= 80 ? "balance-seg-immature" : "balance-seg-avail";
+          const emPill = document.getElementById("emission-throttle-pill");
+          if (em.throttled) {
+            const mins = Math.max(1, Math.ceil((em.cooldown_secs || 0) / 60));
+            emPill.textContent = `${em.throttle_factor}x THROTTLE ACTIVE (~${mins}m cooldown)`;
+            emPill.className = "pill pill-red";
+          } else {
+            emPill.textContent = "1x NORMAL SPEED";
+            emPill.className = "pill pill-green";
+          }
+        }
 
         const slider = document.getElementById("miner-threads");
         slider.max = String(m.max_threads || 16);

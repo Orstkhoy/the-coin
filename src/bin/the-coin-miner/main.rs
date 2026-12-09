@@ -271,17 +271,13 @@ fn main() {
     let _ = std::fs::create_dir_all(&data_dir);
     let storage = Storage::new(&data_dir);
 
-    let chain_obj = if storage.chain_exists() {
-        storage.load_chain().unwrap_or_else(|_| {
+    let (chain_obj, _) = storage
+        .load_or_reset_canonical_chain(network)
+        .unwrap_or_else(|_| {
             let c = Blockchain::init_canonical_genesis(network);
             let _ = storage.save_chain(&c);
-            c
-        })
-    } else {
-        let c = Blockchain::init_canonical_genesis(network);
-        let _ = storage.save_chain(&c);
-        c
-    };
+            (c, true)
+        });
 
     let initial_wallets = if !storage.is_wallet_encrypted() {
         storage.load_wallets(None).ok()
@@ -1322,6 +1318,7 @@ fn build_state(ctx: &AppContext) -> Value {
         circulating_formatted,
         circulating_pct,
         coinbase_maturity,
+        emission_json,
         recent_blocks,
         wallets_json,
         portfolio_breakdown,
@@ -1332,9 +1329,27 @@ fn build_state(ctx: &AppContext) -> Value {
         let params = guard.network.params();
         let tip = guard.tip().ok();
         let h = guard.height();
-        let diff = tip
-            .map(|b| difficulty_ratio(b.header.bits, params.pow_limit_bits))
-            .unwrap_or(1.0);
+        let emission = guard.emission_status();
+        let diff = difficulty_ratio(emission.effective_bits, params.pow_limit_bits);
+        let ceiling_pct = if emission.ceiling_24h_units > 0 {
+            ((emission.mined_24h_units as f64 / emission.ceiling_24h_units as f64) * 100.0)
+                .min(999.9)
+        } else {
+            0.0
+        };
+        let emission_val = json!({
+            "total_mined_units": emission.total_mined_units,
+            "total_mined_formatted": format_coins(emission.total_mined_units),
+            "mined_24h_units": emission.mined_24h_units,
+            "mined_24h_formatted": format_coins(emission.mined_24h_units),
+            "ceiling_24h_units": emission.ceiling_24h_units,
+            "ceiling_24h_formatted": format_coins(emission.ceiling_24h_units),
+            "ceiling_pct": (ceiling_pct * 100.0).round() / 100.0,
+            "throttled": emission.throttled,
+            "throttle_factor": emission.throttle_factor,
+            "blocks_in_24h": emission.blocks_in_24h,
+            "cooldown_secs": emission.cooldown_secs,
+        });
         let best = tip.map(Block::hash_hex).unwrap_or_default();
         let mp_count = guard.mempool.len();
         let subsidy = block_subsidy(h + 1, params.halving_interval);
@@ -1455,6 +1470,7 @@ fn build_state(ctx: &AppContext) -> Value {
             format_coins(circulating_units),
             circulating_pct,
             params.coinbase_maturity,
+            emission_val,
             recent,
             wlist,
             portfolio,
@@ -1494,6 +1510,7 @@ fn build_state(ctx: &AppContext) -> Value {
         "circulating_formatted": circulating_formatted,
         "circulating_pct": circulating_pct,
         "coinbase_maturity": coinbase_maturity,
+        "emission": emission_json,
         "recent_blocks": recent_blocks,
         "wallet_encrypted": encrypted,
         "wallet_unlocked": unlocked,

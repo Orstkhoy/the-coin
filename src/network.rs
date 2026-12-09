@@ -942,7 +942,7 @@ mod tests {
 
         let mut server = mined_chain(&alice, 12);
         let tx = server
-            .create_and_queue_tx(&alice, &bob.address, parse_coins("12").unwrap(), 5_000, true, 0, None)
+            .create_and_queue_tx(&alice, &bob.address, parse_coins("0.25").unwrap(), 5_000, true, 0, None)
             .unwrap();
         let addr = start_node(&server, "relay");
 
