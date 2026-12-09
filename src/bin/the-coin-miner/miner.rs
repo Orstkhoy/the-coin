@@ -3,7 +3,6 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,7 +13,10 @@ use the_coin::blockchain::Blockchain;
 use the_coin::constants::{block_subsidy, format_coins, Network};
 use the_coin::difficulty::{bits_to_target, U256};
 use the_coin::merkle::compute_witness_commitment;
-use the_coin::network::{broadcast_block, read_message, send_message, sync_from_peer, P2pMessage};
+use the_coin::network::{
+    broadcast_block, connect_with_timeout, read_message, send_message, sync_from_peer,
+    verified_headers_work, P2pMessage,
+};
 use the_coin::storage::Storage;
 use the_coin::transaction::Transaction;
 
@@ -152,7 +154,7 @@ fn hash_meets_u256_target(hash: &[u8; 32], target: &U256) -> bool {
 
 /// Lightweight check whether the peer has strictly more cumulative work than our current chain.
 fn peer_has_heavier_tip(peer_addr: &str, network: Network, local_work: U256) -> bool {
-    let Ok(mut stream) = TcpStream::connect(peer_addr) else {
+    let Ok(mut stream) = connect_with_timeout(peer_addr, Duration::from_secs(3)) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
@@ -161,12 +163,9 @@ fn peer_has_heavier_tip(peer_addr: &str, network: Network, local_work: U256) -> 
         return false;
     }
     match read_message(&mut stream, network) {
-        Ok(P2pMessage::Headers(headers)) => {
-            let peer_work = headers
-                .iter()
-                .fold(U256::ZERO, |acc, h| acc.saturating_add(h.work()));
-            peer_work > local_work
-        }
+        Ok(P2pMessage::Headers(headers)) => verified_headers_work(&headers)
+            .map(|peer_work| peer_work > local_work)
+            .unwrap_or(false),
         _ => false,
     }
 }

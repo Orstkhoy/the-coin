@@ -8,7 +8,10 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::block::Block;
@@ -24,6 +27,25 @@ use crate::transaction::Transaction;
 
 const EXPLORER_HTML: &str = include_str!("explorer.html");
 const MAX_HTTP_REQ_PER_MIN: u32 = 180;
+const MAX_CONCURRENT_HTTP: usize = 64;
+const MAX_EXPLORER_BODY_BYTES: usize = 524_288;
+
+struct HttpConnGuard(Arc<AtomicUsize>);
+impl Drop for HttpConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
 
 pub fn run_explorer(listen_addr: &str, storage: Storage) -> Result<(), String> {
     let listener = TcpListener::bind(listen_addr)
@@ -32,13 +54,31 @@ pub fn run_explorer(listen_addr: &str, storage: Storage) -> Result<(), String> {
         "[Explorer] Hardened Zero-Knowledge Web Portal & Block Explorer live at http://{listen_addr}"
     );
 
-    let mut rate_map: HashMap<String, (Instant, u32)> = HashMap::new();
+    let rate_map: Arc<Mutex<HashMap<String, (Instant, u32)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let storage = Arc::new(storage);
 
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
             continue;
         };
-        handle_request(&mut stream, &storage, &mut rate_map);
+        if active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_HTTP {
+            send_json(
+                &mut stream,
+                "503 Service Unavailable",
+                &json!({ "error": "Server busy — try again shortly" }),
+            );
+            continue;
+        }
+        active_conns.fetch_add(1, Ordering::Relaxed);
+        let guard = HttpConnGuard(Arc::clone(&active_conns));
+        let st = Arc::clone(&storage);
+        let rm = Arc::clone(&rate_map);
+        thread::spawn(move || {
+            let _guard = guard;
+            handle_request(&mut stream, &st, &rm);
+        });
     }
     Ok(())
 }
@@ -61,7 +101,7 @@ fn allow_ip(map: &mut HashMap<String, (Instant, u32)>, ip: &str) -> bool {
 fn handle_request(
     stream: &mut TcpStream,
     storage: &Storage,
-    rate_map: &mut HashMap<String, (Instant, u32)>,
+    rate_map: &Mutex<HashMap<String, (Instant, u32)>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -93,20 +133,33 @@ fn handle_request(
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0).min(524_288);
+                content_length = v.trim().parse().unwrap_or(0);
             } else if k.trim().eq_ignore_ascii_case("x-forwarded-for") {
                 forwarded_ip = v.split(',').next().map(|s| s.trim().to_string());
             }
         }
     }
 
-    let client_ip = forwarded_ip.unwrap_or_else(|| {
-        stream
-            .peer_addr()
-            .map(|a| a.ip().to_string())
-            .unwrap_or_else(|_| "unknown".into())
-    });
-    if !allow_ip(rate_map, &client_ip) {
+    if content_length > MAX_EXPLORER_BODY_BYTES {
+        send_json(
+            stream,
+            "413 Payload Too Large",
+            &json!({ "error": "Request body exceeds 512 KiB limit" }),
+        );
+        return;
+    }
+
+    let peer_ip_opt = stream.peer_addr().ok().map(|a| a.ip());
+    let client_ip = match (peer_ip_opt, forwarded_ip) {
+        (Some(ip), Some(fwd)) if is_trusted_proxy_ip(ip) && !fwd.is_empty() => fwd,
+        (Some(ip), _) => ip.to_string(),
+        (None, _) => "unknown".into(),
+    };
+    let allowed = {
+        let mut guard = rate_map.lock().unwrap();
+        allow_ip(&mut guard, &client_ip)
+    };
+    if !allowed {
         send_json(
             stream,
             "429 Too Many Requests",

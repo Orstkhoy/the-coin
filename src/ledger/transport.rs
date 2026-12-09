@@ -60,26 +60,39 @@ impl SpeculosTransport {
             let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
             *guard = Some(stream);
         }
-        let stream = guard.as_mut().unwrap();
         let bytes = command.encode();
         let mut req = Vec::with_capacity(4 + bytes.len());
         req.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
         req.extend_from_slice(&bytes);
-        stream.write_all(&req).map_err(|e| format!("speculos write: {e}"))?;
-        stream.flush().map_err(|e| format!("speculos flush: {e}"))?;
 
-        let mut len_buf = [0u8; 4];
-        stream
-            .read_exact(&mut len_buf)
-            .map_err(|e| format!("speculos read len: {e}"))?;
-        let resp_len = u32::from_be_bytes(len_buf) as usize;
-        if resp_len > 65536 {
-            return Err("speculos response too large".into());
-        }
-        let mut resp = vec![0u8; resp_len + 2];
-        stream
-            .read_exact(&mut resp)
-            .map_err(|e| format!("speculos read body: {e}"))?;
+        let read_result: Result<Vec<u8>, String> = (|| {
+            let stream = guard.as_mut().ok_or("speculos stream missing")?;
+            stream.write_all(&req).map_err(|e| format!("speculos write: {e}"))?;
+            stream.flush().map_err(|e| format!("speculos flush: {e}"))?;
+
+            let mut len_buf = [0u8; 4];
+            stream
+                .read_exact(&mut len_buf)
+                .map_err(|e| format!("speculos read len: {e}"))?;
+            let resp_len = u32::from_be_bytes(len_buf) as usize;
+            if resp_len > 65536 {
+                return Err("speculos response too large".into());
+            }
+            let mut resp = vec![0u8; resp_len + 2];
+            stream
+                .read_exact(&mut resp)
+                .map_err(|e| format!("speculos read body: {e}"))?;
+            Ok(resp)
+        })();
+        let resp = match read_result {
+            Ok(r) => r,
+            Err(e) => {
+                // Drop broken/desynchronized TCP stream so the next APDU reconnects cleanly.
+                *guard = None;
+                return Err(e);
+            }
+        };
+        let resp_len = resp.len() - 2;
         let sw = u16::from_be_bytes([resp[resp_len], resp[resp_len + 1]]);
         Ok((StatusWord::from(sw), resp[..resp_len].to_vec()))
     }
@@ -629,6 +642,9 @@ impl SoftwareLedgerDevice {
                 // Parse serialized WalletPolicy
                 let version = *item.first().ok_or("empty policy")?;
                 let name_len = *item.get(1).ok_or("missing name len")? as usize;
+                if item.len() < 2 + name_len {
+                    return Err("truncated policy name".into());
+                }
                 let name = String::from_utf8(item[2..2 + name_len].to_vec())
                     .map_err(|e| e.to_string())?;
                 let mut rest = &item[2 + name_len..];
@@ -675,6 +691,9 @@ impl SoftwareLedgerDevice {
                         .map_err(|e| e.to_string())?;
                     rest = &rest[desc_len..];
                     let n_keys = decode_varint(&mut rest)? as usize;
+                    if rest.len() != 32 {
+                        return Err("missing V1 keys root".into());
+                    }
                     let mut keys_root = [0u8; 32];
                     keys_root.copy_from_slice(rest);
                     let change = sess.target_count != 0;

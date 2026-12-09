@@ -168,6 +168,14 @@ pub fn bits_to_target(bits: u32) -> U256 {
         // Negative target is invalid in Bitcoin consensus.
         return U256::ZERO;
     }
+    // Reject 256-bit overflow per Bitcoin Core's arith_uint256::SetCompact.
+    if mantissa != 0
+        && (exponent > 34
+            || (mantissa > 0xff && exponent > 33)
+            || (mantissa > 0xffff && exponent > 32))
+    {
+        return U256::ZERO;
+    }
     let val = U256::from_u64(mantissa as u64);
     if exponent <= 3 {
         val.shr(8 * (3 - exponent))

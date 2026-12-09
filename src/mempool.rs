@@ -19,7 +19,12 @@ pub enum MempoolError {
     NonRbfConflict(String),
     #[error("RBF replacement fee ({new_fee}) must exceed conflicted fee ({old_fee}) and fee rate")]
     InsufficientRbfFee { new_fee: u64, old_fee: u64 },
+    #[error("mempool is full ({max_entries} entries) and transaction fee rate is too low")]
+    MempoolFull { max_entries: usize },
 }
+
+/// Upper bound on in-memory mempool entries to prevent unbounded memory DoS.
+pub const MAX_MEMPOOL_TXS: usize = 5_000;
 
 #[derive(Debug, Clone)]
 pub struct MempoolEntry {
@@ -78,15 +83,48 @@ impl Mempool {
         set
     }
 
-    /// Build a temporary UTXO view combining confirmed UTXOs + unconfirmed mempool outputs (enabling CPFP).
-    fn combined_utxos(&self, confirmed: &UtxoSet, next_height: u64) -> UtxoSet {
+    /// Collect all transitive CPFP descendants of `roots` currently in the mempool.
+    fn collect_descendants(&self, roots: &[Hash256]) -> HashSet<Hash256> {
+        let mut evicted: HashSet<Hash256> = roots.iter().copied().collect();
+        loop {
+            let mut added = false;
+            for (id, entry) in &self.entries {
+                if evicted.contains(id) {
+                    continue;
+                }
+                if entry
+                    .tx
+                    .inputs
+                    .iter()
+                    .any(|i| evicted.contains(&i.prev_txid))
+                {
+                    evicted.insert(*id);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        evicted
+    }
+
+    /// Build a temporary UTXO view combining confirmed UTXOs + non-excluded unconfirmed mempool outputs (enabling CPFP).
+    fn combined_utxos_excluding(
+        &self,
+        confirmed: &UtxoSet,
+        next_height: u64,
+        excluded: &HashSet<Hash256>,
+    ) -> UtxoSet {
         let mut view = confirmed.clone();
-        for entry in self.entries.values() {
-            let txid = entry.tx.txid();
+        for (txid, entry) in &self.entries {
+            if excluded.contains(txid) {
+                continue;
+            }
             for (vout, out) in entry.tx.outputs.iter().enumerate() {
                 if !out.script_pubkey.is_op_return() {
                     view.utxos.insert(
-                        OutPoint::new(txid, vout as u32),
+                        OutPoint::new(*txid, vout as u32),
                         UtxoEntry {
                             output: out.clone(),
                             height: next_height,
@@ -100,7 +138,8 @@ impl Mempool {
     }
 
     /// Validate and insert a transaction into the mempool.
-    /// Supports BIP125 Replace-By-Fee (RBF) and CPFP spending of unconfirmed mempool outputs.
+    /// Supports BIP125 Replace-By-Fee (RBF) with transitive descendant eviction,
+    /// CPFP spending of unconfirmed mempool outputs, and bounded-size fee-rate eviction.
     pub fn add_transaction(
         &mut self,
         tx: Transaction,
@@ -120,7 +159,7 @@ impl Mempool {
             .map(|i| OutPoint::new(i.prev_txid, i.prev_vout))
             .collect();
 
-        let mut conflicts: Vec<Hash256> = Vec::new();
+        let mut direct_conflicts: Vec<Hash256> = Vec::new();
         for (existing_id, entry) in &self.entries {
             let overlaps = entry
                 .tx
@@ -131,24 +170,29 @@ impl Mempool {
                 if !entry.tx.signals_rbf() {
                     return Err(MempoolError::NonRbfConflict(hash_to_hex(existing_id)));
                 }
-                conflicts.push(*existing_id);
+                direct_conflicts.push(*existing_id);
             }
         }
 
-        // Validate against confirmed UTXOs + non-conflicting mempool outputs (CPFP).
-        let view = self.combined_utxos(confirmed_utxos, next_height);
+        // Collect all transitive descendants of conflicted txs so the replacement cannot
+        // spend outputs of an evicted tx and must pay for all evicted fees (BIP125).
+        let evicted_set = self.collect_descendants(&direct_conflicts);
+
+        // Validate against confirmed UTXOs + non-evicted mempool outputs (CPFP).
+        let view = self.combined_utxos_excluding(confirmed_utxos, next_height, &evicted_set);
         let fee = view.validate_transaction(&tx, next_height, network)?;
         let weight = tx.weight();
         let vsize = tx.vsize();
         let new_rate = fee as f64 / vsize.max(1) as f64;
 
-        // Enforce BIP125 RBF fee bump rules if replacing conflicted transaction(s).
-        if !conflicts.is_empty() {
-            let old_fee_sum: u64 = conflicts
+        // Enforce BIP125 RBF fee bump rules if replacing conflicted transaction(s) + descendants.
+        let mut evicted_list: Vec<Hash256> = Vec::new();
+        if !evicted_set.is_empty() {
+            let old_fee_sum: u64 = evicted_set
                 .iter()
                 .filter_map(|id| self.entries.get(id).map(|e| e.fee))
-                .sum();
-            let max_old_rate = conflicts
+                .fold(0u64, u64::saturating_add);
+            let max_old_rate = evicted_set
                 .iter()
                 .filter_map(|id| self.entries.get(id).map(MempoolEntry::fee_rate))
                 .fold(0.0f64, f64::max);
@@ -158,8 +202,33 @@ impl Mempool {
                     old_fee: old_fee_sum,
                 });
             }
-            for id in &conflicts {
+            for id in &evicted_set {
                 self.entries.remove(id);
+                evicted_list.push(*id);
+            }
+        }
+
+        // Enforce bounded mempool size by evicting lowest-fee-rate entry if full.
+        if self.entries.len() >= MAX_MEMPOOL_TXS {
+            let worst = self
+                .entries
+                .iter()
+                .min_by(|a, b| {
+                    a.1.fee_rate()
+                        .partial_cmp(&b.1.fee_rate())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(id, e)| (*id, e.fee_rate()));
+            if let Some((worst_id, worst_rate)) = worst {
+                if new_rate <= worst_rate {
+                    return Err(MempoolError::MempoolFull {
+                        max_entries: MAX_MEMPOOL_TXS,
+                    });
+                }
+                let to_drop = self.collect_descendants(&[worst_id]);
+                for id in to_drop {
+                    self.entries.remove(&id);
+                }
             }
         }
 
@@ -172,7 +241,7 @@ impl Mempool {
                 weight,
             },
         );
-        Ok((fee, conflicts))
+        Ok((fee, evicted_list))
     }
 
     /// Select transactions for a new block template, ordered by ancestor-aware fee rate (`sat/vB`)
@@ -247,6 +316,7 @@ impl Mempool {
     }
 
     /// Remove confirmed transactions and evict any now-invalid/conflicting mempool transactions.
+    /// Uses multi-pass topological re-insertion so unconfirmed CPFP parent->child chains survive.
     pub fn prune_after_block(
         &mut self,
         confirmed_txids: &HashSet<Hash256>,
@@ -255,9 +325,21 @@ impl Mempool {
         network: Network,
     ) {
         self.entries.retain(|id, _| !confirmed_txids.contains(id));
-        let old: Vec<Transaction> = self.entries.drain().map(|(_, e)| e.tx).collect();
-        for tx in old {
-            let _ = self.add_transaction(tx, utxo_set, next_height, network);
+        let mut pending: Vec<Transaction> = self.entries.drain().map(|(_, e)| e.tx).collect();
+        loop {
+            let mut progress = false;
+            let mut deferred = Vec::new();
+            for tx in pending {
+                match self.add_transaction(tx.clone(), utxo_set, next_height, network) {
+                    Ok(_) => progress = true,
+                    Err(MempoolError::Tx(TxError::MissingUtxo(_, _))) => deferred.push(tx),
+                    Err(_) => {}
+                }
+            }
+            if !progress || deferred.is_empty() {
+                break;
+            }
+            pending = deferred;
         }
     }
 }

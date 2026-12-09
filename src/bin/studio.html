@@ -1,829 +1,1219 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="color-scheme" content="dark" />
-  <title>The Coin Studio — Personal Wallet &amp; Mainnet CPU Miner</title>
+  <meta name="color-scheme" content="dark light" />
+  <title>The Coin Studio — LedgerHQ Wallet, PSBT &amp; Miner</title>
   <style>
-    :root {
+    /* Liner Desktop (tryliner/desktop) inspired floating-island design tokens */
+    :root, :root[data-theme="dark"] {
       color-scheme: dark;
-      --bg: #070a12;
-      --elev: #0d1322;
-      --card: #121b2e;
-      --border: #203050;
-      --border-strong: #314773;
-      --text: #eef3fc;
-      --soft: #9bb0d1;
-      --muted: #6e83a8;
-      --accent: #f7931a;
-      --accent-hi: #ffb54d;
-      --green: #22c55e;
-      --green-dim: rgba(34, 197, 94, 0.14);
-      --sky: #38bdf8;
-      --sky-dim: rgba(56, 189, 248, 0.14);
-      --violet: #a78bfa;
-      --violet-dim: rgba(167, 139, 250, 0.14);
-      --red: #f87171;
-      --red-dim: rgba(248, 113, 113, 0.14);
-      --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
-      --sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --bg-canvas: #000000;
+      --bg-surface: #0a0a0a;
+      --bg-primary: #0a0a0a;
+      --bg-elevated: #141414;
+      --bg-panel: #1a1a1a;
+      --bg-overlay: rgba(10, 10, 10, 0.94);
+      --bg-glass: rgba(22, 22, 24, 0.86);
+      --border-primary: #1a1a1a;
+      --border-secondary: #222428;
+      --border-alpha-14: rgba(255, 255, 255, 0.08);
+      --border-alpha-33: rgba(255, 255, 255, 0.18);
+      --text-primary: #ffffff;
+      --text-secondary: rgba(255, 255, 255, 0.70);
+      --text-tertiary: rgba(255, 255, 255, 0.45);
+      --accent-brand: #dcf4ca;
+      --accent-brand-text: #dcf4ca;
+      --btn-primary-bg: #dcf4ca;
+      --btn-primary-text: #10140d;
+      --accent-danger: #ff4d4d;
+      --accent-warning: #ffde9e;
+      --accent-ok: #4ade80;
+      --accent-info: #7dd3fc;
+      --fill-subtle: rgba(255, 255, 255, 0.035);
+      --fill: rgba(255, 255, 255, 0.065);
+      --fill-hover: rgba(255, 255, 255, 0.105);
+      --fill-strong: rgba(255, 255, 255, 0.14);
+      --radius-sm: 8px;
+      --radius-lg: 12px;
+      --radius-2xl: 14px;
+      --radius-3xl: 16px;
+      --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif;
     }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg-canvas: #e4e4e7;
+      --bg-surface: #ffffff;
+      --bg-primary: #f5f5f7;
+      --bg-elevated: #f2f2f5;
+      --bg-panel: #e9e9ee;
+      --bg-overlay: rgba(245, 245, 247, 0.94);
+      --bg-glass: rgba(255, 255, 255, 0.85);
+      --border-primary: #e4e4e7;
+      --border-secondary: #d4d4d8;
+      --border-alpha-14: rgba(0, 0, 0, 0.07);
+      --border-alpha-33: rgba(0, 0, 0, 0.16);
+      --text-primary: #18181b;
+      --text-secondary: rgba(0, 0, 0, 0.65);
+      --text-tertiary: rgba(0, 0, 0, 0.45);
+      --accent-brand: #c4e8a8;
+      --accent-brand-text: #4c7c32;
+      --btn-primary-bg: #c4e8a8;
+      --btn-primary-text: #10140d;
+      --accent-danger: #dc2626;
+      --accent-warning: #b45309;
+      --accent-ok: #15803d;
+      --accent-info: #0369a1;
+      --fill-subtle: rgba(0, 0, 0, 0.03);
+      --fill: rgba(0, 0, 0, 0.055);
+      --fill-hover: rgba(0, 0, 0, 0.085);
+      --fill-strong: rgba(0, 0, 0, 0.12);
+    }
+
     *, *::before, *::after { box-sizing: border-box; }
-    body {
-      margin: 0;
-      min-height: 100dvh;
-      background:
-        radial-gradient(850px 380px at 15% -100px, rgba(247, 147, 26, 0.14), transparent 70%),
-        radial-gradient(700px 360px at 90% -80px, rgba(34, 197, 94, 0.1), transparent 70%),
-        var(--bg);
-      color: var(--text);
-      font-family: var(--sans);
-      line-height: 1.5;
+    [hidden] { display: none !important; }
+    html, body {
+      margin: 0; height: 100%; overflow: hidden;
+      background: var(--bg-canvas); color: var(--text-primary);
+      font-family: var(--sans); font-size: 14px; line-height: 1.48;
+      -webkit-font-smoothing: antialiased;
     }
     .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
-    .topbar {
-      position: sticky; top: 0; z-index: 30;
-      background: rgba(7, 10, 18, 0.86);
-      backdrop-filter: blur(14px);
-      border-bottom: 1px solid var(--border);
-    }
-    .topbar-inner {
-      max-width: 1240px; margin: 0 auto; padding: 12px 24px;
-      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
-    }
-    .brand { display: flex; align-items: center; gap: 12px; font-weight: 800; font-size: 1.1rem; }
-    .badge {
-      display: inline-flex; align-items: center; gap: 6px;
-      padding: 4px 10px; border-radius: 999px; font-size: 0.76rem; font-weight: 700;
-      border: 1px solid var(--border); background: var(--elev); color: var(--soft);
-    }
-    .badge-amber { background: rgba(247,147,26,0.14); border-color: rgba(247,147,26,0.4); color: var(--accent-hi); }
-    .badge-green { background: var(--green-dim); border-color: rgba(34,197,94,0.4); color: #86efac; }
-    .badge-red { background: var(--red-dim); border-color: rgba(248,113,113,0.4); color: #fca5a5; }
+    .num { font-variant-numeric: tabular-nums; }
 
-    main { max-width: 1240px; margin: 0 auto; padding: 24px 24px 64px; display: flex; flex-direction: column; gap: 20px; }
+    /* Floating Island App Shell */
+    .shell {
+      display: grid; grid-template-columns: 248px minmax(0, 1fr);
+      gap: 10px; padding: 10px; height: 100dvh; width: 100vw;
+    }
+    @media (max-width: 900px) {
+      .shell { grid-template-columns: 1fr; height: auto; overflow: auto; }
+      html, body { overflow: auto; }
+    }
 
+    .island {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-alpha-14);
+      border-radius: var(--radius-3xl);
+      overflow: hidden;
+      display: flex; flex-direction: column;
+      min-height: 0;
+    }
+
+    /* Sidebar Island */
+    .sidebar { padding: 14px 12px; gap: 14px; justify-content: space-between; }
+    .brand-row { display: flex; align-items: center; gap: 10px; padding: 4px 6px; }
+    .brand-mark {
+      width: 32px; height: 32px; border-radius: 10px;
+      background: var(--accent-brand); color: #10140d;
+      display: grid; place-items: center; font-weight: 900; font-size: 16px;
+      letter-spacing: -0.04em; flex-shrink: 0;
+    }
+    .brand-meta { display: flex; flex-direction: column; min-width: 0; }
+    .brand-name { font-weight: 700; font-size: 14px; letter-spacing: -0.02em; }
+    .brand-tag { font-size: 11px; color: var(--text-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .nav-section { display: flex; flex-direction: column; gap: 3px; }
+    .nav-label {
+      font-size: 11px; font-weight: 600; color: var(--text-tertiary);
+      text-transform: uppercase; letter-spacing: 0.06em; padding: 8px 10px 4px;
+    }
+    .nav-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 9px 11px; border-radius: 10px; border: 1px solid transparent;
+      background: transparent; color: var(--text-secondary);
+      font-size: 13.5px; font-weight: 500; cursor: pointer; text-align: left;
+      transition: background 0.14s, color 0.14s, border-color 0.14s;
+    }
+    .nav-item:hover { background: var(--fill); color: var(--text-primary); }
+    .nav-item.active {
+      background: var(--fill-hover); color: var(--text-primary);
+      border-color: var(--border-alpha-14); font-weight: 600;
+    }
+    .nav-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+    .nav-kbd {
+      font-size: 10.5px; color: var(--text-tertiary); padding: 1px 5px;
+      border-radius: 5px; background: var(--fill-subtle); border: 1px solid var(--border-alpha-14);
+    }
+
+    .sidebar-footer {
+      display: flex; flex-direction: column; gap: 8px;
+      padding-top: 10px; border-top: 1px solid var(--border-alpha-14);
+    }
+    .status-card {
+      background: var(--bg-elevated); border: 1px solid var(--border-alpha-14);
+      border-radius: 12px; padding: 10px 11px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .status-line { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-tertiary); display: inline-block; margin-right: 6px; }
+    .dot.ok { background: var(--accent-ok); box-shadow: 0 0 8px rgba(74, 222, 128, 0.55); }
+    .dot.warn { background: var(--accent-warning); }
+    .dot.err { background: var(--accent-danger); }
+
+    /* Main Island */
+    .main-header {
+      position: sticky; top: 0; z-index: 10;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 14px 20px; background: var(--bg-glass);
+      backdrop-filter: blur(18px); border-bottom: 1px solid var(--border-alpha-14);
+      flex-wrap: wrap;
+    }
+    .page-title { font-size: 16px; font-weight: 700; letter-spacing: -0.02em; margin: 0; }
+    .page-sub { font-size: 12px; color: var(--text-tertiary); margin-top: 1px; }
+    .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    .main-scroll {
+      flex: 1; overflow-y: auto; padding: 18px 20px 32px;
+      display: flex; flex-direction: column; gap: 16px;
+    }
+    .main-scroll::-webkit-scrollbar { width: 8px; }
+    .main-scroll::-webkit-scrollbar-thumb { background: var(--fill-strong); border-radius: 99px; }
+
+    /* Buttons & Pills */
     .btn {
       display: inline-flex; align-items: center; justify-content: center; gap: 7px;
-      padding: 9px 14px; border-radius: 9px; font-size: 0.86rem; font-weight: 600;
-      border: 1px solid var(--border-strong); background: var(--card); color: var(--text);
-      cursor: pointer; transition: background 0.15s, border-color 0.15s;
+      padding: 8px 13px; border-radius: 10px; font-size: 13px; font-weight: 600;
+      border: 1px solid var(--border-alpha-14); background: var(--fill);
+      color: var(--text-primary); cursor: pointer; transition: background 0.14s, border-color 0.14s, transform 0.08s;
+      white-space: nowrap;
     }
-    .btn:hover { background: #192642; border-color: #446099; }
-    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn:hover { background: var(--fill-hover); border-color: var(--border-alpha-33); }
+    .btn:active { transform: scale(0.985); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn-primary {
-      background: linear-gradient(135deg, var(--accent), #e67e00);
-      color: #090d16; border-color: transparent; font-weight: 700;
+      background: var(--btn-primary-bg); color: var(--btn-primary-text);
+      border-color: transparent; font-weight: 700;
     }
-    .btn-primary:hover { background: linear-gradient(135deg, var(--accent-hi), var(--accent)); }
-    .btn-green {
-      background: linear-gradient(135deg, #22c55e, #16a34a);
-      color: #05130a; border-color: transparent; font-weight: 800;
-    }
+    .btn-primary:hover { filter: brightness(0.95); background: var(--btn-primary-bg); }
     .btn-danger {
-      background: linear-gradient(135deg, #ef4444, #dc2626);
-      color: #fff; border-color: transparent; font-weight: 700;
+      background: rgba(255, 77, 77, 0.14); color: var(--accent-danger);
+      border-color: rgba(255, 77, 77, 0.3);
     }
+    .btn-danger:hover { background: rgba(255, 77, 77, 0.22); }
+    .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+      background: var(--fill); border: 1px solid var(--border-alpha-14); color: var(--text-secondary);
+    }
+    .pill-brand { background: rgba(220, 244, 202, 0.12); color: var(--accent-brand-text); border-color: rgba(220, 244, 202, 0.28); }
+    .pill-ok { background: rgba(74, 222, 128, 0.12); color: var(--accent-ok); border-color: rgba(74, 222, 128, 0.28); }
+    .pill-warn { background: rgba(255, 222, 158, 0.12); color: var(--accent-warning); border-color: rgba(255, 222, 158, 0.28); }
+    .pill-err { background: rgba(255, 77, 77, 0.12); color: var(--accent-danger); border-color: rgba(255, 77, 77, 0.28); }
+
+    /* Cards & Grids */
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 1080px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .kpi {
+      background: var(--bg-elevated); border: 1px solid var(--border-alpha-14);
+      border-radius: var(--radius-2xl); padding: 14px 16px;
+    }
+    .kpi-k { font-size: 11.5px; color: var(--text-tertiary); font-weight: 600; letter-spacing: 0.02em; }
+    .kpi-v { font-size: 21px; font-weight: 700; letter-spacing: -0.025em; margin-top: 6px; }
+    .kpi-s { font-size: 11.5px; color: var(--text-secondary); margin-top: 4px; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: start; }
+    @media (max-width: 1040px) { .grid-2 { grid-template-columns: 1fr; } }
 
     .card {
-      background: var(--card); border: 1px solid var(--border);
-      border-radius: 14px; padding: 20px;
+      background: var(--bg-elevated); border: 1px solid var(--border-alpha-14);
+      border-radius: var(--radius-2xl); padding: 16px 18px;
+      display: flex; flex-direction: column; gap: 13px;
     }
-    .card h2 {
-      margin: 0 0 14px; font-size: 1.05rem;
-      display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .card-title { font-size: 14.5px; font-weight: 700; letter-spacing: -0.015em; margin: 0; }
+    .card-desc { font-size: 12.5px; color: var(--text-secondary); margin: 0; }
+
+    /* Form Controls */
+    .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .form-row { display: flex; flex-direction: column; gap: 5px; }
+    .form-row.full { grid-column: 1 / -1; }
+    label { font-size: 11.5px; font-weight: 600; color: var(--text-secondary); }
+    input, select, textarea {
+      width: 100%; background: var(--bg-surface); color: var(--text-primary);
+      border: 1px solid var(--border-alpha-14); border-radius: 10px;
+      padding: 9px 11px; font-size: 13px; font-family: inherit; outline: none;
+      transition: border-color 0.14s, background 0.14s;
+    }
+    textarea { font-family: var(--mono); font-size: 12px; min-height: 82px; resize: vertical; }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent-brand-text); }
+
+    /* Account / Wallet Rows */
+    .list { display: flex; flex-direction: column; gap: 8px; }
+    .row-card {
+      background: var(--bg-surface); border: 1px solid var(--border-alpha-14);
+      border-radius: 12px; padding: 12px 14px;
+      display: flex; flex-direction: column; gap: 7px;
+    }
+    .row-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .addr-box {
+      font-family: var(--mono); font-size: 12px; color: var(--text-secondary);
+      background: var(--fill-subtle); padding: 7px 10px; border-radius: 8px;
+      border: 1px solid var(--border-alpha-14); word-break: break-all;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
     }
 
-    .grid-2 { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 20px; align-items: start; }
-    @media (max-width: 920px) { .grid-2 { grid-template-columns: 1fr; } }
-
-    .miner-kpis {
-      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px;
+    .code-out {
+      background: var(--bg-surface); border: 1px solid var(--border-alpha-14);
+      border-radius: 10px; padding: 11px 12px; font-family: var(--mono);
+      font-size: 11.5px; color: var(--text-secondary); white-space: pre-wrap;
+      word-break: break-all; max-height: 260px; overflow: auto;
     }
-    @media (max-width: 780px) { .miner-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-    .kpi {
-      background: var(--elev); border: 1px solid var(--border); border-radius: 10px; padding: 13px 14px;
-    }
-    .kpi .k { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 700; }
-    .kpi .v { margin-top: 6px; font-size: 1.3rem; font-weight: 800; }
-
-    .miner-controls {
-      display: grid; grid-template-columns: 1fr 180px auto; gap: 12px; align-items: end; margin-bottom: 14px;
-    }
-    @media (max-width: 760px) { .miner-controls { grid-template-columns: 1fr; } }
-
-    .field { display: flex; flex-direction: column; gap: 6px; }
-    .field label { font-size: 0.75rem; font-weight: 700; color: var(--soft); text-transform: uppercase; letter-spacing: 0.04em; }
-    .field input, .field select {
-      width: 100%; background: #060a13; border: 1px solid var(--border-strong);
-      border-radius: 9px; color: var(--text); padding: 10px 12px; font-size: 0.9rem; outline: none;
-    }
-    .field input:focus, .field select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(247,147,26,0.16); }
-
     .log-box {
-      background: #05080f; border: 1px solid var(--border); border-radius: 10px;
-      padding: 12px 14px; height: 185px; overflow-y: auto;
-      font-family: var(--mono); font-size: 0.78rem; color: #b7cae8;
+      background: var(--bg-surface); border: 1px solid var(--border-alpha-14);
+      border-radius: 10px; padding: 10px 12px; font-family: var(--mono);
+      font-size: 11.5px; color: var(--text-secondary); height: 220px; overflow-y: auto;
       display: flex; flex-direction: column; gap: 4px;
     }
-    .log-line.mined { color: #86efac; font-weight: 600; }
 
-    .wallet-list { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
-    .wallet-item {
-      background: var(--elev); border: 1px solid var(--border); border-radius: 10px;
-      padding: 13px 14px; display: flex; flex-direction: column; gap: 8px;
+    /* Toast */
+    .toast-wrap {
+      position: fixed; right: 18px; bottom: 18px; z-index: 90;
+      display: flex; flex-direction: column; gap: 8px; max-width: 380px;
     }
-    .wallet-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .addr-strip {
-      background: #05080f; border: 1px solid var(--border); border-radius: 8px;
-      padding: 7px 10px; font-size: 0.78rem; word-break: break-all;
-      display: flex; justify-content: space-between; align-items: center; gap: 8px;
-    }
-
-    .tag { display: inline-flex; padding: 2px 8px; border-radius: 6px; font-size: 0.72rem; font-weight: 700; }
-    .tag-sky { background: var(--sky-dim); color: var(--sky); }
-    .tag-violet { background: var(--violet-dim); color: var(--violet); }
-    .tag-amber { background: rgba(247,147,26,0.15); color: var(--accent-hi); }
-
-    .seed-box {
-      background: rgba(247,147,26,0.08); border: 1px solid rgba(247,147,26,0.45);
-      border-radius: 10px; padding: 13px; margin-bottom: 14px;
-    }
-    .seed-words {
-      margin-top: 6px; background: #05080f; border: 1px solid var(--border);
-      border-radius: 8px; padding: 10px; color: var(--accent-hi); font-family: var(--mono); font-size: 0.88rem;
-    }
-
-    .lock-banner {
-      background: rgba(248, 113, 113, 0.1); border: 1px solid rgba(248, 113, 113, 0.4);
-      border-radius: 12px; padding: 16px; display: flex; gap: 12px; align-items: end; flex-wrap: wrap;
-    }
-
     .toast {
-      position: fixed; bottom: 20px; right: 20px; z-index: 90;
-      background: var(--card); border: 1px solid var(--accent); color: var(--text);
-      padding: 10px 16px; border-radius: 10px; font-size: 0.86rem; font-weight: 600;
-      opacity: 0; transform: translateY(8px); pointer-events: none; transition: opacity 0.2s, transform 0.2s;
+      background: var(--bg-panel); color: var(--text-primary);
+      border: 1px solid var(--border-alpha-33); border-radius: 12px;
+      padding: 11px 14px; font-size: 13px; font-weight: 500;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
     }
-    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.ok { border-color: rgba(74, 222, 128, 0.45); }
+    .toast.err { border-color: rgba(255, 77, 77, 0.5); }
+
+    .banner-lock {
+      background: rgba(255, 222, 158, 0.10); border: 1px solid rgba(255, 222, 158, 0.30);
+      border-radius: 12px; padding: 12px 14px; display: flex; align-items: center;
+      justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
   </style>
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand">
-        <span style="width:32px;height:32px;border-radius:9px;background:linear-gradient(135deg,#f7931a,#ffb54d);display:grid;place-items:center;color:#080b12;font-weight:900;">C</span>
-        <span>The Coin Studio <span style="color:var(--muted);font-weight:600;font-size:0.86rem;">Wallet &amp; Miner</span></span>
-      </div>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <span class="badge badge-amber" id="net-badge">MAINNET</span>
-        <span class="badge" id="peer-badge">Seed: —</span>
-        <span class="badge badge-green" id="enc-badge">🔓 Local Vault</span>
-        <button type="button" class="btn" id="btn-sync">⟳ Sync Mainnet</button>
-        <a class="btn" href="https://the-coin-mainnet-production.up.railway.app" target="_blank" rel="noopener">Public Explorer ↗</a>
-      </div>
-    </div>
-  </header>
-
-  <main>
-    <!-- Encrypted Vault Unlock Banner (shown if wallets.json is locked) -->
-    <section id="unlock-section" class="lock-banner" hidden>
-      <div class="field" style="flex:1;min-width:240px;">
-        <label for="unlock-pass">🔒 Wallet Vault Encrypted (ChaCha20-Poly1305) — Enter Passphrase</label>
-        <input id="unlock-pass" type="password" placeholder="Enter your wallet passphrase to unlock…" />
-      </div>
-      <button type="button" class="btn btn-primary" id="btn-unlock">Unlock Vault</button>
-    </section>
-
-    <!-- Multi-Threaded CPU Miner Console -->
-    <section class="card">
-      <h2>
-        <span>⛏ Multi-Threaded CPU Miner</span>
-        <span class="badge" id="miner-status-pill">IDLE</span>
-      </h2>
-
-      <div class="miner-kpis">
-        <div class="kpi"><div class="k">Live Hashrate</div><div class="v mono" id="m-hashrate">0.0 kH/s</div></div>
-        <div class="kpi"><div class="k">Chain Height</div><div class="v mono" id="m-height">#0</div></div>
-        <div class="kpi"><div class="k">Blocks Found (Session)</div><div class="v mono" style="color:var(--green);" id="m-found">0</div></div>
-        <div class="kpi"><div class="k">Total Hashes</div><div class="v mono" id="m-hashes">0</div></div>
-      </div>
-
-      <div class="miner-controls">
-        <div class="field">
-          <label for="miner-payout">Mining Reward Payout Wallet</label>
-          <select id="miner-payout"></select>
-        </div>
-        <div class="field">
-          <label for="miner-threads">CPU Threads (<span id="threads-val">4</span>)</label>
-          <input id="miner-threads" type="range" min="1" max="16" value="4" style="padding:8px 0;" />
-        </div>
-        <div style="display:flex;gap:8px;">
-          <button type="button" class="btn btn-green" id="btn-start-miner" style="height:42px;padding:0 20px;">▶ Start Mining</button>
-          <button type="button" class="btn btn-danger" id="btn-stop-miner" style="height:42px;padding:0 18px;" hidden>■ Stop Mining</button>
-        </div>
-      </div>
-
-      <div class="log-box" id="miner-logs">
-        <div>Ready. Select a wallet above and click Start Mining — mined blocks automatically broadcast to your public Mainnet seed!</div>
-      </div>
-    </section>
-
-    <!-- Non-Custodial HD Wallet & Send -->
-    <section class="grid-2">
-      <!-- Left: Personal HD Wallets -->
-      <div class="card">
-        <h2>
-          <span>🔑 Personal HD Wallets</span>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button type="button" class="btn" id="btn-hd-seed" style="padding:6px 10px;font-size:0.78rem;">BIP39 Seed</button>
-            <button type="button" class="btn" id="btn-toggle-enc" style="padding:6px 10px;font-size:0.78rem;">🔒 Encrypt Vault</button>
+  <div class="shell">
+    <!-- Left Navigation Island -->
+    <aside class="island sidebar">
+      <div style="display:flex;flex-direction:column;gap:14px;min-height:0;overflow-y:auto;">
+        <div class="brand-row">
+          <div class="brand-mark">C</div>
+          <div class="brand-meta">
+            <div class="brand-name">The Coin Studio</div>
+            <div class="brand-tag" id="sb-net-tag">LedgerHQ Wallet · Mainnet</div>
           </div>
-        </h2>
-
-        <div id="seed-box" class="seed-box" hidden>
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <strong style="font-size:0.84rem;color:var(--accent-hi);">12-Word BIP39 Recovery Phrase (Local Only)</strong>
-            <button type="button" class="btn" id="btn-copy-seed" style="padding:4px 9px;font-size:0.74rem;">Copy</button>
-          </div>
-          <div class="seed-words" id="seed-words"></div>
         </div>
 
-        <form id="encrypt-form" style="display:flex;gap:8px;align-items:end;margin-bottom:14px;" hidden>
-          <div class="field" style="flex:1;">
-            <label for="enc-pass">Set ChaCha20-Poly1305 Vault Passphrase (min 8 chars)</label>
-            <input id="enc-pass" type="password" minlength="8" required placeholder="Strong passphrase…" />
-          </div>
-          <button type="submit" class="btn btn-primary" style="height:40px;">Encrypt</button>
-        </form>
-
-        <form id="create-wallet-form" style="display:grid;grid-template-columns:1fr 140px auto;gap:8px;align-items:end;">
-          <div class="field">
-            <label for="w-name">New Wallet Label</label>
-            <input id="w-name" type="text" placeholder="e.g. founder" autocomplete="off" />
-          </div>
-          <div class="field">
-            <label for="w-type">Format</label>
-            <select id="w-type">
-              <option value="segwit">SegWit (coin1q)</option>
-              <option value="taproot">Taproot (coin1p)</option>
-              <option value="legacy">Legacy (C...)</option>
-            </select>
-          </div>
-          <button type="submit" class="btn btn-primary" style="height:40px;">+ Create</button>
-        </form>
-
-        <details style="margin-top:12px;">
-          <summary style="cursor:pointer;font-size:0.82rem;color:var(--soft);font-weight:600;">Import private key hex (e.g. from offline browser generator)</summary>
-          <form id="import-form" style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
-            <input id="imp-key" class="mono" type="password" required placeholder="64-character hex private key…" style="background:#060a13;border:1px solid var(--border-strong);border-radius:8px;color:var(--text);padding:9px 11px;font-size:0.84rem;" />
-            <div style="display:flex;gap:8px;">
-              <input id="imp-name" type="text" placeholder="Label (optional)" style="flex:1;background:#060a13;border:1px solid var(--border-strong);border-radius:8px;color:var(--text);padding:9px 11px;font-size:0.84rem;" />
-              <select id="imp-type" style="background:#060a13;border:1px solid var(--border-strong);border-radius:8px;color:var(--text);padding:9px 11px;font-size:0.84rem;">
-                <option value="segwit">SegWit</option>
-                <option value="taproot">Taproot</option>
-                <option value="legacy">Legacy</option>
-              </select>
-              <button type="submit" class="btn">Import</button>
-            </div>
-          </form>
-        </details>
-
-        <div class="wallet-list" id="wallet-list"></div>
+        <nav class="nav-section" aria-label="Studio Navigation">
+          <div class="nav-label">Workspace</div>
+          <button class="nav-item active" data-view="overview" onclick="setView('overview')">
+            <span class="nav-left"><span>Overview</span></span><span class="nav-kbd">1</span>
+          </button>
+          <button class="nav-item" data-view="accounts" onclick="setView('accounts')">
+            <span class="nav-left"><span>Ledger Accounts</span></span><span class="nav-kbd">2</span>
+          </button>
+          <button class="nav-item" data-view="psbt" onclick="setView('psbt')">
+            <span class="nav-left"><span>PSBT v0/v2 Workbench</span></span><span class="nav-kbd">3</span>
+          </button>
+          <button class="nav-item" data-view="hardware" onclick="setView('hardware')">
+            <span class="nav-left"><span>Hardware Vault</span></span><span class="nav-kbd">4</span>
+          </button>
+          <div class="nav-label">Node &amp; Local</div>
+          <button class="nav-item" data-view="wallets" onclick="setView('wallets')">
+            <span class="nav-left"><span>Quick Send &amp; Keys</span></span><span class="nav-kbd">5</span>
+          </button>
+          <button class="nav-item" data-view="miner" onclick="setView('miner')">
+            <span class="nav-left"><span>CPU Miner</span></span><span class="nav-kbd">6</span>
+          </button>
+        </nav>
       </div>
 
-      <!-- Right: Send COIN -->
-      <div class="card">
-        <h2><span>💸 Send The Coin (COIN)</span> <span class="tag tag-sky">Signed Locally</span></h2>
-        <form id="send-form" style="display:flex;flex-direction:column;gap:12px;">
-          <div class="field">
-            <label for="s-from">From Wallet</label>
-            <select id="s-from" required></select>
+      <div class="sidebar-footer">
+        <div class="status-card">
+          <div class="status-line">
+            <span style="color:var(--text-secondary)"><span class="dot ok" id="sb-dot"></span><span id="sb-mode">Online</span></span>
+            <span class="mono" id="sb-height">#0</span>
           </div>
-          <div class="field">
-            <label for="s-to">Recipient Address or Label</label>
-            <input id="s-to" class="mono" type="text" required placeholder="coin1q... / coin1p... / C..." autocomplete="off" />
+          <div class="status-line" style="color:var(--text-tertiary);font-size:11.5px;">
+            <span>Vault</span>
+            <span id="sb-vault-state">Plaintext</span>
           </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-            <div class="field">
-              <label for="s-amount">Amount (COIN)</label>
-              <input id="s-amount" class="mono" type="text" required placeholder="10.0" />
-            </div>
-            <div class="field">
-              <label for="s-fee">Fee (COIN)</label>
-              <input id="s-fee" class="mono" type="text" value="0.001" required />
-            </div>
+          <div class="status-line" style="color:var(--text-tertiary);font-size:11.5px;">
+            <span>Fingerprint</span>
+            <span class="mono" id="sb-fpr">—</span>
           </div>
-          <div class="field">
-            <label for="s-memo">Optional OP_RETURN Memo</label>
-            <input id="s-memo" type="text" placeholder="On-chain message (optional)" />
-          </div>
-          <label style="display:flex;align-items:center;gap:8px;font-size:0.84rem;color:var(--soft);cursor:pointer;">
-            <input id="s-rbf" type="checkbox" checked style="accent-color:var(--accent);" />
-            Enable BIP125 Replace-By-Fee (RBF)
-          </label>
-          <div id="send-msg" style="font-size:0.84rem;"></div>
-          <button type="submit" class="btn btn-primary" style="padding:11px;">Sign &amp; Broadcast to Network</button>
-        </form>
-      </div>
-    </section>
-
-    <!-- Standalone LedgerHQ BIP-388 Accounts, PSBTv0/v2 & Hardware Wallet Workshop -->
-    <section class="card">
-      <h2>
-        <span>🛡 Standalone LedgerHQ Wallet (BIP-388 · PSBTv0/v2 · Hardware Signer)</span>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <span class="badge" id="standalone-fpr">FPR: —</span>
-          <button type="button" class="btn" id="btn-st-init" style="padding:6px 10px;font-size:0.78rem;">Init BIP39 Vault</button>
-          <button type="button" class="btn" id="btn-st-sync" style="padding:6px 10px;font-size:0.78rem;">⟳ Sync Accounts (Gap 20)</button>
-          <button type="button" class="btn" id="btn-st-ledger-info" style="padding:6px 10px;font-size:0.78rem;">Check Ledger Device</button>
         </div>
-      </h2>
-
-      <div id="st-seed-box" class="seed-box" hidden>
-        <strong style="font-size:0.84rem;color:var(--accent-hi);">Standalone BIP-39 Seed Phrase</strong>
-        <div class="seed-words" id="st-seed-words"></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+          <button class="btn btn-sm" onclick="toggleTheme()" id="theme-btn">Light</button>
+          <button class="btn btn-sm" onclick="openDataDir()">Vault Dir</button>
+        </div>
       </div>
+    </aside>
 
-      <div class="grid-2">
+    <!-- Main Content Island -->
+    <section class="island">
+      <header class="main-header">
         <div>
-          <form id="st-new-acct-form" style="display:grid;grid-template-columns:1fr 145px 72px auto;gap:8px;align-items:end;margin-bottom:10px;">
-            <div class="field">
-              <label for="st-acct-name">HD Account Name</label>
-              <input id="st-acct-name" type="text" required placeholder="e.g. main-segwit" />
-            </div>
-            <div class="field">
-              <label for="st-acct-scheme">BIP Scheme</label>
-              <select id="st-acct-scheme">
-                <option value="segwit">BIP84 SegWit</option>
-                <option value="taproot">BIP86 Taproot</option>
-                <option value="nested-segwit">BIP49 Nested</option>
-                <option value="legacy">BIP44 Legacy</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="st-acct-idx">Idx</label>
-              <input id="st-acct-idx" type="number" min="0" value="0" />
-            </div>
-            <button type="submit" class="btn btn-primary" style="height:40px;">+ Account</button>
-          </form>
+          <h1 class="page-title" id="hdr-title">Overview</h1>
+          <div class="page-sub" id="hdr-sub">LedgerHQ BIP-388 Wallet Policy, PSBT v0/v2 &amp; Node Studio</div>
+        </div>
+        <div class="header-actions">
+          <span class="pill pill-brand" id="hdr-network">Mainnet</span>
+          <span class="pill" id="hdr-mempool">0 mempool</span>
+          <button class="btn btn-sm" onclick="syncAll()" id="btn-sync">Sync Network</button>
+          <button class="btn btn-primary btn-sm" onclick="setView('psbt')">New PSBT</button>
+        </div>
+      </header>
 
-          <details style="margin-bottom:10px;">
-            <summary style="cursor:pointer;font-size:0.82rem;color:var(--soft);font-weight:600;">Import Watch-Only xpub or Connect Ledger Hardware Wallet</summary>
-            <form id="st-xpub-form" style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
-              <input id="st-xpub-name" type="text" required placeholder="Watch-only account name" style="background:#060a13;border:1px solid var(--border-strong);border-radius:8px;color:var(--text);padding:8px 10px;font-size:0.82rem;" />
-              <input id="st-xpub-val" class="mono" type="text" required placeholder="[fingerprint/84'/0'/0']xpub... or raw xpub" style="background:#060a13;border:1px solid var(--border-strong);border-radius:8px;color:var(--text);padding:8px 10px;font-size:0.82rem;" />
-              <div style="display:flex;gap:8px;">
-                <select id="st-xpub-scheme" style="background:#060a13;border:1px solid var(--border-strong);border-radius:8px;color:var(--text);padding:8px 10px;font-size:0.82rem;">
-                  <option value="segwit">BIP84 SegWit</option>
-                  <option value="taproot">BIP86 Taproot</option>
-                  <option value="nested-segwit">BIP49 Nested</option>
-                  <option value="legacy">BIP44 Legacy</option>
-                </select>
-                <button type="submit" class="btn">Import Watch-Only</button>
-                <button type="button" class="btn" id="btn-st-ledger-import">Import from Speculos/Ledger</button>
-              </div>
-            </form>
-          </details>
-
-          <div class="wallet-list" id="st-account-list"></div>
+      <div class="main-scroll">
+        <!-- Locked Vault Banner -->
+        <div class="banner-lock" id="lock-banner" hidden>
+          <div>
+            <strong>Encrypted Vault Locked</strong>
+            <div style="font-size:12px;color:var(--text-secondary);">Enter your ChaCha20-Poly1305 passphrase to unlock signing and account derivation.</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input type="password" id="unlock-pass" placeholder="Vault passphrase" style="width:210px;" />
+            <button class="btn btn-primary btn-sm" onclick="unlockVault()">Unlock</button>
+          </div>
         </div>
 
-        <div style="display:flex;flex-direction:column;gap:10px;">
-          <form id="st-psbt-create-form" style="display:flex;flex-direction:column;gap:8px;">
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-              <div class="field">
-                <label for="psbt-acct">PSBT Account</label>
-                <select id="psbt-acct"></select>
-              </div>
-              <div class="field">
-                <label for="psbt-strat">Ledger Coin Selection</label>
-                <select id="psbt-strat">
-                  <option value="bnb">CoinSelect (BnB)</option>
-                  <option value="deep-first">DeepFirst</option>
-                  <option value="merge">Merge</option>
-                </select>
-              </div>
+        <!-- VIEW 1: OVERVIEW -->
+        <div class="view" id="view-overview">
+          <div class="kpi-grid">
+            <div class="kpi">
+              <div class="kpi-k">Total Standalone Balance</div>
+              <div class="kpi-v mono" id="kpi-standalone-bal">0.00000000</div>
+              <div class="kpi-s" id="kpi-standalone-accts">0 LedgerHQ accounts</div>
             </div>
-            <div class="field">
-              <label for="psbt-to">Recipient Address</label>
-              <input id="psbt-to" class="mono" type="text" required placeholder="coin1q... / coin1p... / C... / P..." />
+            <div class="kpi">
+              <div class="kpi-k">Local Wallet Balance</div>
+              <div class="kpi-v mono" id="kpi-local-bal">0.00000000</div>
+              <div class="kpi-s" id="kpi-local-cnt">0 local addresses</div>
             </div>
-            <div style="display:grid;grid-template-columns:1fr 110px;gap:8px;">
-              <div class="field">
-                <label for="psbt-amt">Amount (COIN)</label>
-                <input id="psbt-amt" class="mono" type="text" required placeholder="1.0" />
-              </div>
-              <div class="field">
-                <label for="psbt-rate">sat/vB</label>
-                <input id="psbt-rate" class="mono" type="number" min="1" value="2" />
-              </div>
+            <div class="kpi">
+              <div class="kpi-k">Chain Height</div>
+              <div class="kpi-v mono" id="kpi-height">#0</div>
+              <div class="kpi-s" id="kpi-diff">Difficulty 1.00x</div>
             </div>
-            <button type="submit" class="btn btn-primary">1. Build Unsigned PSBT</button>
-          </form>
+            <div class="kpi">
+              <div class="kpi-k">CPU Miner</div>
+              <div class="kpi-v mono" id="kpi-hashrate">Idle</div>
+              <div class="kpi-s" id="kpi-blocks">0 blocks mined</div>
+            </div>
+          </div>
 
-          <div class="field">
-            <label for="psbt-b64">PSBT Payload (BIP-174 Base64 / BIP-370 PSBTv2)</label>
-            <textarea id="psbt-b64" class="mono" rows="4" style="width:100%;background:#060a13;border:1px solid var(--border-strong);border-radius:9px;color:var(--text);padding:9px;font-size:0.76rem;resize:vertical;"></textarea>
+          <div class="grid-2" style="margin-top:14px;">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">BIP-39 Master Seed Vault</h2>
+                  <p class="card-desc">Initialize or restore a 12/24-word BIP-39 seed for LedgerHQ BIP-388 accounts.</p>
+                </div>
+                <span class="pill" id="ov-hd-pill">Not Initialized</span>
+              </div>
+              <div class="form-grid">
+                <div class="form-row">
+                  <label>Word Count</label>
+                  <select id="ov-words">
+                    <option value="12">12 words (128-bit)</option>
+                    <option value="24">24 words (256-bit)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>Restore Existing Mnemonic (optional)</label>
+                  <input id="ov-mnemonic" placeholder="Leave blank to generate fresh..." />
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-primary" onclick="initStandaloneVault()">Initialize / Restore Vault</button>
+                <button class="btn" onclick="syncStandalone()">Sync All Accounts</button>
+              </div>
+              <div class="code-out" id="ov-mnemonic-out" hidden></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">Vault Encryption (ChaCha20-Poly1305)</h2>
+                  <p class="card-desc">Encrypt both standalone &amp; local wallet files at rest with PBKDF2-HMAC-SHA256.</p>
+                </div>
+                <span class="pill" id="ov-enc-pill">Unencrypted</span>
+              </div>
+              <div class="form-row">
+                <label>New Passphrase (min 8 characters)</label>
+                <input type="password" id="enc-pass" placeholder="Enter strong passphrase..." />
+              </div>
+              <div style="display:flex;gap:8px;">
+                <button class="btn" onclick="encryptVault()">Encrypt Vault at Rest</button>
+                <button class="btn" onclick="loadNetworkSpec()">Export Ledger Live Spec</button>
+              </div>
+              <div class="code-out" id="spec-out" hidden></div>
+            </div>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button type="button" class="btn" id="btn-psbt-sign">2. Sign (Software Ledger APDU)</button>
-            <button type="button" class="btn" id="btn-psbt-sign-hw">2b. Sign (Speculos/Ledger)</button>
-            <button type="button" class="btn btn-green" id="btn-psbt-finalize">3. Finalize &amp; Broadcast</button>
+        </div>
+
+        <!-- VIEW 2: LEDGER ACCOUNTS -->
+        <div class="view" id="view-accounts" hidden>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">Create BIP-388 HD Account</h2>
+                <span class="pill pill-brand">BIP-44 / 49 / 84 / 86</span>
+              </div>
+              <div class="form-grid">
+                <div class="form-row">
+                  <label>Account Name</label>
+                  <input id="acc-name" placeholder="e.g. main-segwit" />
+                </div>
+                <div class="form-row">
+                  <label>Address Scheme</label>
+                  <select id="acc-scheme">
+                    <option value="segwit">Native SegWit (BIP-84 · coin1q)</option>
+                    <option value="taproot">Taproot (BIP-86 · coin1p)</option>
+                    <option value="nested">Nested SegWit (BIP-49 · P2SH)</option>
+                    <option value="legacy">Legacy (BIP-44 · P2PKH)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>Account Index</label>
+                  <input id="acc-index" type="number" min="0" value="0" />
+                </div>
+                <div class="form-row" style="justify-content:flex-end;">
+                  <button class="btn btn-primary" onclick="createStandaloneAccount()">Create Account</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">Import Watch-Only xpub</h2>
+                <span class="pill">Zero Private Keys</span>
+              </div>
+              <div class="form-grid">
+                <div class="form-row">
+                  <label>Account Name</label>
+                  <input id="xpub-name" placeholder="e.g. cold-vault" />
+                </div>
+                <div class="form-row">
+                  <label>Scheme</label>
+                  <select id="xpub-scheme">
+                    <option value="segwit">Native SegWit</option>
+                    <option value="taproot">Taproot</option>
+                    <option value="nested">Nested SegWit</option>
+                    <option value="legacy">Legacy</option>
+                  </select>
+                </div>
+                <div class="form-row full">
+                  <label>Extended Public Key (xpub / tpub)</label>
+                  <input id="xpub-val" class="mono" placeholder="xpub6..." />
+                </div>
+              </div>
+              <div>
+                <button class="btn" onclick="importXpubAccount()">Import Watch-Only Account</button>
+              </div>
+            </div>
           </div>
-          <div id="psbt-msg" class="mono" style="font-size:0.78rem;color:var(--soft);word-break:break-all;"></div>
+
+          <div class="card" style="margin-top:14px;">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">Standalone LedgerHQ Accounts</h2>
+                <p class="card-desc">BIP-388 Wallet Policies with paranoid address verification &amp; UTXO cache.</p>
+              </div>
+              <button class="btn btn-sm" onclick="syncStandalone()">Sync UTXOs (Gap Limit)</button>
+            </div>
+            <div class="list" id="standalone-accounts-list"></div>
+          </div>
+        </div>
+
+        <!-- VIEW 3: PSBT v0/v2 WORKBENCH -->
+        <div class="view" id="view-psbt" hidden>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">1. Create PSBT (LedgerHQ CoinSelect)</h2>
+                <span class="pill pill-brand">BIP-174 &amp; BIP-370</span>
+              </div>
+              <div class="form-grid">
+                <div class="form-row">
+                  <label>Source Account</label>
+                  <select id="psbt-account"></select>
+                </div>
+                <div class="form-row">
+                  <label>Coin Selection Strategy</label>
+                  <select id="psbt-strategy">
+                    <option value="bnb">Branch &amp; Bound (BnB · Changeless Optimal)</option>
+                    <option value="deep-first">DeepFirst (Lowest Fee / Largest First)</option>
+                    <option value="merge">Merge (Consolidate Small UTXOs)</option>
+                  </select>
+                </div>
+                <div class="form-row full">
+                  <label>Recipient Address</label>
+                  <input id="psbt-to" class="mono" placeholder="coin1q... / coin1p... / C..." />
+                </div>
+                <div class="form-row">
+                  <label>Amount (COIN)</label>
+                  <input id="psbt-amount" class="mono" placeholder="1.0" />
+                </div>
+                <div class="form-row">
+                  <label>Fee Rate (sat/vB)</label>
+                  <input id="psbt-feerate" type="number" min="1" value="2" />
+                </div>
+                <div class="form-row full">
+                  <label>OP_RETURN Memo (optional)</label>
+                  <input id="psbt-memo" placeholder="Optional on-chain note" />
+                </div>
+              </div>
+              <div style="display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                  <input type="checkbox" id="psbt-rbf" checked style="width:auto;" /> Enable BIP-125 RBF
+                </label>
+                <button class="btn btn-primary" onclick="createPsbt()">Build PSBT</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">2. Sign, Combine &amp; Finalize</h2>
+                <span class="pill">Air-Gapped &amp; Hardware Ready</span>
+              </div>
+              <div class="form-row">
+                <label>Active PSBT (Base64)</label>
+                <textarea id="psbt-box" placeholder="Paste or build a PSBT (v0 or v2 base64)..."></textarea>
+              </div>
+              <div class="form-grid">
+                <div class="form-row">
+                  <label>Signing Account</label>
+                  <select id="psbt-sign-account"></select>
+                </div>
+                <div class="form-row">
+                  <label>Hardware Transport (optional)</label>
+                  <input id="psbt-ledger-target" class="mono" placeholder="Leave blank for software, or hid / speculos" />
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-primary" onclick="signPsbt()">Sign PSBT</button>
+                <button class="btn" onclick="finalizePsbt(false)">Finalize Only</button>
+                <button class="btn btn-primary" onclick="finalizePsbt(true)">Finalize &amp; Broadcast</button>
+              </div>
+              <div class="code-out" id="psbt-result" hidden></div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-top:14px;">
+            <div class="card-head">
+              <h2 class="card-title">3. Combine Multi-Party PSBTs (BIP-388 Multisig)</h2>
+              <span class="pill">One Base64 PSBT per line</span>
+            </div>
+            <textarea id="psbt-combine-input" placeholder="Paste 2 or more partially signed PSBTs (one per line)..."></textarea>
+            <div>
+              <button class="btn" onclick="combinePsbts()">Combine PSBTs into Active Workbench</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- VIEW 4: HARDWARE VAULT -->
+        <div class="view" id="view-hardware" hidden>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">Ledger Hardware Device Probe</h2>
+                  <p class="card-desc">Connect a physical Ledger Nano S / X / S Plus / Stax / Flex (USB HID) or Speculos emulator.</p>
+                </div>
+                <span class="pill pill-brand">APDU v2.2</span>
+              </div>
+              <div class="form-row">
+                <label>Transport Target</label>
+                <input id="hw-target" class="mono" value="speculos" placeholder="hid, speculos, or speculos:127.0.0.1:9999" />
+              </div>
+              <div>
+                <button class="btn btn-primary" onclick="probeLedger()">Probe Ledger Device</button>
+              </div>
+              <div class="code-out" id="hw-info-out">Click "Probe Ledger Device" to inspect app version &amp; master fingerprint.</div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">Import Hardware Account</h2>
+                  <p class="card-desc">Fetch xpub from Ledger device and optionally register its BIP-388 WalletPolicy HMAC.</p>
+                </div>
+              </div>
+              <div class="form-grid">
+                <div class="form-row">
+                  <label>Account Name</label>
+                  <input id="hw-acc-name" placeholder="e.g. ledger-nano-segwit" />
+                </div>
+                <div class="form-row">
+                  <label>Scheme</label>
+                  <select id="hw-acc-scheme">
+                    <option value="segwit">Native SegWit (BIP-84)</option>
+                    <option value="taproot">Taproot (BIP-86)</option>
+                    <option value="nested">Nested SegWit (BIP-49)</option>
+                    <option value="legacy">Legacy (BIP-44)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>Account Index</label>
+                  <input id="hw-acc-index" type="number" min="0" value="0" />
+                </div>
+                <div class="form-row" style="justify-content:center;">
+                  <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-top:16px;">
+                    <input type="checkbox" id="hw-register" checked style="width:auto;" /> Register BIP-388 Policy HMAC
+                  </label>
+                </div>
+              </div>
+              <div>
+                <button class="btn btn-primary" onclick="importLedgerAccount()">Import from Ledger</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- VIEW 5: QUICK SEND & LOCAL WALLETS -->
+        <div class="view" id="view-wallets" hidden>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">Quick Send (Local Wallet)</h2>
+                <span class="pill">Instant Sign &amp; Broadcast</span>
+              </div>
+              <div class="form-grid">
+                <div class="form-row full">
+                  <label>From Address</label>
+                  <select id="send-from"></select>
+                </div>
+                <div class="form-row full">
+                  <label>To Address</label>
+                  <input id="send-to" class="mono" placeholder="coin1q... / coin1p... / C..." />
+                </div>
+                <div class="form-row">
+                  <label>Amount (COIN)</label>
+                  <input id="send-amount" class="mono" placeholder="1.0" />
+                </div>
+                <div class="form-row">
+                  <label>Fee (COIN)</label>
+                  <input id="send-fee" class="mono" value="0.001" />
+                </div>
+                <div class="form-row full">
+                  <label>OP_RETURN Memo (optional)</label>
+                  <input id="send-memo" placeholder="Optional memo" />
+                </div>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                  <input type="checkbox" id="send-rbf" checked style="width:auto;" /> Signal RBF
+                </label>
+                <button class="btn btn-primary" onclick="sendLocalTx()">Sign &amp; Broadcast</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">Generate or Import Local Address</h2>
+              </div>
+              <div class="form-grid">
+                <div class="form-row">
+                  <label>Label</label>
+                  <input id="lw-name" placeholder="e.g. mining-payout" />
+                </div>
+                <div class="form-row">
+                  <label>Type</label>
+                  <select id="lw-type">
+                    <option value="segwit">Native SegWit</option>
+                    <option value="taproot">Taproot</option>
+                    <option value="legacy">Legacy</option>
+                  </select>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-primary" onclick="newLocalWallet()">New Address</button>
+                <button class="btn" onclick="initLocalHd()">Init Local HD Seed</button>
+              </div>
+              <div class="form-row" style="margin-top:6px;">
+                <label>Import Private Key (64-char hex)</label>
+                <div style="display:flex;gap:8px;">
+                  <input id="lw-import-hex" class="mono" placeholder="Hex private key..." />
+                  <button class="btn btn-sm" onclick="importLocalKey()">Import</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-top:14px;">
+            <div class="card-head">
+              <h2 class="card-title">Local Wallet Addresses</h2>
+            </div>
+            <div class="list" id="local-wallets-list"></div>
+          </div>
+        </div>
+
+        <!-- VIEW 6: CPU MINER -->
+        <div class="view" id="view-miner" hidden>
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">Built-in Multi-Threaded CPU Miner</h2>
+                <p class="card-desc">Mine Proof-of-Work blocks directly to any of your wallet addresses.</p>
+              </div>
+              <span class="pill" id="miner-status-pill">Idle</span>
+            </div>
+            <div class="form-grid">
+              <div class="form-row">
+                <label>Payout Address</label>
+                <input id="miner-to" class="mono" placeholder="coin1q... (auto-filled from your wallet)" />
+              </div>
+              <div class="form-row">
+                <label>CPU Threads</label>
+                <input id="miner-threads" type="number" min="1" max="64" value="4" />
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="btn btn-primary" id="btn-miner-start" onclick="startMiner()">Start Mining</button>
+              <button class="btn btn-danger" id="btn-miner-stop" onclick="stopMiner()" disabled>Stop Mining</button>
+            </div>
+            <div class="log-box" id="miner-logs"></div>
+          </div>
         </div>
       </div>
     </section>
-  </main>
+  </div>
 
-  <div class="toast" id="toast" role="status"></div>
+  <div class="toast-wrap" id="toasts"></div>
 
   <script>
-    // Extract 256-bit per-session auth token from URL and immediately strip it from the address bar.
-    const params = new URLSearchParams(location.search);
-    const urlToken = params.get('token');
-    if (urlToken) {
-      sessionStorage.setItem('the_coin_studio_token', urlToken);
-      history.replaceState({}, document.title, '/');
+    const params = new URLSearchParams(window.location.search);
+    const TOKEN = params.get('token') || sessionStorage.getItem('coin_studio_token') || '';
+    if (TOKEN) {
+      sessionStorage.setItem('coin_studio_token', TOKEN);
+      if (params.has('token')) {
+        history.replaceState({}, document.title, window.location.pathname);
+      }
     }
-    const AUTH_TOKEN = sessionStorage.getItem('the_coin_studio_token') || '';
+
+    const VIEW_META = {
+      overview: ['Overview', 'LedgerHQ BIP-388 Wallet Policy, PSBT v0/v2 & Node Studio'],
+      accounts: ['Ledger Accounts', 'BIP-44 / 49 / 84 / 86 HD accounts & watch-only xpubs'],
+      psbt: ['PSBT v0/v2 Workbench', 'CoinSelect (BnB / DeepFirst / Merge), APDU signing & multi-party combine'],
+      hardware: ['Hardware Vault', 'Physical Ledger USB HID & Speculos emulator integration'],
+      wallets: ['Quick Send & Keys', 'Local key vault, instant send & address management'],
+      miner: ['CPU Miner', 'Multi-threaded Proof-of-Work block mining & live telemetry']
+    };
+
+    let state = null;
+
+    function initTheme() {
+      const saved = localStorage.getItem('coin_studio_theme');
+      const prefersLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+      const theme = saved || (prefersLight ? 'light' : 'dark');
+      document.documentElement.setAttribute('data-theme', theme);
+      document.getElementById('theme-btn').textContent = theme === 'dark' ? 'Light' : 'Dark';
+    }
+    function toggleTheme() {
+      const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+      const next = cur === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      localStorage.setItem('coin_studio_theme', next);
+      document.getElementById('theme-btn').textContent = next === 'dark' ? 'Light' : 'Dark';
+    }
+
+    function setView(name) {
+      document.querySelectorAll('.view').forEach(el => el.hidden = (el.id !== 'view-' + name));
+      document.querySelectorAll('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.view === name));
+      const [t, s] = VIEW_META[name] || ['Studio', ''];
+      document.getElementById('hdr-title').textContent = t;
+      document.getElementById('hdr-sub').textContent = s;
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+      const map = { '1': 'overview', '2': 'accounts', '3': 'psbt', '4': 'hardware', '5': 'wallets', '6': 'miner' };
+      if (map[e.key]) setView(map[e.key]);
+    });
+
+    function toast(msg, kind = '') {
+      const wrap = document.getElementById('toasts');
+      const el = document.createElement('div');
+      el.className = 'toast ' + kind;
+      el.textContent = msg;
+      wrap.appendChild(el);
+      setTimeout(() => el.remove(), 4200);
+    }
 
     function esc(s) {
-      return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-    }
-
-    let toastT;
-    function toast(msg) {
-      const el = document.getElementById('toast');
-      el.textContent = msg; el.classList.add('show');
-      clearTimeout(toastT);
-      toastT = setTimeout(() => el.classList.remove('show'), 2600);
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     }
 
     async function api(path, method = 'GET', body = null) {
-      const opts = {
-        method,
-        headers: { 'Authorization': 'Bearer ' + AUTH_TOKEN },
-      };
+      const opts = { method, headers: { 'Authorization': 'Bearer ' + TOKEN } };
       if (body !== null) {
         opts.headers['Content-Type'] = 'application/json';
         opts.body = JSON.stringify(body);
       }
       const res = await fetch(path, opts);
-      return await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      return data;
     }
 
-    document.getElementById('miner-threads').addEventListener('input', (e) => {
-      document.getElementById('threads-val').textContent = e.target.value;
-    });
+    function fmtHashrate(hps) {
+      if (!hps) return 'Idle';
+      if (hps >= 1e6) return (hps / 1e6).toFixed(2) + ' MH/s';
+      if (hps >= 1e3) return (hps / 1e3).toFixed(1) + ' kH/s';
+      return hps + ' H/s';
+    }
 
-    document.getElementById('btn-sync').addEventListener('click', async () => {
-      toast('Syncing with Mainnet seed…');
-      const d = await api('/api/sync', 'POST');
-      toast(d.error ? 'Sync error: ' + d.error : d.message);
-      await refresh();
-    });
+    function copyText(text) {
+      navigator.clipboard?.writeText(text).then(() => toast('Copied to clipboard', 'ok'));
+    }
 
-    document.getElementById('btn-unlock').addEventListener('click', async () => {
-      const passphrase = document.getElementById('unlock-pass').value;
-      const d = await api('/api/wallets/unlock', 'POST', { passphrase });
-      if (d.error) return toast(d.error);
-      document.getElementById('unlock-pass').value = '';
-      toast('Vault unlocked!');
-      await refresh();
-    });
+    async function refresh() {
+      try {
+        state = await api('/api/state');
+        render();
+      } catch (e) {
+        document.getElementById('sb-dot').className = 'dot err';
+        document.getElementById('sb-mode').textContent = 'Disconnected';
+      }
+    }
 
-    document.getElementById('btn-toggle-enc').addEventListener('click', () => {
-      const f = document.getElementById('encrypt-form');
-      f.hidden = !f.hidden;
-    });
+    function render() {
+      if (!state) return;
+      document.getElementById('sb-net-tag').textContent = 'LedgerHQ Wallet · ' + state.network;
+      document.getElementById('hdr-network').textContent = state.network;
+      document.getElementById('hdr-mempool').textContent = (state.mempool_count || 0) + ' mempool';
+      document.getElementById('sb-height').textContent = '#' + (state.height ?? 0);
+      document.getElementById('kpi-height').textContent = '#' + (state.height ?? 0);
+      document.getElementById('kpi-diff').textContent = 'Difficulty ' + Number(state.difficulty || 1).toFixed(2) + 'x';
+      document.getElementById('sb-mode').textContent = state.offline ? 'Air-Gapped' : (state.explorer_url ? 'Explorer API' : 'P2P / Local');
+      document.getElementById('sb-dot').className = 'dot ' + (state.offline ? 'warn' : 'ok');
 
-    document.getElementById('encrypt-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const passphrase = document.getElementById('enc-pass').value;
-      const d = await api('/api/wallets/encrypt', 'POST', { passphrase });
-      if (d.error) return toast(d.error);
-      document.getElementById('enc-pass').value = '';
-      document.getElementById('encrypt-form').hidden = true;
-      toast('Wallet encrypted with ChaCha20-Poly1305!');
-      await refresh();
-    });
+      const locked = state.wallet_encrypted && !state.wallet_unlocked;
+      document.getElementById('lock-banner').hidden = !locked;
+      document.getElementById('sb-vault-state').textContent = state.wallet_encrypted ? (state.wallet_unlocked ? 'Unlocked' : 'Locked') : 'Plaintext';
+      document.getElementById('ov-enc-pill').textContent = state.wallet_encrypted ? 'Encrypted' : 'Unencrypted';
+      document.getElementById('ov-enc-pill').className = 'pill ' + (state.wallet_encrypted ? 'pill-ok' : 'pill-warn');
 
-    document.getElementById('btn-hd-seed').addEventListener('click', async () => {
-      const box = document.getElementById('seed-box');
-      if (!box.hidden) { box.hidden = true; return; }
-      const d = await api('/api/wallets/init-hd', 'POST');
-      if (d.error) return toast(d.error);
-      document.getElementById('seed-words').textContent = d.mnemonic;
-      box.hidden = false;
-    });
+      const st = state.standalone || { hd_initialized: false, accounts: [] };
+      document.getElementById('sb-fpr').textContent = st.master_fingerprint || '—';
+      document.getElementById('ov-hd-pill').textContent = st.hd_initialized ? ('Active · ' + (st.master_fingerprint || '')) : 'Not Initialized';
+      document.getElementById('ov-hd-pill').className = 'pill ' + (st.hd_initialized ? 'pill-ok' : '');
 
-    document.getElementById('btn-copy-seed').addEventListener('click', async () => {
-      await navigator.clipboard.writeText(document.getElementById('seed-words').textContent);
-      toast('Copied 12-word recovery phrase');
-    });
+      const stTotal = (st.accounts || []).reduce((acc, a) => acc + (Number(a.balance?.confirmed_units || 0) / 1e8), 0);
+      document.getElementById('kpi-standalone-bal').textContent = stTotal.toFixed(8);
+      document.getElementById('kpi-standalone-accts').textContent = (st.accounts || []).length + ' LedgerHQ accounts';
 
-    document.getElementById('create-wallet-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const name = document.getElementById('w-name').value.trim();
-      const type = document.getElementById('w-type').value;
-      const d = await api('/api/wallets/new', 'POST', { name: name || null, type });
-      if (d.error) return toast(d.error);
-      document.getElementById('w-name').value = '';
-      toast('Created wallet: ' + (d.label || d.address.slice(0, 14)));
-      await refresh();
-    });
+      const lw = state.wallets || [];
+      const lwTotal = lw.reduce((acc, w) => acc + (Number(w.total_units ?? 0) / 1e8), 0);
+      document.getElementById('kpi-local-bal').textContent = lwTotal.toFixed(8);
+      document.getElementById('kpi-local-cnt').textContent = lw.length + ' local addresses';
 
-    document.getElementById('import-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const d = await api('/api/wallets/import', 'POST', {
-        private_key_hex: document.getElementById('imp-key').value.trim(),
-        name: document.getElementById('imp-name').value.trim() || null,
-        type: document.getElementById('imp-type').value,
-      });
-      if (d.error) return toast(d.error);
-      document.getElementById('imp-key').value = '';
-      document.getElementById('imp-name').value = '';
-      toast('Imported key -> ' + d.address.slice(0, 16) + '…');
-      await refresh();
-    });
+      // Miner
+      const m = state.miner || {};
+      document.getElementById('kpi-hashrate').textContent = m.running ? fmtHashrate(m.hashrate_hps) : 'Idle';
+      document.getElementById('kpi-blocks').textContent = (m.blocks_found || 0) + ' blocks mined';
+      document.getElementById('miner-status-pill').textContent = m.running ? ('Mining · ' + fmtHashrate(m.hashrate_hps)) : 'Idle';
+      document.getElementById('miner-status-pill').className = 'pill ' + (m.running ? 'pill-ok' : '');
+      document.getElementById('btn-miner-start').disabled = !!m.running;
+      document.getElementById('btn-miner-stop').disabled = !m.running;
+      const logBox = document.getElementById('miner-logs');
+      logBox.innerHTML = (m.logs || []).map(l => '<div>' + esc(l) + '</div>').join('') || '<div style="color:var(--text-tertiary)">No miner activity yet.</div>';
 
-    document.getElementById('send-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const msg = document.getElementById('send-msg');
-      msg.textContent = 'Signing & broadcasting…';
-      const d = await api('/api/send', 'POST', {
-        from: document.getElementById('s-from').value,
-        to: document.getElementById('s-to').value.trim(),
-        amount: document.getElementById('s-amount').value.trim(),
-        fee: document.getElementById('s-fee').value.trim(),
-        rbf: document.getElementById('s-rbf').checked,
-        memo: document.getElementById('s-memo').value.trim() || null,
-      });
-      if (d.error) {
-        msg.style.color = '#fca5a5';
-        msg.textContent = 'Error: ' + d.error;
+      // Populate account selects
+      const acctOpts = (st.accounts || []).map(a => `<option value="${esc(a.name)}">${esc(a.name)} (${esc(a.scheme)} · ${esc(a.balance?.spendable_formatted || '0.00000000 COIN')})</option>`).join('');
+      for (const id of ['psbt-account', 'psbt-sign-account']) {
+        const sel = document.getElementById(id);
+        const prev = sel.value;
+        sel.innerHTML = acctOpts || '<option value="">No accounts yet</option>';
+        if (prev) sel.value = prev;
+      }
+
+      const lwSel = document.getElementById('send-from');
+      const prevFrom = lwSel.value;
+      lwSel.innerHTML = lw.map(w => `<option value="${esc(w.address)}">${esc(w.label || 'Wallet')} — ${esc(w.address.slice(0, 18))}… (${esc(w.spendable_formatted || w.total_formatted || '0')})</option>`).join('') || '<option value="">No local wallets</option>';
+      if (prevFrom) lwSel.value = prevFrom;
+
+      const minerTo = document.getElementById('miner-to');
+      if (!minerTo.value) {
+        const firstAddr = (st.accounts?.[0]?.receive_address) || (lw?.[0]?.address) || '';
+        if (firstAddr) minerTo.value = firstAddr;
+      }
+
+      // Render standalone accounts list
+      const stList = document.getElementById('standalone-accounts-list');
+      if (!st.accounts || st.accounts.length === 0) {
+        stList.innerHTML = '<div style="color:var(--text-tertiary);font-size:13px;">No LedgerHQ accounts yet. Initialize a master seed on Overview or import a hardware/xpub account above.</div>';
       } else {
-        msg.style.color = '#86efac';
-        msg.textContent = `Broadcast! TXID ${d.txid.slice(0, 18)}… (${d.vsize} vB, peer: ${d.peer_ack || 'local'})`;
-        document.getElementById('s-amount').value = '';
-        document.getElementById('s-memo').value = '';
-        toast('Signed transaction broadcast!');
-        await refresh();
+        stList.innerHTML = st.accounts.map(a => `
+          <div class="row-card">
+            <div class="row-top">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <strong>${esc(a.name)}</strong>
+                <span class="pill pill-brand">${esc(a.scheme)}</span>
+                <span class="pill">${esc(a.keystore || 'HD')}</span>
+                ${a.fingerprint ? `<span class="pill mono">${esc(a.fingerprint)}</span>` : ''}
+              </div>
+              <div style="text-align:right;">
+                <div class="mono" style="font-weight:700;">${esc(a.balance?.confirmed_formatted || '0.00000000 COIN')}</div>
+                <div style="font-size:11px;color:var(--text-tertiary);">Spendable: ${esc(a.balance?.spendable_formatted || '0.00000000 COIN')}</div>
+              </div>
+            </div>
+            ${a.receive_address ? `<div class="addr-box"><span>${esc(a.receive_address)}</span><button class="btn btn-sm" onclick="copyText('${esc(a.receive_address)}')">Copy</button></div>` : ''}
+            <div style="font-size:11.5px;color:var(--text-tertiary);" class="mono">Policy: ${esc(a.policy_template || a.descriptor || '—')}</div>
+          </div>
+        `).join('');
+      }
+
+      // Render local wallets list
+      const lwList = document.getElementById('local-wallets-list');
+      if (!lw.length) {
+        lwList.innerHTML = '<div style="color:var(--text-tertiary);font-size:13px;">No local addresses yet.</div>';
+      } else {
+        lwList.innerHTML = lw.map(w => `
+          <div class="row-card">
+            <div class="row-top">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <strong>${esc(w.label || 'Wallet')}</strong>
+                <span class="pill">${esc(w.address_type || 'SegWit')}</span>
+              </div>
+              <div style="text-align:right;">
+                <div class="mono" style="font-weight:700;">${esc(w.total_formatted || '0.00000000 COIN')}</div>
+                <div style="font-size:11px;color:var(--text-tertiary);">Spendable: ${esc(w.spendable_formatted || '0.00000000 COIN')}</div>
+              </div>
+            </div>
+            <div class="addr-box"><span>${esc(w.address)}</span><button class="btn btn-sm" onclick="copyText('${esc(w.address)}')">Copy</button></div>
+          </div>
+        `).join('');
+      }
+    }
+
+    async function syncAll() {
+      try {
+        await api('/api/sync', 'POST', {});
+        toast('Network synced', 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function syncStandalone() {
+      try {
+        const res = await api('/api/standalone/sync', 'POST', { gap: 20 });
+        toast('Synced LedgerHQ accounts (' + (res.synced?.length || 0) + ')', 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function initStandaloneVault() {
+      try {
+        const words = Number(document.getElementById('ov-words').value);
+        const m = document.getElementById('ov-mnemonic').value.trim();
+        const res = await api('/api/standalone/init', 'POST', { words, mnemonic: m || null });
+        const out = document.getElementById('ov-mnemonic-out');
+        out.hidden = false;
+        out.textContent = 'Master Fingerprint: ' + (res.fingerprint || '-') + '\nBIP-39 Mnemonic (BACK UP OFFLINE):\n' + (res.mnemonic || '');
+        toast('Standalone BIP-39 vault ready', 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function createStandaloneAccount() {
+      try {
+        const name = document.getElementById('acc-name').value.trim();
+        const scheme = document.getElementById('acc-scheme').value;
+        const index = Number(document.getElementById('acc-index').value || 0);
+        if (!name) return toast('Enter an account name', 'err');
+        await api('/api/standalone/account/new', 'POST', { name, scheme, index });
+        document.getElementById('acc-name').value = '';
+        toast('Created BIP-388 account ' + name, 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function importXpubAccount() {
+      try {
+        const name = document.getElementById('xpub-name').value.trim();
+        const xpub = document.getElementById('xpub-val').value.trim();
+        const scheme = document.getElementById('xpub-scheme').value;
+        if (!name || !xpub) return toast('Enter name and xpub', 'err');
+        await api('/api/standalone/account/import-xpub', 'POST', { name, xpub, scheme });
+        document.getElementById('xpub-name').value = '';
+        document.getElementById('xpub-val').value = '';
+        toast('Imported watch-only account ' + name, 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function createPsbt() {
+      try {
+        const account = document.getElementById('psbt-account').value;
+        const to = document.getElementById('psbt-to').value.trim();
+        const amount = document.getElementById('psbt-amount').value.trim();
+        const fee_rate = Number(document.getElementById('psbt-feerate').value || 2);
+        const strategy = document.getElementById('psbt-strategy').value;
+        const rbf = document.getElementById('psbt-rbf').checked;
+        const memo = document.getElementById('psbt-memo').value.trim() || null;
+        const res = await api('/api/standalone/psbt/create', 'POST', { account, to, amount, fee_rate, strategy, rbf, memo });
+        document.getElementById('psbt-box').value = res.psbt_v0_base64 || res.psbt_v2_base64 || '';
+        const out = document.getElementById('psbt-result');
+        out.hidden = false;
+        out.textContent = JSON.stringify(res, null, 2);
+        toast('PSBT built successfully', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function signPsbt() {
+      try {
+        const account = document.getElementById('psbt-sign-account').value;
+        const psbt = document.getElementById('psbt-box').value.trim();
+        const ledger_target = document.getElementById('psbt-ledger-target').value.trim() || null;
+        const res = await api('/api/standalone/psbt/sign', 'POST', { account, psbt, ledger_target });
+        const signed = res.psbt_v0_base64 || res.psbt_v2_base64;
+        if (signed) document.getElementById('psbt-box').value = signed;
+        const out = document.getElementById('psbt-result');
+        out.hidden = false;
+        out.textContent = JSON.stringify(res, null, 2);
+        toast('PSBT signed via LedgerHQ APDU engine', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function combinePsbts() {
+      try {
+        const lines = document.getElementById('psbt-combine-input').value.split('\n').map(s => s.trim()).filter(Boolean);
+        const res = await api('/api/standalone/psbt/combine', 'POST', { psbts: lines });
+        document.getElementById('psbt-box').value = res.psbt_v0_base64 || res.psbt_v2_base64 || '';
+        const out = document.getElementById('psbt-result');
+        out.hidden = false;
+        out.textContent = JSON.stringify(res, null, 2);
+        toast('Combined ' + lines.length + ' PSBTs', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function finalizePsbt(broadcast) {
+      try {
+        const psbt = document.getElementById('psbt-box').value.trim();
+        const res = await api('/api/standalone/psbt/finalize', 'POST', { psbt, broadcast });
+        const out = document.getElementById('psbt-result');
+        out.hidden = false;
+        out.textContent = JSON.stringify(res, null, 2);
+        toast(broadcast ? ('Broadcast TX: ' + (res.txid || 'ok')) : 'PSBT finalized', 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function probeLedger() {
+      try {
+        const target = document.getElementById('hw-target').value.trim() || 'speculos';
+        const res = await api('/api/standalone/ledger/info', 'POST', { target });
+        document.getElementById('hw-info-out').textContent = JSON.stringify(res, null, 2);
+        toast('Ledger device responded', 'ok');
+      } catch (e) {
+        document.getElementById('hw-info-out').textContent = 'Error: ' + e.message;
+        toast(e.message, 'err');
+      }
+    }
+    async function importLedgerAccount() {
+      try {
+        const name = document.getElementById('hw-acc-name').value.trim();
+        const scheme = document.getElementById('hw-acc-scheme').value;
+        const index = Number(document.getElementById('hw-acc-index').value || 0);
+        const target = document.getElementById('hw-target').value.trim() || 'speculos';
+        const register = document.getElementById('hw-register').checked;
+        if (!name) return toast('Enter an account name', 'err');
+        await api('/api/standalone/ledger/import', 'POST', { name, scheme, index, target, register });
+        toast('Imported Ledger hardware account ' + name, 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function unlockVault() {
+      try {
+        const passphrase = document.getElementById('unlock-pass').value;
+        await api('/api/wallets/unlock', 'POST', { passphrase });
+        document.getElementById('unlock-pass').value = '';
+        toast('Vault unlocked', 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function encryptVault() {
+      try {
+        const passphrase = document.getElementById('enc-pass').value;
+        if (passphrase.length < 8) return toast('Passphrase must be at least 8 characters', 'err');
+        await api('/api/wallets/encrypt', 'POST', { passphrase });
+        document.getElementById('enc-pass').value = '';
+        toast('Vault encrypted with ChaCha20-Poly1305', 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function loadNetworkSpec() {
+      try {
+        const res = await api('/api/network-params');
+        const out = document.getElementById('spec-out');
+        out.hidden = false;
+        out.textContent = JSON.stringify(res, null, 2);
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function newLocalWallet() {
+      try {
+        const name = document.getElementById('lw-name').value.trim() || null;
+        const type = document.getElementById('lw-type').value;
+        await api('/api/wallets/new', 'POST', { name, type });
+        document.getElementById('lw-name').value = '';
+        toast('New address generated', 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function initLocalHd() {
+      try {
+        const res = await api('/api/wallets/init-hd', 'POST', {});
+        toast('Local HD seed initialized', 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function importLocalKey() {
+      try {
+        const private_key_hex = document.getElementById('lw-import-hex').value.trim();
+        const name = document.getElementById('lw-name').value.trim() || null;
+        const type = document.getElementById('lw-type').value;
+        await api('/api/wallets/import', 'POST', { private_key_hex, name, type });
+        document.getElementById('lw-import-hex').value = '';
+        toast('Private key imported', 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function sendLocalTx() {
+      try {
+        const from = document.getElementById('send-from').value;
+        const to = document.getElementById('send-to').value.trim();
+        const amount = document.getElementById('send-amount').value.trim();
+        const fee = document.getElementById('send-fee').value.trim() || '0.001';
+        const rbf = document.getElementById('send-rbf').checked;
+        const memo = document.getElementById('send-memo').value.trim() || null;
+        const res = await api('/api/send', 'POST', { from, to, amount, fee, rbf, memo });
+        toast('Sent! TXID: ' + (res.txid || '').slice(0, 14) + '…', 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function startMiner() {
+      try {
+        const to = document.getElementById('miner-to').value.trim();
+        const threads = Number(document.getElementById('miner-threads').value || 4);
+        await api('/api/miner/start', 'POST', { to, threads });
+        toast('CPU miner started', 'ok');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function stopMiner() {
+      try {
+        await api('/api/miner/stop', 'POST', {});
+        toast('Miner stopping…');
+        refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function openDataDir() {
+      try { await api('/api/open-data-dir', 'POST', {}); } catch (_) {}
+    }
+
+    window.addEventListener('pagehide', () => {
+      if (TOKEN && navigator.sendBeacon) {
+        navigator.sendBeacon('/api/bye?token=' + encodeURIComponent(TOKEN));
       }
     });
 
-    document.getElementById('btn-start-miner').addEventListener('click', async () => {
-      const to = document.getElementById('miner-payout').value;
-      if (!to) return toast('Create a wallet first to receive mining rewards!');
-      const threads = Number(document.getElementById('miner-threads').value);
-      const d = await api('/api/miner/start', 'POST', { to, threads });
-      if (d.error) return toast(d.error);
-      toast(`Started ${threads}-thread CPU miner!`);
-      await refresh();
-    });
-
-    document.getElementById('btn-stop-miner').addEventListener('click', async () => {
-      await api('/api/miner/stop', 'POST');
-      toast('Stopping CPU miner…');
-      await refresh();
-    });
-
-    let lastWalletsSig = '';
-    async function refresh() {
-      try {
-        const d = await api('/api/state');
-        if (d.error) {
-          document.getElementById('miner-status-pill').textContent = 'AUTH REQUIRED';
-          return;
-        }
-        document.getElementById('net-badge').textContent = d.network;
-        document.getElementById('peer-badge').textContent = 'Seed: ' + (d.peer || 'Local only');
-        document.getElementById('enc-badge').textContent = d.wallet_encrypted
-          ? (d.wallet_unlocked ? '🔒 Encrypted (Unlocked)' : '🔒 Vault Locked')
-          : '⚠ Unencrypted Vault';
-        document.getElementById('enc-badge').className = 'badge ' + (d.wallet_encrypted ? 'badge-green' : 'badge-amber');
-        document.getElementById('unlock-section').hidden = d.wallet_unlocked;
-
-        // Miner telemetry
-        const m = d.miner;
-        const khs = (m.hashrate_hps / 1000);
-        document.getElementById('m-hashrate').textContent = khs >= 1000
-          ? (khs / 1000).toFixed(2) + ' MH/s'
-          : khs.toFixed(1) + ' kH/s';
-        document.getElementById('m-height').textContent = '#' + d.height;
-        document.getElementById('m-found').textContent = m.blocks_found;
-        document.getElementById('m-hashes').textContent = Number(m.hashes_total).toLocaleString();
-
-        const pill = document.getElementById('miner-status-pill');
-        pill.textContent = m.running ? `MINING (${m.threads}T)` : 'IDLE';
-        pill.className = 'badge ' + (m.running ? 'badge-green' : '');
-        document.getElementById('btn-start-miner').hidden = m.running;
-        document.getElementById('btn-stop-miner').hidden = !m.running;
-
-        const logBox = document.getElementById('miner-logs');
-        if (m.logs && m.logs.length) {
-          logBox.innerHTML = m.logs.map((l) =>
-            `<div class="log-line ${l.startsWith('MINED') ? 'mined' : ''}">${esc(l)}</div>`
-          ).join('');
-          logBox.scrollTop = logBox.scrollHeight;
-        }
-
-        // Wallets
-        const sig = JSON.stringify(d.wallets);
-        if (sig !== lastWalletsSig) {
-          lastWalletsSig = sig;
-          const wl = document.getElementById('wallet-list');
-          const payoutSel = document.getElementById('miner-payout');
-          const fromSel = document.getElementById('s-from');
-          const prevPayout = payoutSel.value;
-          const prevFrom = fromSel.value;
-
-          if (!d.wallets.length) {
-            wl.innerHTML = '<div style="color:var(--muted);text-align:center;padding:18px;">Create your first wallet above to start mining Mainnet blocks!</div>';
-            payoutSel.innerHTML = '<option value="">Create a wallet first…</option>';
-            fromSel.innerHTML = '<option value="">No wallets yet</option>';
-          } else {
-            wl.innerHTML = d.wallets.map((w) => `
-              <div class="wallet-item">
-                <div class="wallet-row">
-                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <strong>${esc(w.label)}</strong>
-                    <span class="tag ${w.address_type==='Taproot'?'tag-violet':w.address_type==='Segwit'?'tag-sky':'tag-amber'}">${esc(w.address_type)}</span>
-                    ${w.derivation_path ? `<span class="mono" style="font-size:0.74rem;color:var(--muted);">${esc(w.derivation_path)}</span>` : ''}
-                  </div>
-                  <div style="text-align:right;">
-                    <strong class="mono" style="color:var(--green);">${esc(w.total_formatted)}</strong>
-                    <div style="font-size:0.74rem;color:var(--muted);">Spendable: ${esc(w.spendable_formatted)}</div>
-                  </div>
-                </div>
-                <div class="addr-strip mono">
-                  <span>${esc(w.address)}</span>
-                  <button type="button" class="btn" style="padding:3px 9px;font-size:0.74rem;" data-cp="${esc(w.address)}">Copy</button>
-                </div>
-              </div>
-            `).join('');
-            wl.querySelectorAll('[data-cp]').forEach((b) => {
-              b.addEventListener('click', async () => {
-                await navigator.clipboard.writeText(b.dataset.cp);
-                toast('Address copied!');
-              });
-            });
-
-            const opts = d.wallets.map((w) =>
-              `<option value="${esc(w.address)}">${esc(w.label)} (${esc(w.total_formatted)} — ${esc(w.address.slice(0, 14))}…)</option>`
-            ).join('');
-            payoutSel.innerHTML = opts;
-            fromSel.innerHTML = opts;
-            if (prevPayout && d.wallets.some((w) => w.address === prevPayout)) payoutSel.value = prevPayout;
-            if (prevFrom && d.wallets.some((w) => w.address === prevFrom)) fromSel.value = prevFrom;
-          }
-        }
-
-        // Standalone LedgerHQ Accounts
-        if (d.standalone) {
-          document.getElementById('standalone-fpr').textContent = 'FPR: ' + (d.standalone.master_fingerprint || '—');
-          const accts = d.standalone.accounts || [];
-          const al = document.getElementById('st-account-list');
-          const psbtSel = document.getElementById('psbt-acct');
-          const prevAcct = psbtSel.value;
-          if (!accts.length) {
-            al.innerHTML = '<div style="color:var(--muted);font-size:0.82rem;padding:12px;">Init BIP39 vault and create a BIP84/86/49/44 account or import an xpub/Ledger device.</div>';
-            psbtSel.innerHTML = '<option value="">No accounts yet</option>';
-          } else {
-            al.innerHTML = accts.map((a) => `
-              <div class="wallet-item">
-                <div class="wallet-row">
-                  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-                    <strong>${esc(a.name)}</strong>
-                    <span class="tag tag-sky">${esc(a.scheme)}</span>
-                    <span class="tag tag-amber">${esc(a.keystore)}</span>
-                  </div>
-                  <strong class="mono" style="color:var(--green);">${esc(a.balance?.confirmed_formatted || '0.00000000 COIN')}</strong>
-                </div>
-                <div class="addr-strip mono"><span>${esc(a.receive_address || '—')}</span></div>
-                <div class="mono" style="font-size:0.7rem;color:var(--muted);word-break:break-all;">${esc(a.descriptor)}</div>
-              </div>
-            `).join('');
-            psbtSel.innerHTML = accts.map((a) =>
-              `<option value="${esc(a.name)}">${esc(a.name)} (${esc(a.balance?.spendable_formatted || '0 COIN')})</option>`
-            ).join('');
-            if (prevAcct && accts.some((a) => a.name === prevAcct)) psbtSel.value = prevAcct;
-          }
-        }
-      } catch {}
-    }
-
-    document.getElementById('btn-st-init').addEventListener('click', async () => {
-      const d = await api('/api/standalone/init', 'POST', {});
-      if (d.error) return toast(d.error);
-      document.getElementById('st-seed-words').textContent = d.mnemonic;
-      document.getElementById('st-seed-box').hidden = false;
-      toast('Standalone BIP39 vault ready (FPR ' + d.fingerprint + ')');
-      await refresh();
-    });
-
-    document.getElementById('btn-st-sync').addEventListener('click', async () => {
-      toast('Scanning receive & change chains (gap limit 20)…');
-      const d = await api('/api/standalone/sync', 'POST', { gap: 20 });
-      if (d.error) return toast(d.error);
-      toast('Synced ' + (d.synced?.length || 0) + ' standalone account(s)');
-      await refresh();
-    });
-
-    document.getElementById('btn-st-ledger-info').addEventListener('click', async () => {
-      const d = await api('/api/standalone/ledger/info', 'POST', { target: 'speculos' });
-      if (d.error) return toast('Ledger check: ' + d.error);
-      toast(`Ledger connected: ${d.app} v${d.version} (FPR ${d.master_fingerprint})`);
-    });
-
-    document.getElementById('st-new-acct-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const d = await api('/api/standalone/account/new', 'POST', {
-        name: document.getElementById('st-acct-name').value.trim(),
-        scheme: document.getElementById('st-acct-scheme').value,
-        index: Number(document.getElementById('st-acct-idx').value || 0),
-      });
-      if (d.error) return toast(d.error);
-      document.getElementById('st-acct-name').value = '';
-      toast('Created account -> ' + d.address0);
-      await refresh();
-    });
-
-    document.getElementById('st-xpub-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const d = await api('/api/standalone/account/import-xpub', 'POST', {
-        name: document.getElementById('st-xpub-name').value.trim(),
-        xpub: document.getElementById('st-xpub-val').value.trim(),
-        scheme: document.getElementById('st-xpub-scheme').value,
-      });
-      if (d.error) return toast(d.error);
-      toast('Imported watch-only xpub -> ' + d.address0);
-      await refresh();
-    });
-
-    document.getElementById('btn-st-ledger-import').addEventListener('click', async () => {
-      const name = document.getElementById('st-xpub-name').value.trim() || 'ledger-0';
-      const scheme = document.getElementById('st-xpub-scheme').value;
-      const d = await api('/api/standalone/ledger/import', 'POST', { name, scheme, target: 'speculos', register: true });
-      if (d.error) return toast(d.error);
-      toast('Imported from Ledger -> ' + d.address0);
-      await refresh();
-    });
-
-    document.getElementById('st-psbt-create-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const d = await api('/api/standalone/psbt/create', 'POST', {
-        account: document.getElementById('psbt-acct').value,
-        to: document.getElementById('psbt-to').value.trim(),
-        amount: document.getElementById('psbt-amt').value.trim(),
-        fee_rate: Number(document.getElementById('psbt-rate').value || 2),
-        strategy: document.getElementById('psbt-strat').value,
-      });
-      if (d.error) return toast(d.error);
-      document.getElementById('psbt-b64').value = d.psbt_v0_base64;
-      document.getElementById('psbt-msg').textContent = `Unsigned PSBT built | Fee: ${d.fee_formatted} | ${d.inputs.length} in -> ${d.outputs.length} out`;
-      toast('Unsigned PSBT created');
-    });
-
-    document.getElementById('btn-psbt-sign').addEventListener('click', async () => {
-      const d = await api('/api/standalone/psbt/sign', 'POST', {
-        account: document.getElementById('psbt-acct').value,
-        psbt: document.getElementById('psbt-b64').value.trim(),
-      });
-      if (d.error) return toast(d.error);
-      document.getElementById('psbt-b64').value = d.psbt_v0_base64;
-      document.getElementById('psbt-msg').textContent = `Signed via Ledger APDU Protocol (${d.signatures_added} signature(s) added)`;
-      toast('PSBT signed!');
-    });
-
-    document.getElementById('btn-psbt-sign-hw').addEventListener('click', async () => {
-      const d = await api('/api/standalone/psbt/sign', 'POST', {
-        account: document.getElementById('psbt-acct').value,
-        psbt: document.getElementById('psbt-b64').value.trim(),
-        ledger_target: 'speculos',
-      });
-      if (d.error) return toast(d.error);
-      document.getElementById('psbt-b64').value = d.psbt_v0_base64;
-      document.getElementById('psbt-msg').textContent = `Signed on Ledger hardware (${d.signatures_added} signature(s))`;
-      toast('Signed on Ledger device!');
-    });
-
-    document.getElementById('btn-psbt-finalize').addEventListener('click', async () => {
-      const d = await api('/api/standalone/psbt/finalize', 'POST', {
-        psbt: document.getElementById('psbt-b64').value.trim(),
-        broadcast: true,
-      });
-      if (d.error) return toast(d.error);
-      document.getElementById('psbt-msg').textContent = `Finalized & Broadcast! TXID: ${d.txid}`;
-      toast('Broadcast TXID ' + d.txid.slice(0, 14) + '…');
-      await refresh();
-    });
-
+    initTheme();
     refresh();
-    setInterval(refresh, 1500);
+    setInterval(refresh, 3000);
   </script>
 </body>
 </html>

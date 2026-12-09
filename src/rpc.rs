@@ -10,6 +10,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+const MAX_RPC_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_RPC: usize = 32;
+
+struct RpcConnGuard(Arc<AtomicUsize>);
+impl Drop for RpcConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 use crate::constants::{format_coins, parse_coins, UNITS_PER_COIN};
 use crate::crypto::{decode_address, hash_to_hex, AddressType, DecodedAddress};
@@ -52,17 +65,35 @@ pub fn run_rpc_server(
     println!("[RPC] The Coin JSON-RPC server listening on http://{listen_addr}");
     println!("[RPC] Example: curl -X POST http://{listen_addr} -d '{{\"method\":\"getblockchaininfo\",\"params\":[]}}'");
 
+    let active = Arc::new(AtomicUsize::new(0));
+    let storage = Arc::new(storage);
+    let passphrase = Arc::new(passphrase);
+
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
             continue;
         };
-        handle_http_connection(&mut stream, &storage, passphrase.as_deref());
+        if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_RPC {
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            continue;
+        }
+        active.fetch_add(1, Ordering::Relaxed);
+        let guard = RpcConnGuard(Arc::clone(&active));
+        let st = Arc::clone(&storage);
+        let pp = Arc::clone(&passphrase);
+        thread::spawn(move || {
+            let _guard = guard;
+            handle_http_connection(&mut stream, &st, pp.as_deref());
+        });
     }
     Ok(())
 }
 
 fn handle_http_connection(stream: &mut TcpStream, storage: &Storage, passphrase: Option<&str>) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
 
@@ -92,6 +123,16 @@ fn handle_http_connection(stream: &mut TcpStream, storage: &Storage, passphrase:
         } else if lower.starts_with("expect:") && lower.contains("100-continue") {
             expect_continue = true;
         }
+    }
+
+    if content_length > MAX_RPC_BODY_BYTES {
+        let msg = r#"{"result":null,"error":{"code":-32600,"message":"RPC payload exceeds 4 MiB limit"},"id":null}"#;
+        let resp = format!(
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+            msg.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
     }
 
     if expect_continue && raw.len() - header_end < content_length {

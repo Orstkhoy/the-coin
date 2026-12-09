@@ -120,10 +120,24 @@ impl Storage {
         self.ensure_dir()?;
         let tmp_path = path.with_extension("json.tmp");
         fs::write(&tmp_path, contents)?;
-        if path.exists() {
-            fs::remove_file(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
         }
-        fs::rename(&tmp_path, path)?;
+        if let Err(_err) = fs::rename(&tmp_path, path) {
+            #[cfg(windows)]
+            {
+                if path.exists() {
+                    let _ = fs::remove_file(path);
+                }
+                fs::rename(&tmp_path, path)?;
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(_err.into());
+            }
+        }
         Ok(())
     }
 

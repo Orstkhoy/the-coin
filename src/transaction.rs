@@ -515,7 +515,10 @@ impl Transaction {
                 if !cb.verify_taproot_commitment(&secp, tweaked.to_x_only_public_key(), tap_script) {
                     return Err(TxError::Script(ScriptError::EvalFalse));
                 }
-                let leaf_hash = TapLeafHash::from_script(tap_script, bitcoin::taproot::LeafVersion::TapScript);
+                if cb.leaf_version != bitcoin::taproot::LeafVersion::TapScript {
+                    return Err(TxError::Script(ScriptError::EvalFalse));
+                }
+                let leaf_hash = TapLeafHash::from_script(tap_script, cb.leaf_version);
                 let sighash = cache
                     .taproot_script_spend_signature_hash(
                         input_idx,
@@ -619,7 +622,7 @@ impl Transaction {
             if redeem_btc.is_p2wpkh() && items.is_empty() && txin.witness.len() == 2 {
                 let sig_raw = &txin.witness[0];
                 let pk_raw = &txin.witness[1];
-                if crate::crypto::hash160(pk_raw) != &redeem_btc.as_bytes()[2..22] {
+                if crate::crypto::hash160(pk_raw) != redeem_btc.as_bytes()[2..22] {
                     return Err(TxError::Script(ScriptError::EqualVerifyFailed));
                 }
                 let Some((&ht_byte, der)) = sig_raw.split_last() else {
@@ -695,14 +698,16 @@ impl Transaction {
             }
             let sig_raw = &items[0];
             let pk_raw = &items[1];
-            if crate::crypto::hash160(pk_raw) != &spk.as_bytes()[3..23] {
+            if crate::crypto::hash160(pk_raw) != spk.as_bytes()[3..23] {
                 return Err(TxError::Script(ScriptError::EqualVerifyFailed));
             }
             let Some((&ht_byte, der)) = sig_raw.split_last() else {
                 return Err(TxError::Script(ScriptError::EvalFalse));
             };
+            let hash_ty = EcdsaSighashType::from_standard(ht_byte as u32)
+                .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
             let sighash = cache
-                .legacy_signature_hash(input_idx, spk, ht_byte as u32)
+                .legacy_signature_hash(input_idx, spk, hash_ty.to_u32())
                 .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
             let msg = Message::from_digest_slice(sighash.as_ref())
                 .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;

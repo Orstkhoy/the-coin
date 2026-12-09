@@ -51,7 +51,7 @@ pub const GENESIS_MESSAGE: &str = "The Coin Genesis Block - Built from scratch i
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Network {
-    /// Production-like consensus parameters (10-min blocks, 2016 retarget, 100-block coinbase maturity).
+    /// Production-like consensus parameters (10-min blocks, 2016 retarget, 6-block coinbase maturity).
     Mainnet,
     /// Testnet parameters (faster retarget, lower PoW floor).
     Testnet,
@@ -161,6 +161,9 @@ pub fn parse_coins(input: &str) -> Result<u64, String> {
     if parts.len() > 2 {
         return Err(format!("invalid decimal amount: '{input}'"));
     }
+    if parts[0].is_empty() || !parts[0].bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid whole number in '{input}'"));
+    }
     let whole: u64 = parts[0]
         .parse()
         .map_err(|_| format!("invalid whole number in '{input}'"))?;
@@ -168,6 +171,9 @@ pub fn parse_coins(input: &str) -> Result<u64, String> {
         let frac_str = parts[1];
         if frac_str.len() > 8 {
             return Err(format!("too many decimal places (max 8): '{input}'"));
+        }
+        if !frac_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid fractional part in '{input}'"));
         }
         let padded = format!("{frac_str:0<8}");
         padded

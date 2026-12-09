@@ -4,6 +4,7 @@ pub mod block;
 pub mod blockchain;
 pub mod constants;
 pub mod crypto;
+pub mod desktop;
 pub mod difficulty;
 pub mod explorer;
 pub mod genesis;
@@ -702,5 +703,162 @@ mod tests {
         assert_eq!(decoded_psbt["inputs"].as_array().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn audit_coinbase_overflow_and_parse_coins_strictness() {
+        // 1. parse_coins must reject '+' signs and non-digit junk
+        assert!(parse_coins("1.+5").is_err());
+        assert!(parse_coins("+1.5").is_err());
+        assert!(parse_coins(".5").is_err());
+        assert!(parse_coins("-1").is_err());
+        assert_eq!(parse_coins("12.34567890").unwrap(), 1_234_567_890);
+
+        // 2. Compact nBits 256-bit overflow must be rejected (target == ZERO)
+        assert!(bits_to_target(0x2301_0000).is_zero()); // exponent 35 > 34
+        assert!(bits_to_target(0x2201_0000).is_zero()); // exponent 34 with mantissa > 0xff
+        assert!(bits_to_target(0x2101_0000).is_zero()); // exponent 33 with mantissa > 0xffff
+        assert!(!bits_to_target(0x1f00_ffff).is_zero());
+
+        // 3. Coinbase output u64 wrapping overflow must be rejected by consensus
+        let net = Network::Regtest;
+        let miner = Wallet::generate(None, AddressType::Segwit, net);
+        let (mut chain, _) = Blockchain::init_genesis(&miner.address, net).unwrap();
+        let tip = chain.tip().unwrap().clone();
+        let mut cb = crate::transaction::Transaction::new_coinbase(
+            &miner.address,
+            u64::MAX,
+            tip.height + 1,
+            "overflow-attack",
+            None,
+            net,
+        )
+        .unwrap();
+        cb.outputs.push(crate::transaction::TxOutput::to_address(1, &miner.address, net).unwrap());
+        let mut bad_block = crate::block::Block::new(
+            tip.height + 1,
+            tip.hash(),
+            vec![cb],
+            chain.next_bits(),
+            tip.header.timestamp + 1,
+        );
+        bad_block.mine();
+        assert!(
+            chain.append_block(bad_block).is_err(),
+            "coinbase output u64 overflow must be rejected"
+        );
+    }
+
+    #[test]
+    fn audit_timestamp_locktime_and_constant_time_auth() {
+        let net = Network::Regtest;
+        let alice = Wallet::generate(None, AddressType::Segwit, net);
+        let bob = Wallet::generate(None, AddressType::Segwit, net);
+        let (mut chain, _) = Blockchain::init_genesis(&alice.address, net).unwrap();
+        chain.mine_block(&alice.address).unwrap();
+
+        // Future Unix timestamp lock_time (year 2099) must be rejected
+        let future_ts: u64 = 4_070_908_800;
+        let res = chain.create_and_queue_tx(
+            &alice,
+            &bob.address,
+            parse_coins("1").unwrap(),
+            parse_coins("0.001").unwrap(),
+            true,
+            future_ts,
+            None,
+        );
+        assert!(res.is_err(), "future Unix timestamp nLockTime must be rejected");
+
+        // Constant-time token verification
+        assert!(crate::desktop::constant_time_eq(b"secret-token-123", b"secret-token-123"));
+        assert!(!crate::desktop::constant_time_eq(b"secret-token-123", b"secret-token-124"));
+        assert!(!crate::desktop::constant_time_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn audit_mempool_rbf_evicts_descendants_and_preserves_cpfp_on_prune() {
+        let net = Network::Regtest;
+        let alice = Wallet::generate(None, AddressType::Segwit, net);
+        let bob = Wallet::generate(None, AddressType::Segwit, net);
+        let carol = Wallet::generate(None, AddressType::Segwit, net);
+        let (mut chain, _) = Blockchain::init_genesis(&alice.address, net).unwrap();
+        chain.mine_block(&alice.address).unwrap();
+
+        // Parent RBF tx: Alice -> Bob (10 COIN, fee 0.001)
+        let parent = chain
+            .create_and_queue_tx(
+                &alice,
+                &bob.address,
+                parse_coins("10").unwrap(),
+                parse_coins("0.001").unwrap(),
+                true,
+                0,
+                None,
+            )
+            .unwrap();
+        let parent_id = parent.txid();
+
+        // Child CPFP tx spending parent's unconfirmed output: Bob -> Carol (9 COIN, fee 0.002)
+        let mut child = crate::transaction::Transaction {
+            version: 2,
+            inputs: vec![crate::transaction::TxInput {
+                prev_txid: parent_id,
+                prev_vout: 0,
+                script_sig: Script::default(),
+                sequence: crate::transaction::SEQUENCE_RBF_ENABLED,
+                witness: Vec::new(),
+            }],
+            outputs: vec![
+                crate::transaction::TxOutput::to_address(parse_coins("9").unwrap(), &carol.address, net).unwrap(),
+                crate::transaction::TxOutput::to_address(parse_coins("0.998").unwrap(), &bob.address, net).unwrap(),
+            ],
+            lock_time: 0,
+        };
+        child.sign_input(0, &parent.outputs[0], &bob).unwrap();
+        let child_id = child.txid();
+        chain.add_to_mempool(child.clone()).unwrap();
+        assert_eq!(chain.mempool.len(), 2);
+
+        // Pruning with an unrelated confirmed txid must preserve BOTH parent & child CPFP chain
+        let empty_set = std::collections::HashSet::new();
+        chain.mempool.prune_after_block(&empty_set, &chain.utxo_set, chain.height() + 1, net);
+        assert!(chain.mempool.entries.contains_key(&parent_id));
+        assert!(chain.mempool.entries.contains_key(&child_id));
+
+        // RBF replacement of parent must pay > (parent_fee + child_fee) and evict BOTH parent & child
+        let mut replacement = parent.clone();
+        replacement.outputs[0].value = parse_coins("9.99").unwrap(); // fee bumped to 0.011 > 0.003
+        let prev_utxo = chain
+            .utxo_set
+            .get(&crate::transaction::OutPoint::new(
+                replacement.inputs[0].prev_txid,
+                replacement.inputs[0].prev_vout,
+            ))
+            .unwrap()
+            .output
+            .clone();
+        replacement.sign_input(0, &prev_utxo, &alice).unwrap();
+        let (_, evicted) = chain.add_to_mempool(replacement).unwrap();
+        assert_eq!(evicted.len(), 2, "RBF must evict both conflicted parent and CPFP child");
+        assert!(!chain.mempool.entries.contains_key(&parent_id));
+        assert!(!chain.mempool.entries.contains_key(&child_id));
+    }
+
+    #[test]
+    fn audit_verified_headers_work_rejects_forged_headers() {
+        let mut forged = crate::block::BlockHeader {
+            version: 0x2000_0000,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [0x11; 32],
+            timestamp: 1_700_000_000,
+            bits: 0x1700_ffff, // ultra-hard target with invalid PoW
+            nonce: 0,
+        };
+        assert!(crate::network::verified_headers_work(&[forged.clone()]).is_err());
+        // Broken linkage must also fail
+        let genesis = crate::genesis::canonical_genesis_block(Network::Regtest);
+        forged.prev_block_hash = [0xFF; 32];
+        assert!(crate::network::verified_headers_work(&[genesis.header, forged]).is_err());
     }
 }

@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -151,26 +151,73 @@ pub fn read_message(stream: &mut TcpStream, network: Network) -> io::Result<P2pM
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Connect to a `host:port` peer with a bounded connect timeout so dead peers never stall threads.
+pub fn connect_with_timeout(peer_addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+    let addrs: Vec<_> = peer_addr.to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no socket addresses resolved for '{peer_addr}'"),
+        ));
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "connect failed")))
+}
+
+/// Validate a peer `host:port` string before storing in `known_peers`.
+fn is_valid_peer_addr(addr: &str) -> bool {
+    let a = addr.trim();
+    if a.is_empty() || a.len() > 255 || a.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some((host, port_str)) = a.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty() || host == "0.0.0.0" || host == "[::]" || host == "::" {
+        return false;
+    }
+    port_str.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// Verify header-chain hash linkage and per-header PoW before trusting cumulative work.
+pub fn verified_headers_work(headers: &[BlockHeader]) -> Result<U256, String> {
+    let mut prev_hash = [0u8; 32];
+    let mut work = U256::ZERO;
+    for (idx, h) in headers.iter().enumerate() {
+        if h.prev_block_hash != prev_hash {
+            return Err(format!("header chain broken at index {idx}"));
+        }
+        if !h.has_valid_pow() {
+            return Err(format!("header at index {idx} failed PoW check"));
+        }
+        work = work.saturating_add(h.work());
+        prev_hash = h.hash();
+    }
+    Ok(work)
+}
+
 /// Headers-first sync: query peer headers first to check cumulative PoW before downloading full blocks.
 pub fn sync_from_peer(peer_addr: &str, chain: &mut Blockchain) -> Result<bool, String> {
     let net = chain.network;
-    let mut stream = TcpStream::connect(peer_addr)
+    let mut stream = connect_with_timeout(peer_addr, Duration::from_secs(5))
         .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    // Step 1: Request headers first to verify peer actually has more cumulative PoW.
+    // Step 1: Request headers first and cryptographically verify PoW + linkage before downloading full blocks.
     send_message(&mut stream, &P2pMessage::GetHeaders { from_height: 0 }, net)
         .map_err(|e| format!("failed to send GetHeaders: {e}"))?;
 
     let peer_work = match read_message(&mut stream, net)
         .map_err(|e| format!("failed to read Headers: {e}"))?
     {
-        P2pMessage::Headers(headers) => {
-            headers
-                .iter()
-                .fold(U256::ZERO, |acc, h| acc.saturating_add(h.work()))
-        }
+        P2pMessage::Headers(headers) => verified_headers_work(&headers)?,
         other => return Err(format!("unexpected response to GetHeaders: {other:?}")),
     };
 
@@ -179,9 +226,10 @@ pub fn sync_from_peer(peer_addr: &str, chain: &mut Blockchain) -> Result<bool, S
     }
 
     // Step 2: Download full blocks over a fresh connection and verify/adopt via Nakamoto consensus.
-    let mut block_stream = TcpStream::connect(peer_addr)
+    let mut block_stream = connect_with_timeout(peer_addr, Duration::from_secs(5))
         .map_err(|e| format!("failed to reconnect to peer {peer_addr}: {e}"))?;
     let _ = block_stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = block_stream.set_write_timeout(Some(Duration::from_secs(10)));
     send_message(&mut block_stream, &P2pMessage::GetBlocks, net)
         .map_err(|e| format!("failed to send GetBlocks: {e}"))?;
 
@@ -199,9 +247,10 @@ pub fn sync_from_peer(peer_addr: &str, chain: &mut Blockchain) -> Result<bool, S
 }
 
 pub fn broadcast_block(peer_addr: &str, block: &Block, network: Network) -> Result<String, String> {
-    let mut stream = TcpStream::connect(peer_addr)
+    let mut stream = connect_with_timeout(peer_addr, Duration::from_secs(4))
         .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     send_message(&mut stream, &P2pMessage::NewBlock(block.clone()), network)
         .map_err(|e| format!("send failed: {e}"))?;
     match read_message(&mut stream, network) {
@@ -216,9 +265,10 @@ pub fn broadcast_tx(
     tx: &Transaction,
     network: Network,
 ) -> Result<String, String> {
-    let mut stream = TcpStream::connect(peer_addr)
+    let mut stream = connect_with_timeout(peer_addr, Duration::from_secs(4))
         .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     send_message(&mut stream, &P2pMessage::NewTx(tx.clone()), network)
         .map_err(|e| format!("send failed: {e}"))?;
     match read_message(&mut stream, network) {
@@ -230,9 +280,10 @@ pub fn broadcast_tx(
 
 /// Query a seed/peer node for its known peer list (`GetAddr` -> `Addr`).
 pub fn discover_peers(peer_addr: &str, network: Network) -> Result<Vec<String>, String> {
-    let mut stream = TcpStream::connect(peer_addr)
+    let mut stream = connect_with_timeout(peer_addr, Duration::from_secs(4))
         .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     send_message(&mut stream, &P2pMessage::GetAddr, network)
         .map_err(|e| format!("failed to send GetAddr: {e}"))?;
     match read_message(&mut stream, network) {
@@ -366,9 +417,11 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
             match msg {
                 P2pMessage::Version { height, listen_addr: peer_listen, .. } => {
                     if let Some(addr) = peer_listen {
-                        let mut kp = known_peers.lock().unwrap();
-                        if addr != listen_copy && !kp.contains(&addr) && kp.len() < MAX_KNOWN_PEERS {
-                            kp.push(addr);
+                        if is_valid_peer_addr(&addr) {
+                            let mut kp = known_peers.lock().unwrap();
+                            if addr != listen_copy && !kp.contains(&addr) && kp.len() < MAX_KNOWN_PEERS {
+                                kp.push(addr);
+                            }
                         }
                     }
                     let guard = state.lock().unwrap();
@@ -461,7 +514,11 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                 P2pMessage::Addr(addrs) => {
                     let mut kp = known_peers.lock().unwrap();
                     for a in addrs {
-                        if a != listen_copy && !kp.contains(&a) && kp.len() < MAX_KNOWN_PEERS {
+                        if is_valid_peer_addr(&a)
+                            && a != listen_copy
+                            && !kp.contains(&a)
+                            && kp.len() < MAX_KNOWN_PEERS
+                        {
                             kp.push(a);
                         }
                     }
@@ -482,9 +539,11 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                             let _ = send_message(&mut stream, &P2pMessage::Ack("block accepted".into()), network);
                             drop(guard);
                             let targets = known_peers.lock().unwrap().clone();
-                            for peer in &targets {
-                                let _ = broadcast_block(peer, &block, network);
-                            }
+                            thread::spawn(move || {
+                                for peer in &targets {
+                                    let _ = broadcast_block(peer, &block, network);
+                                }
+                            });
                         }
                         Err(e) => {
                             // Never penalize benign stale/competing PoW blocks (normal during mining races).
@@ -521,9 +580,11 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                             let _ = send_message(&mut stream, &P2pMessage::Ack("tx accepted".into()), network);
                             drop(guard);
                             let targets = known_peers.lock().unwrap().clone();
-                            for peer in &targets {
-                                let _ = broadcast_tx(peer, &tx, network);
-                            }
+                            thread::spawn(move || {
+                                for peer in &targets {
+                                    let _ = broadcast_tx(peer, &tx, network);
+                                }
+                            });
                         }
                         Err(e) => {
                             record_misbehavior(10);

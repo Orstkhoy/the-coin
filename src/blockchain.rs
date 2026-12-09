@@ -123,9 +123,7 @@ impl Blockchain {
             utxo_set,
             mempool: Mempool::new(),
         };
-        for tx in pending_txs {
-            let _ = chain.add_to_mempool(tx);
-        }
+        chain.requeue_mempool_txs(pending_txs);
         Ok(chain)
     }
 
@@ -200,6 +198,28 @@ impl Blockchain {
         Ok(self
             .mempool
             .add_transaction(tx, &self.utxo_set, next_height, self.network)?)
+    }
+
+    /// Re-insert a batch of transactions in multi-pass topological order so unconfirmed CPFP
+    /// parent->child chains are preserved regardless of storage/iteration order.
+    fn requeue_mempool_txs(&mut self, mut pending: Vec<Transaction>) {
+        loop {
+            let mut progress = false;
+            let mut deferred = Vec::new();
+            for tx in pending {
+                match self.add_to_mempool(tx.clone()) {
+                    Ok(_) => progress = true,
+                    Err(ChainError::Mempool(MempoolError::Tx(TxError::MissingUtxo(_, _)))) => {
+                        deferred.push(tx);
+                    }
+                    Err(_) => {}
+                }
+            }
+            if !progress || deferred.is_empty() {
+                break;
+            }
+            pending = deferred;
+        }
     }
 
     /// Create, sign, validate, and queue a payment transaction in the mempool.
@@ -457,9 +477,7 @@ impl Blockchain {
         self.blocks = candidate_blocks;
         self.utxo_set = new_utxos;
         self.mempool = Mempool::new();
-        for tx in displaced_txs {
-            let _ = self.add_to_mempool(tx);
-        }
+        self.requeue_mempool_txs(displaced_txs);
         Ok(true)
     }
 
@@ -576,7 +594,14 @@ impl Blockchain {
         }
 
         let coinbase = &block.transactions[0];
-        let coinbase_out: u64 = coinbase.outputs.iter().map(|o| o.value).sum();
+        if coinbase.outputs.is_empty() {
+            return Err(ChainError::Tx(TxError::EmptyOutputs));
+        }
+        let coinbase_out: u64 = coinbase
+            .outputs
+            .iter()
+            .try_fold(0u64, |acc, o| acc.checked_add(o.value))
+            .ok_or(ChainError::Tx(TxError::Overflow))?;
         let max_allowed =
             block_subsidy(block.height, network.params().halving_interval).saturating_add(total_fees);
         if coinbase_out > max_allowed {

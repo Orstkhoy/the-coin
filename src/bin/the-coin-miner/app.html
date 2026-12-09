@@ -6,34 +6,60 @@
   <meta name="color-scheme" content="dark" />
   <title>The Coin Miner &amp; Wallet — Mainnet Desktop App</title>
   <style>
-    :root {
+    /* Liner Desktop (tryliner/desktop) inspired OLED Dark + Apple Light tokens */
+    :root, :root[data-theme="dark"] {
       color-scheme: dark;
-      --bg: #070a12;
-      --elev: #0d1322;
-      --card: #121b2e;
-      --card-hover: #17233c;
-      --border: #203050;
-      --border-strong: #324a78;
-      --text: #eef3fc;
-      --soft: #9db2d4;
-      --muted: #6f84aa;
-      --accent: #f7931a;
-      --accent-hi: #ffb652;
-      --accent-dim: rgba(247, 147, 26, 0.14);
-      --green: #22c55e;
-      --green-dim: rgba(34, 197, 94, 0.14);
-      --sky: #38bdf8;
-      --sky-dim: rgba(56, 189, 248, 0.14);
-      --violet: #a78bfa;
-      --violet-dim: rgba(167, 139, 250, 0.14);
-      --red: #f87171;
-      --red-dim: rgba(248, 113, 113, 0.14);
-      --scrollbar-thumb: #334a74;
-      --scrollbar-track: #0a101d;
-      --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
-      --sans: "Inter", "Segoe UI Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --bg: #000000;
+      --elev: #0a0a0a;
+      --card: #141414;
+      --card-hover: #1a1a1a;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --text: #ffffff;
+      --soft: rgba(255, 255, 255, 0.72);
+      --muted: rgba(255, 255, 255, 0.45);
+      --accent: #dcf4ca;
+      --accent-hi: #eefbe4;
+      --accent-dim: rgba(220, 244, 202, 0.13);
+      --green: #4ade80;
+      --green-dim: rgba(74, 222, 128, 0.13);
+      --sky: #7dd3fc;
+      --sky-dim: rgba(125, 211, 252, 0.13);
+      --violet: #c4b5fd;
+      --violet-dim: rgba(196, 181, 253, 0.13);
+      --red: #ff4d4d;
+      --red-dim: rgba(255, 77, 77, 0.14);
+      --scrollbar-thumb: rgba(255, 255, 255, 0.16);
+      --scrollbar-track: #0a0a0a;
+      --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI Variable", system-ui, sans-serif;
       accent-color: var(--accent);
       scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #e4e4e7;
+      --elev: #f5f5f7;
+      --card: #ffffff;
+      --card-hover: #f2f2f5;
+      --border: rgba(0, 0, 0, 0.08);
+      --border-strong: rgba(0, 0, 0, 0.16);
+      --text: #18181b;
+      --soft: rgba(0, 0, 0, 0.65);
+      --muted: rgba(0, 0, 0, 0.45);
+      --accent: #c4e8a8;
+      --accent-hi: #4c7c32;
+      --accent-dim: rgba(196, 232, 168, 0.25);
+      --green: #15803d;
+      --green-dim: rgba(21, 128, 61, 0.12);
+      --sky: #0369a1;
+      --sky-dim: rgba(3, 105, 161, 0.12);
+      --violet: #6d28d9;
+      --violet-dim: rgba(109, 40, 217, 0.12);
+      --red: #dc2626;
+      --red-dim: rgba(220, 38, 38, 0.12);
+      --scrollbar-thumb: rgba(0, 0, 0, 0.18);
+      --scrollbar-track: #f5f5f7;
     }
 
     @supports not (scrollbar-color: auto) {
@@ -47,13 +73,11 @@
     html, body {
       margin: 0;
       min-height: 100dvh;
-      background:
-        radial-gradient(900px 420px at 14% -110px, rgba(247, 147, 26, 0.14), transparent 70%),
-        radial-gradient(750px 380px at 90% -80px, rgba(34, 197, 94, 0.09), transparent 70%),
-        var(--bg);
+      background: var(--bg);
       color: var(--text);
       font-family: var(--sans);
       line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
 
     .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
@@ -65,8 +89,8 @@
     /* Top Header */
     .topbar {
       position: sticky; top: 0; z-index: 20;
-      background: rgba(7, 10, 18, 0.88);
-      backdrop-filter: blur(14px);
+      background: color-mix(in srgb, var(--elev) 88%, transparent);
+      backdrop-filter: blur(18px);
       border-bottom: 1px solid var(--border);
     }
     .topbar-inner {
@@ -76,9 +100,9 @@
     .brand { display: flex; align-items: center; gap: 11px; }
     .brand-icon {
       width: 34px; height: 34px; border-radius: 10px;
-      background: linear-gradient(135deg, var(--accent-hi), var(--accent));
-      color: #090d16; font-weight: 900; font-size: 1.15rem;
-      display: grid; place-items: center; box-shadow: 0 4px 16px rgba(247, 147, 26, 0.28);
+      background: var(--accent);
+      color: #10140d; font-weight: 900; font-size: 1.15rem;
+      display: grid; place-items: center;
     }
     .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
     .brand-title { font-weight: 800; font-size: 1.02rem; letter-spacing: -0.01em; }
@@ -327,7 +351,7 @@
           <span class="brand-sub">Standalone Non-Custodial Desktop App &middot; SHA-256d Midstate Engine</span>
         </div>
       </div>
-      <div class="status-strip">
+      <div class="status-strip"><button type="button" class="pill" id="miner-theme-btn" style="cursor:pointer;" onclick="toggleMinerTheme()">Light</button>
         <span id="badge-network" class="pill pill-amber">MAINNET</span>
         <span id="badge-height" class="pill mono">Height #0</span>
         <span id="badge-peer" class="pill"><span id="peer-dot" class="dot"></span><span id="peer-text">Connecting...</span></span>
@@ -1542,6 +1566,25 @@
       poll();
       setInterval(poll, 1000);
     })();
+  </script>
+
+  <script>
+    (function(){
+      const saved = localStorage.getItem('coin_miner_theme');
+      const prefersLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+      const t = saved || (prefersLight ? 'light' : 'dark');
+      document.documentElement.setAttribute('data-theme', t);
+      const b = document.getElementById('miner-theme-btn');
+      if (b) b.textContent = t === 'dark' ? 'Light' : 'Dark';
+    })();
+    function toggleMinerTheme() {
+      const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+      const next = cur === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      localStorage.setItem('coin_miner_theme', next);
+      const b = document.getElementById('miner-theme-btn');
+      if (b) b.textContent = next === 'dark' ? 'Light' : 'Dark';
+    }
   </script>
 </body>
 </html>

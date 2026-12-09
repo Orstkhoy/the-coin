@@ -125,16 +125,24 @@ impl UtxoSet {
             return Err(TxError::EmptyOutputs);
         }
 
-        // Check nLockTime (block-height locktimes < 500_000_000).
-        if tx.lock_time > 0
-            && tx.lock_time < 500_000_000
-            && tx.inputs.iter().any(|i| i.sequence != SEQUENCE_FINAL)
-            && spending_height < tx.lock_time
-        {
-            return Err(TxError::LockTimeInFuture {
-                lock_time: tx.lock_time,
-                current_height: spending_height,
-            });
+        // Check nLockTime: block-height locktimes (< 500_000_000) and Unix-timestamp locktimes (>= 500_000_000).
+        if tx.lock_time > 0 && tx.inputs.iter().any(|i| i.sequence != SEQUENCE_FINAL) {
+            if tx.lock_time < 500_000_000 {
+                if spending_height < tx.lock_time {
+                    return Err(TxError::LockTimeInFuture {
+                        lock_time: tx.lock_time,
+                        current_height: spending_height,
+                    });
+                }
+            } else {
+                let now_ts = crate::block::current_unix_timestamp();
+                if now_ts < tx.lock_time {
+                    return Err(TxError::LockTimeInFuture {
+                        lock_time: tx.lock_time,
+                        current_height: now_ts,
+                    });
+                }
+            }
         }
 
         let maturity = network.params().coinbase_maturity;

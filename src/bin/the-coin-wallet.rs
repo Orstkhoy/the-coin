@@ -16,7 +16,7 @@ use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,6 +28,10 @@ use the_coin::block::{Block, BlockHeader};
 use the_coin::blockchain::Blockchain;
 use the_coin::constants::{block_subsidy, format_coins, parse_coins, Network};
 use the_coin::crypto::{is_valid_address, AddressType};
+use the_coin::desktop::{
+    is_bearer_authorized, launch_native_window, now_ms, open_folder_in_file_manager,
+    query_token_matches, read_http_request,
+};
 use the_coin::difficulty::{difficulty_ratio, hash_meets_target};
 use the_coin::ledger::coin_select::PickingStrategy;
 use the_coin::ledger::networks::currency_spec_json;
@@ -68,9 +72,13 @@ struct Cli {
     #[arg(long, global = true)]
     wallet_dir: Option<PathBuf>,
 
-    /// Local port to bind The Coin Studio UI on 127.0.0.1.
-    #[arg(long, global = true, default_value_t = 9090)]
+    /// Local port to bind The Coin Studio UI on 127.0.0.1 (0 = choose a free ephemeral port automatically).
+    #[arg(long, global = true, default_value_t = 0)]
     port: u16,
+
+    /// Do not auto-open the standalone desktop window (for headless/browser-only usage).
+    #[arg(long, global = true, default_value_t = false)]
+    headless: bool,
 
     /// Optional custom P2P peer override (defaults to the network's public seed node).
     #[arg(long, global = true)]
@@ -505,12 +513,10 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
         } => {
             let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
             let acct = vault.resolve_account_mut(&account)?;
-            let idx = index.unwrap_or_else(|| {
-                if change {
-                    acct.next_change_index
-                } else {
-                    acct.next_receive_index
-                }
+            let idx = index.unwrap_or(if change {
+                acct.next_change_index
+            } else {
+                acct.next_receive_index
             });
             let derived = acct.derive_address(change, idx)?;
             if index.is_none() && acct.keystore != KeystoreKind::ImportedWif {
@@ -823,6 +829,9 @@ struct AppContext {
     bip39_passphrase: Mutex<String>,
     chain_lock: Mutex<()>,
     miner: MinerState,
+    shutdown: Arc<AtomicBool>,
+    last_ui_activity_ms: Arc<AtomicU64>,
+    closing_since_ms: Arc<AtomicU64>,
 }
 
 impl AppContext {
@@ -1045,6 +1054,9 @@ fn main() {
         bip39_passphrase: Mutex::new(cli.bip39_passphrase),
         chain_lock: Mutex::new(()),
         miner: MinerState::new(),
+        shutdown: Arc::new(AtomicBool::new(false)),
+        last_ui_activity_ms: Arc::new(AtomicU64::new(0)),
+        closing_since_ms: Arc::new(AtomicU64::new(0)),
     });
 
     if !cli.offline && explorer_url.is_none() {
@@ -1072,11 +1084,12 @@ fn main() {
         eprintln!("Failed to bind {bind_addr}: {e}");
         std::process::exit(1);
     });
+    let actual_addr = listener.local_addr().expect("local_addr");
+    let launch_url = format!("http://{actual_addr}/?token={auth_token}");
 
-    let launch_url = format!("http://{bind_addr}/?token={auth_token}");
     println!("================================================================");
-    println!("  The Coin Studio — Standalone Wallet & CPU Miner ({network:?})");
-    println!("  Open in browser: {launch_url}");
+    println!("  The Coin Studio — LedgerHQ Wallet, PSBT & Miner ({network:?})");
+    println!("  Desktop UI URL: {launch_url}");
     if let Some(ref p) = peer {
         println!("  Public Seed Peer: {p}");
     }
@@ -1086,83 +1099,77 @@ fn main() {
     println!("  Vault Dir: {}", ctx.wallet_dir.display());
     println!("================================================================");
 
-    for incoming in listener.incoming() {
-        let Ok(mut stream) = incoming else { continue };
-        let ctx = Arc::clone(&ctx);
-        thread::spawn(move || handle_http(&mut stream, &ctx));
-    }
-}
-
-fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<(String, String)>, String)> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let header_end = loop {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => {
-                raw.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
+    let server_ctx = Arc::clone(&ctx);
+    let server_handle = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !server_ctx.shutdown.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let c = Arc::clone(&server_ctx);
+                    thread::spawn(move || handle_http(&mut stream, &c));
                 }
-                if raw.len() > 65536 {
-                    return None;
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(50));
                 }
             }
         }
-    };
-    let headers_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-    let mut lines = headers_str.lines();
-    let mut first = lines.next().unwrap_or("").split_whitespace();
-    let method = first.next().unwrap_or("GET").to_string();
-    let raw_path = first.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/").to_string();
+    });
 
-    let mut headers = Vec::new();
-    let mut content_length: usize = 0;
-    let mut expect_continue = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            let vt = v.trim().to_string();
-            if kl == "content-length" {
-                content_length = vt.parse().unwrap_or(0).min(1_048_576);
-            } else if kl == "expect" && vt.to_ascii_lowercase().contains("100-continue") {
-                expect_continue = true;
+    if !cli.headless {
+        launch_native_window(&launch_url, &ctx.wallet_dir, 1340, 880);
+        while !ctx.shutdown.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(250));
+            let now = now_ms();
+            let closing = ctx.closing_since_ms.load(Ordering::Relaxed);
+            if closing > 0 && now.saturating_sub(closing) >= 4_000 {
+                ctx.miner.running.store(false, Ordering::SeqCst);
+                ctx.shutdown.store(true, Ordering::SeqCst);
+                break;
             }
-            headers.push((kl, vt));
+            let last_seen = ctx.last_ui_activity_ms.load(Ordering::Relaxed);
+            if last_seen > 0 && now.saturating_sub(last_seen) >= 120_000 {
+                ctx.miner.running.store(false, Ordering::SeqCst);
+                ctx.shutdown.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+    } else {
+        while !ctx.shutdown.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(250));
         }
     }
-    if expect_continue && raw.len() - header_end < content_length {
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = stream.flush();
-    }
-    while raw.len() - header_end < content_length {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => raw.extend_from_slice(&chunk[..n]),
-        }
-    }
-    let body = String::from_utf8_lossy(&raw[header_end..raw.len().min(header_end + content_length)])
-        .into_owned();
-    Some((method, path, headers, body))
+
+    ctx.miner.running.store(false, Ordering::SeqCst);
+    ctx.shutdown.store(true, Ordering::SeqCst);
+    let _ = server_handle.join();
 }
 
 fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
-    let Some((method, path, headers, body)) = read_request(stream) else {
+    let Some(req) = read_http_request(stream) else {
         return;
     };
+    let method = req.method;
+    let path = req.path;
+    let query = req.query;
+    let headers = req.headers;
+    let body = req.body;
 
     if method == "GET" && (path == "/" || path == "/index.html") {
+        ctx.last_ui_activity_ms.store(now_ms(), Ordering::Relaxed);
+        ctx.closing_since_ms.store(0, Ordering::Relaxed);
         send_http(stream, "200 OK", "text/html; charset=utf-8", APP_HTML);
         return;
     }
 
-    let expected_auth = format!("Bearer {}", ctx.auth_token);
-    let authed = headers
-        .iter()
-        .any(|(k, v)| k == "authorization" && v == &expected_auth);
-    if !authed {
+    let header_authed = is_bearer_authorized(&headers, &ctx.auth_token);
+    let bye_authed = method == "POST"
+        && path == "/api/bye"
+        && query_token_matches(query.as_deref(), &ctx.auth_token);
+    if !header_authed && !bye_authed {
         send_json(
             stream,
             "401 Unauthorized",
@@ -1171,7 +1178,19 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
         return;
     }
 
+    if path == "/api/bye" {
+        ctx.closing_since_ms.store(now_ms(), Ordering::Relaxed);
+        send_json(stream, "200 OK", &json!({ "ok": true }));
+        return;
+    }
+    ctx.last_ui_activity_ms.store(now_ms(), Ordering::Relaxed);
+    ctx.closing_since_ms.store(0, Ordering::Relaxed);
+
     match (method.as_str(), path.as_str()) {
+        ("POST", "/api/open-data-dir") => {
+            open_folder_in_file_manager(&ctx.wallet_dir.display().to_string());
+            send_json(stream, "200 OK", &json!({ "ok": true }));
+        }
         ("GET", "/api/state") => send_json(stream, "200 OK", &build_state(ctx)),
         ("GET", "/api/network-params") => {
             send_json(stream, "200 OK", &currency_spec_json(ctx.network));
@@ -1946,6 +1965,8 @@ fn build_state(ctx: &AppContext) -> Value {
                             "address": w.address,
                             "address_type": format!("{:?}", w.address_type),
                             "derivation_path": w.derivation_path,
+                            "total_units": total,
+                            "spendable_units": spendable,
                             "total_formatted": format_coins(total),
                             "spendable_formatted": format_coins(spendable),
                             "immature_formatted": format_coins(total.saturating_sub(spendable)),
@@ -1974,8 +1995,10 @@ fn build_state(ctx: &AppContext) -> Value {
                             "name": a.name,
                             "scheme": format!("{:?}", a.scheme),
                             "keystore": format!("{:?}", a.keystore),
+                            "fingerprint": a.fingerprint,
                             "derivation_path": a.derivation_path,
                             "xpub": a.xpub,
+                            "policy_template": a.policy_template,
                             "descriptor": a.multipath_descriptor(),
                             "receive_address": recv0,
                             "balance": bal,

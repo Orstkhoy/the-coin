@@ -6,19 +6,22 @@ use clap::Parser;
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use the_coin::block::Block;
 use the_coin::blockchain::Blockchain;
 use the_coin::constants::{block_subsidy, format_coins, parse_coins, Network, MAX_SUPPLY};
 use the_coin::crypto::{is_valid_address, AddressType};
+use the_coin::desktop::{
+    is_bearer_authorized, launch_native_window, now_ms, open_folder_in_file_manager,
+    query_token_matches, read_http_request,
+};
 use the_coin::difficulty::difficulty_ratio;
 use the_coin::network::{broadcast_tx, sync_from_peer};
 use the_coin::script::Script;
@@ -69,13 +72,6 @@ struct AppContext {
     shutdown: Arc<AtomicBool>,
     last_ui_activity_ms: Arc<AtomicU64>,
     closing_since_ms: Arc<AtomicU64>,
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[derive(Deserialize)]
@@ -162,80 +158,6 @@ fn default_data_dir(network: Network) -> PathBuf {
     } else {
         PathBuf::from(".the-coin-miner").join(net_folder)
     }
-}
-
-#[cfg(target_os = "windows")]
-fn find_app_browser() -> Option<PathBuf> {
-    let mut candidates = vec![
-        PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-        PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
-        PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-        PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
-    ];
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(&local).join(r"Microsoft\Edge\Application\msedge.exe"));
-        candidates.push(PathBuf::from(&local).join(r"Google\Chrome\Application\chrome.exe"));
-        candidates.push(
-            PathBuf::from(&local).join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
-        );
-    }
-    candidates.into_iter().find(|p| p.exists())
-}
-
-#[cfg(target_os = "macos")]
-fn find_app_browser() -> Option<PathBuf> {
-    let candidates = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-    ];
-    candidates.iter().map(PathBuf::from).find(|p| p.exists())
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn find_app_browser() -> Option<PathBuf> {
-    let candidates = [
-        "/usr/bin/google-chrome",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-        "/usr/bin/microsoft-edge",
-        "/usr/bin/brave-browser",
-    ];
-    candidates.iter().map(PathBuf::from).find(|p| p.exists())
-}
-
-fn launch_desktop_window(url: &str, data_dir: &Path) {
-    if let Some(browser) = find_app_browser() {
-        let profile_dir = data_dir.join("ui-window-profile");
-        let _ = std::fs::create_dir_all(&profile_dir);
-        let child = Command::new(browser)
-            .arg(format!("--app={url}"))
-            .arg("--window-size=1280,860")
-            .arg(format!("--user-data-dir={}", profile_dir.display()))
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-extensions")
-            .spawn();
-        if child.is_ok() {
-            return;
-        }
-    }
-    // Fallback: open in system default browser.
-    #[cfg(target_os = "windows")]
-    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(url).spawn();
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = Command::new("xdg-open").arg(url).spawn();
-}
-
-fn open_folder_in_file_manager(dir: &str) {
-    #[cfg(target_os = "windows")]
-    let _ = Command::new("explorer.exe").arg(dir).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(dir).spawn();
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let _ = Command::new("xdg-open").arg(dir).spawn();
 }
 
 fn main() {
@@ -374,7 +296,7 @@ fn main() {
     // Lifecycle is tracked via UI heartbeat + pagehide beacon (never launcher PID,
     // which exits early when Edge/Chrome Startup Boost hands off to an existing process).
     if !cli.headless {
-        launch_desktop_window(&launch_url, &data_dir);
+        launch_native_window(&launch_url, &data_dir, 1320, 860);
         while !ctx.shutdown.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(250));
             let now = now_ms();
@@ -402,78 +324,15 @@ fn main() {
     let _ = server_handle.join();
 }
 
-fn read_request(
-    stream: &mut TcpStream,
-) -> Option<(String, String, Option<String>, Vec<(String, String)>, String)> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let header_end = loop {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => {
-                raw.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-                if raw.len() > 65536 {
-                    return None;
-                }
-            }
-        }
-    };
-    let headers_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-    let mut lines = headers_str.lines();
-    let mut first = lines.next().unwrap_or("").split_whitespace();
-    let method = first.next().unwrap_or("GET").to_string();
-    let raw_path = first.next().unwrap_or("/");
-    let (path_part, query_part) = match raw_path.split_once('?') {
-        Some((p, q)) => (p.to_string(), Some(q.to_string())),
-        None => (raw_path.to_string(), None),
-    };
-
-    let mut headers = Vec::new();
-    let mut content_length: usize = 0;
-    let mut expect_continue = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            let vt = v.trim().to_string();
-            if kl == "content-length" {
-                content_length = vt.parse().unwrap_or(0).min(1_048_576);
-            } else if kl == "expect" && vt.to_ascii_lowercase().contains("100-continue") {
-                expect_continue = true;
-            }
-            headers.push((kl, vt));
-        }
-    }
-    if expect_continue && raw.len() - header_end < content_length {
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = stream.flush();
-    }
-    while raw.len() - header_end < content_length {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => raw.extend_from_slice(&chunk[..n]),
-        }
-    }
-    let body = String::from_utf8_lossy(&raw[header_end..raw.len().min(header_end + content_length)])
-        .into_owned();
-    Some((method, path_part, query_part, headers, body))
-}
-
-fn query_token_matches(query: Option<&str>, expected: &str) -> bool {
-    let Some(q) = query else { return false };
-    q.split('&').any(|pair| {
-        matches!(pair.split_once('='), Some(("token", val)) if val == expected)
-    })
-}
-
 fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
-    let Some((method, path, query, headers, body)) = read_request(stream) else {
+    let Some(req) = read_http_request(stream) else {
         return;
     };
+    let method = req.method;
+    let path = req.path;
+    let query = req.query;
+    let headers = req.headers;
+    let body = req.body;
 
     if method == "GET" && (path == "/" || path == "/index.html") {
         ctx.last_ui_activity_ms.store(now_ms(), Ordering::Relaxed);
@@ -482,10 +341,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
         return;
     }
 
-    let expected_auth = format!("Bearer {}", ctx.auth_token);
-    let header_authed = headers
-        .iter()
-        .any(|(k, v)| k == "authorization" && v == &expected_auth);
+    let header_authed = is_bearer_authorized(&headers, &ctx.auth_token);
     let bye_authed = method == "POST"
         && path == "/api/bye"
         && query_token_matches(query.as_deref(), &ctx.auth_token);

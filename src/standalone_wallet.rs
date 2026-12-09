@@ -304,7 +304,7 @@ impl WalletAccount {
             .map_err(|e| e.to_string())?;
         // Verify with Ledger's paranoid_client independent check!
         policy
-            .check_address(is_change, index, &btc_addr.as_unchecked())
+            .check_address(is_change, index, btc_addr.as_unchecked())
             .map_err(|e| format!("paranoid address check failed: {e}"))?;
         let address = address_from_bitcoin_script(&spk, self.network)?;
 
@@ -436,10 +436,24 @@ impl StandaloneVault {
         let json_str = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, json_str).map_err(|e| e.to_string())?;
-        if path.exists() {
-            let _ = fs::remove_file(&path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
-        fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        if let Err(_err) = fs::rename(&tmp, &path) {
+            #[cfg(windows)]
+            {
+                if path.exists() {
+                    let _ = fs::remove_file(&path);
+                }
+                fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(_err.to_string());
+            }
+        }
         Ok(())
     }
 
@@ -728,7 +742,7 @@ pub fn decode_wif(wif: &str) -> Result<([u8; 32], bool, Network), String> {
     }
     let body_len = bytes.len() - 4;
     let chk = sha256d(&bytes[..body_len]);
-    if &bytes[body_len..] != &chk[..4] {
+    if bytes[body_len..] != chk[..4] {
         return Err("WIF checksum mismatch".into());
     }
     let net = match bytes[0] {
