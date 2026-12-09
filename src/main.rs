@@ -438,7 +438,7 @@ fn run() -> Result<(), String> {
         }
 
         Commands::Explorer { listen } => {
-            run_explorer(&listen, storage, cli.wallet_passphrase)?;
+            run_explorer(&listen, storage)?;
         }
 
         Commands::Serve {
@@ -463,7 +463,7 @@ fn run() -> Result<(), String> {
                     eprintln!("[Serve][P2P] Error: {e}");
                 }
             });
-            run_explorer(&web_addr, storage, cli.wallet_passphrase)?;
+            run_explorer(&web_addr, storage)?;
         }
 
         Commands::Mempool => {

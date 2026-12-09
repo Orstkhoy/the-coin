@@ -959,7 +959,7 @@
       <div class="nav-right">
         <span class="pill pill-net" id="net-pill">SYNCING</span>
         <span class="pill"><span class="pulse-dot" aria-hidden="true"></span><span id="sync-status">Live Node</span></span>
-        <button type="button" class="btn btn-primary" id="mine-btn" hidden>⛏ Mine Block</button>
+        <span class="pill" style="border-color:rgba(34,197,94,0.35);color:#86efac;">🔒 Zero-Knowledge</span>
         <a class="btn" href="https://github.com/Orstkhoy/the-coin" target="_blank" rel="noopener">GitHub</a>
       </div>
     </div>
@@ -1040,7 +1040,7 @@
     <section aria-label="Explorer Views">
       <div class="tabs-bar" role="tablist" aria-label="Explorer Sections" id="tablist">
         <button type="button" role="tab" id="tab-blocks" aria-selected="true" tabindex="0">Recent Blocks</button>
-        <button type="button" role="tab" id="tab-wallet" aria-selected="false" tabindex="-1">Wallet &amp; Send</button>
+        <button type="button" role="tab" id="tab-wallet" aria-selected="false" tabindex="-1">Client-Side Wallet</button>
         <button type="button" role="tab" id="tab-mempool" aria-selected="false" tabindex="-1">Mempool (<span id="mempool-tab-count">0</span>)</button>
         <button type="button" role="tab" id="tab-protocol" aria-selected="false" tabindex="-1">Protocol &amp; Specs</button>
         <button type="button" role="tab" id="tab-join" aria-selected="false" tabindex="-1">Join &amp; Mine</button>
@@ -1069,108 +1069,38 @@
         </div>
       </div>
 
-      <!-- Tab 2: Wallet & Send -->
+      <!-- Tab 2: 100% Client-Side Zero-Server-Knowledge Wallet Generator -->
       <div role="tabpanel" id="panel-wallet" aria-labelledby="tab-wallet" hidden="until-found">
         <div class="panel-inner">
-          <!-- Local Node Full Wallet & Send UI -->
-          <div id="local-wallet-view" class="wallet-grid" hidden>
+          <div class="wallet-grid">
             <div class="wallet-panel">
               <h3>
-                <span>My Local Wallets</span>
-                <button type="button" class="btn" id="btn-show-seed" style="padding:5px 10px;font-size:0.78rem;">🔑 HD Seed</button>
+                <span>100% Client-Side Wallet Generator</span>
+                <span class="tag tag-green">🔒 Never Touches Server</span>
               </h3>
-              <div id="hd-seed-banner" class="seed-box" hidden>
-                <div style="display:flex;justify-content:space-between;align-items:center;">
-                  <strong style="font-size:0.84rem;color:var(--accent-bright);">BIP39 12-Word Master Recovery Phrase</strong>
-                  <button type="button" class="chip" id="btn-copy-seed">Copy</button>
-                </div>
-                <div class="seed-words" id="hd-seed-text"></div>
+              <p style="margin:0;font-size:0.86rem;color:var(--text-soft);">
+                Keys are generated <strong>exclusively inside your browser</strong> using <code>window.crypto.getRandomValues</code> and pure-JS <code>secp256k1</code> elliptic-curve math. <strong>Zero network requests</strong> are sent — not even the server operator can ever see your private key.
+              </p>
+              <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-primary" id="btn-gen-client-wallet">⚡ Generate New Wallet Offline</button>
+                <button type="button" class="btn" id="btn-download-wallet" hidden>⬇ Download Backup JSON</button>
               </div>
-              <form id="create-wallet-form" style="display:grid;grid-template-columns:1fr 145px auto;gap:8px;align-items:end;">
-                <div class="field">
-                  <label for="new-wallet-name">New Wallet Label</label>
-                  <input id="new-wallet-name" type="text" placeholder="e.g. charlie" autocomplete="off" />
-                </div>
-                <div class="field">
-                  <label for="new-wallet-type">Address Type</label>
-                  <select id="new-wallet-type">
-                    <option value="segwit">SegWit (Bech32)</option>
-                    <option value="taproot">Taproot (Schnorr)</option>
-                    <option value="legacy">Legacy (P2PKH)</option>
-                  </select>
-                </div>
-                <button type="submit" class="btn btn-primary" style="height:40px;">+ Create</button>
-              </form>
-              <div class="wallet-list" id="wallet-list">
-                <div class="empty-state">Loading local wallets…</div>
-              </div>
+              <div id="client-wallet-out" hidden></div>
             </div>
 
             <div class="wallet-panel">
-              <h3><span>Send The Coin (COIN)</span> <span class="tag tag-sky">UTXO Signed</span></h3>
-              <form id="send-form" style="display:flex;flex-direction:column;gap:12px;">
-                <div class="field">
-                  <label for="send-from">From Wallet</label>
-                  <select id="send-from" required></select>
-                </div>
-                <div class="field">
-                  <label for="send-to">Recipient Address or Label</label>
-                  <input id="send-to" class="mono-in" type="text" required placeholder="bob or rcoin1... / coin1..." autocomplete="off" />
-                  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;" id="recipient-chips"></div>
-                </div>
-                <div class="field-row">
-                  <div class="field">
-                    <label for="send-amount">Amount (COIN)</label>
-                    <input id="send-amount" class="mono-in" type="text" required placeholder="5.0" />
-                  </div>
-                  <div class="field">
-                    <label for="send-fee">Miner Fee (COIN)</label>
-                    <input id="send-fee" class="mono-in" type="text" value="0.001" required />
-                  </div>
-                </div>
-                <div class="field">
-                  <label for="send-memo">Optional OP_RETURN Memo</label>
-                  <input id="send-memo" type="text" placeholder="On-chain note (optional)" autocomplete="off" />
-                </div>
-                <label class="checkbox-row">
-                  <input type="checkbox" id="send-rbf" checked />
-                  <span>Enable BIP125 Replace-By-Fee (RBF)</span>
-                </label>
-                <div id="send-status" class="status-banner" role="status"></div>
-                <button type="submit" class="btn btn-primary" id="btn-send-submit" style="padding:11px 16px;">Sign &amp; Broadcast Transaction</button>
-              </form>
-            </div>
-          </div>
+              <h3><span>Mine &amp; Send with Desktop App</span> <span class="tag tag-amber">Non-Custodial</span></h3>
+              <p style="margin:0;font-size:0.86rem;color:var(--text-soft);">
+                To keep your private keys 100% under your control (encrypted with ChaCha20-Poly1305), use the dedicated <strong>The Coin Wallet &amp; Miner Desktop App</strong> to import any key, manage BIP39 HD wallets, mine Mainnet blocks, and send transactions:
+              </p>
+              <div class="code-box" style="margin:0;"># Run the dedicated Wallet &amp; Miner Desktop App locally:
+the-coin-wallet --network mainnet
 
-          <!-- Public Internet Safe Standalone Wallet Generator -->
-          <div id="public-wallet-view" hidden>
-            <div class="wallet-grid">
-              <div class="wallet-panel">
-                <h3><span>Generate Standalone HD Wallet</span> <span class="tag tag-green">Zero Server Storage</span></h3>
-                <p style="margin:0;font-size:0.86rem;color:var(--text-soft);">
-                  This node is running in <strong>public mode</strong>. Generate a fresh BIP39 12-word recovery phrase and address below — keys are generated ephemerally and <strong>never saved</strong> on this server.
-                </p>
-                <form id="offline-wallet-form" style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;">
-                  <div class="field" style="flex:1;min-width:180px;">
-                    <label for="offline-wallet-type">Address Format</label>
-                    <select id="offline-wallet-type">
-                      <option value="segwit">Native SegWit v0 (Bech32)</option>
-                      <option value="taproot">Taproot v1 / BIP340 Schnorr (Bech32m)</option>
-                      <option value="legacy">Legacy P2PKH (Base58Check)</option>
-                    </select>
-                  </div>
-                  <button type="submit" class="btn btn-primary" style="height:40px;">Generate Fresh Wallet</button>
-                </form>
-                <div id="offline-wallet-out" hidden></div>
-              </div>
-              <div class="wallet-panel">
-                <h3><span>Send Coins (Non-Custodial)</span> <span class="tag tag-amber">Your Keys</span></h3>
-                <p style="margin:0;font-size:0.86rem;color:var(--text-soft);">
-                  For your security, a public seed node never holds your private keys. To restore your 12-word seed and send transactions from your own browser UI, run <strong>The Coin</strong> locally on your machine:
-                </p>
-                <div class="code-box" style="margin:0;">the-coin --network mainnet wallet init-hd --mnemonic "&lt;12 words&gt;"
-the-coin --network mainnet explorer --listen 127.0.0.1:8080</div>
-              </div>
+# Or import a browser-generated key into the CLI:
+the-coin --network mainnet wallet init-hd</div>
+              <p style="margin:0;font-size:0.8rem;color:var(--muted);">
+                Verify zero server traffic: open DevTools → Network tab, click <em>Generate New Wallet Offline</em>, and confirm 0 requests leave your browser.
+              </p>
             </div>
           </div>
         </div>
@@ -1569,207 +1499,218 @@ docker compose up -d --build</div>
       runSearch(document.getElementById('search-input').value);
     });
 
-    // Interactive Regtest Mining Button
-    const mineBtn = document.getElementById('mine-btn');
-    mineBtn.addEventListener('click', async () => {
-      mineBtn.disabled = true;
-      mineBtn.textContent = 'Mining…';
-      try {
-        const res = await fetch('/api/mine', { method: 'POST' });
-        const d = await res.json();
-        if (d.error) showToast(d.error);
-        else {
-          showToast(`Mined Block #${d.height} (${d.attempts} hashes)`);
-          await refresh();
-        }
-      } catch {
-        showToast('Mining request failed');
-      } finally {
-        mineBtn.disabled = false;
-        mineBtn.textContent = '⛏ Mine Block';
+    // --- 100% Client-Side Zero-Server-Knowledge secp256k1 + Bech32/Bech32m + Base58Check ---
+    let currentNetMeta = { network: 'Mainnet', p2pkh_version: 0x1C, bech32_hrp: 'coin' };
+    let lastGeneratedWallet = null;
+
+    const SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2Fn;
+    const SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141n;
+    const SECP_GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798n;
+    const SECP_GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8n;
+
+    function modP(a) { const r = a % SECP_P; return r >= 0n ? r : r + SECP_P; }
+    function modInvP(a) {
+      let t = 0n, newT = 1n, r = SECP_P, newR = modP(a);
+      while (newR !== 0n) {
+        const q = r / newR;
+        [t, newT] = [newT, t - q * newT];
+        [r, newR] = [newR, r - q * newR];
       }
-    });
+      return modP(t);
+    }
+    function pointAdd(p1, p2) {
+      if (!p1) return p2;
+      if (!p2) return p1;
+      const [x1, y1] = p1, [x2, y2] = p2;
+      if (x1 === x2 && y1 !== y2) return null;
+      const lam = x1 === x2
+        ? modP(3n * x1 * x1 * modInvP(2n * y1))
+        : modP((y2 - y1) * modInvP(x2 - x1));
+      const x3 = modP(lam * lam - x1 - x2);
+      const y3 = modP(lam * (x1 - x3) - y1);
+      return [x3, y3];
+    }
+    function scalarMulG(k) {
+      let res = null, addend = [SECP_GX, SECP_GY], n = k;
+      while (n > 0n) {
+        if (n & 1n) res = pointAdd(res, addend);
+        addend = pointAdd(addend, addend);
+        n >>= 1n;
+      }
+      return res;
+    }
+    function bigIntToBytes32(n) {
+      const hex = n.toString(16).padStart(64, '0');
+      const out = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+      return out;
+    }
+    function bytesToHex(b) { return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join(''); }
+    async function sha256Bytes(data) { return new Uint8Array(await crypto.subtle.digest('SHA-256', data)); }
 
-    // --- Wallet & Send Logic ---
-    let walletApiEnabled = false;
-
-    async function loadWallets() {
-      if (!walletApiEnabled) return;
-      try {
-        const res = await fetch('/api/wallets');
-        const d = await res.json();
-        if (d.error) return;
-        const listEl = document.getElementById('wallet-list');
-        const fromSel = document.getElementById('send-from');
-        const recipChips = document.getElementById('recipient-chips');
-        const prevFrom = fromSel.value;
-
-        if (!d.wallets.length) {
-          listEl.innerHTML = '<div class="empty-state">No wallets yet — create your first SegWit or Taproot wallet above!</div>';
-          fromSel.innerHTML = '<option value="">No wallets available</option>';
-          recipChips.innerHTML = '';
-          return;
+    // Pure-JS RIPEMD-160 (exact Bitcoin HASH160)
+    function ripemd160(msg) {
+      const r1=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,7,4,13,1,10,6,15,3,12,0,9,5,2,14,11,8,3,10,14,4,9,15,8,1,2,7,0,6,13,11,5,12,1,9,11,10,0,8,12,4,13,3,7,15,14,5,6,2,4,0,5,9,7,12,2,10,14,1,3,8,11,6,15,13];
+      const r2=[5,14,7,0,9,2,11,4,13,6,15,8,1,10,3,12,6,11,3,7,0,13,5,10,14,15,8,12,4,9,1,2,15,5,1,3,7,14,6,9,11,8,12,2,10,0,4,13,8,6,4,1,3,11,15,0,5,12,2,13,9,7,10,14,12,15,10,4,1,5,8,7,6,2,13,14,0,3,9,11];
+      const s1=[11,14,15,12,5,8,7,9,11,13,14,15,6,7,9,8,7,6,8,13,11,9,7,15,7,12,15,9,11,7,13,12,11,13,6,7,14,9,13,15,14,8,13,6,5,12,7,5,11,12,14,15,14,15,9,8,9,14,5,6,8,6,5,12,9,15,5,11,6,8,13,12,5,12,13,14,11,8,5,6];
+      const s2=[8,9,9,11,13,15,15,5,7,7,8,11,14,14,12,6,9,13,15,7,12,8,9,11,7,7,12,7,6,15,13,11,9,7,15,11,8,6,6,14,12,13,5,14,13,13,7,5,15,5,8,11,14,14,6,14,6,9,12,9,12,5,15,8,8,5,12,9,12,5,14,6,8,13,6,5,15,13,11,11];
+      const rotl=(x,n)=>((x<<n)|(x>>>(32-n)))>>>0;
+      const len=msg.length, bitLen=len*8;
+      const padLen=((len+9+63)&~63);
+      const buf=new Uint8Array(padLen); buf.set(msg); buf[len]=0x80;
+      const dv=new DataView(buf.buffer);
+      dv.setUint32(padLen-8, bitLen>>>0, true); dv.setUint32(padLen-4, Math.floor(bitLen/0x100000000), true);
+      let h0=0x67452301,h1=0xefcdab89,h2=0x98badcfe,h3=0x10325476,h4=0xc3d2e1f0;
+      const x=new Uint32Array(16);
+      for(let o=0;o<padLen;o+=64){
+        for(let i=0;i<16;i++) x[i]=dv.getUint32(o+i*4,true);
+        let a1=h0,b1=h1,c1=h2,d1=h3,e1=h4, a2=h0,b2=h1,c2=h2,d2=h3,e2=h4;
+        for(let j=0;j<80;j++){
+          let f1,k1,f2,k2;
+          if(j<16){f1=b1^c1^d1;k1=0; f2=b2^(c2|(~d2));k2=0x50a28be6;}
+          else if(j<32){f1=(b1&c1)|((~b1)&d1);k1=0x5a827999; f2=(b2&d2)|(c2&(~d2));k2=0x5c4dd124;}
+          else if(j<48){f1=(b1|(~c1))^d1;k1=0x6ed9eba1; f2=(b2|(~c2))^d2;k2=0x6d703ef3;}
+          else if(j<64){f1=(b1&d1)|(c1&(~d1));k1=0x8f1bbcdc; f2=(b2&c2)|((~b2)&d2);k2=0x7a6d76e9;}
+          else {f1=b1^(c1|(~d1));k1=0xa953fd4e; f2=b2^c2^d2;k2=0;}
+          let t1=(rotl((a1+f1+x[r1[j]]+k1)>>>0,s1[j])+e1)>>>0;
+          a1=e1;e1=d1;d1=rotl(c1,10);c1=b1;b1=t1;
+          let t2=(rotl((a2+f2+x[r2[j]]+k2)>>>0,s2[j])+e2)>>>0;
+          a2=e2;e2=d2;d2=rotl(c2,10);c2=b2;b2=t2;
         }
-
-        listEl.innerHTML = d.wallets.map((w) => `
-          <div class="wallet-item">
-            <div class="wallet-item-head">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <strong>${esc(w.label)}</strong>
-                <span class="tag ${w.address_type === 'Taproot' ? 'tag-violet' : w.address_type === 'Segwit' ? 'tag-sky' : 'tag-amber'}">${esc(w.address_type)}</span>
-                ${w.derivation_path ? `<span class="mono" style="font-size:0.74rem;color:var(--muted);">${esc(w.derivation_path)}</span>` : ''}
-              </div>
-              <strong class="mono" style="color:var(--green);">${esc(w.total_formatted)}</strong>
-            </div>
-            <div class="wallet-addr-row mono">
-              <span>${esc(w.address)}</span>
-              <div style="display:flex;gap:6px;flex-shrink:0;">
-                <button type="button" class="chip" data-w-copy="${esc(w.address)}">Copy</button>
-                <button type="button" class="chip" data-w-inspect="${esc(w.address)}">UTXOs (${w.utxo_count})</button>
-              </div>
-            </div>
-          </div>
-        `).join('');
-
-        listEl.querySelectorAll('[data-w-copy]').forEach((b) => {
-          b.addEventListener('click', () => copyText(b.dataset.wCopy));
-        });
-        listEl.querySelectorAll('[data-w-inspect]').forEach((b) => {
-          b.addEventListener('click', () => runSearch(b.dataset.wInspect));
-        });
-
-        fromSel.innerHTML = d.wallets.map((w) =>
-          `<option value="${esc(w.address)}">${esc(w.label)} — ${esc(w.spendable_formatted)} (${esc(shortHash(w.address, 14))})</option>`
-        ).join('');
-        if (prevFrom && d.wallets.some((w) => w.address === prevFrom)) {
-          fromSel.value = prevFrom;
-        }
-
-        recipChips.innerHTML = d.wallets.map((w) =>
-          `<button type="button" class="chip" data-fill-to="${esc(w.address)}">To: ${esc(w.label)}</button>`
-        ).join('');
-        recipChips.querySelectorAll('[data-fill-to]').forEach((b) => {
-          b.addEventListener('click', () => {
-            document.getElementById('send-to').value = b.dataset.fillTo;
-          });
-        });
-      } catch {}
+        const t=(h1+c1+d2)>>>0;
+        h1=(h2+d1+e2)>>>0; h2=(h3+e1+a2)>>>0; h3=(h4+a1+b2)>>>0; h4=(h0+b1+c2)>>>0; h0=t;
+      }
+      const out=new Uint8Array(20), ov=new DataView(out.buffer);
+      ov.setUint32(0,h0,true);ov.setUint32(4,h1,true);ov.setUint32(8,h2,true);ov.setUint32(12,h3,true);ov.setUint32(16,h4,true);
+      return out;
     }
 
-    document.getElementById('btn-show-seed').addEventListener('click', async () => {
-      const box = document.getElementById('hd-seed-banner');
-      if (!box.hidden) {
-        box.hidden = true;
-        return;
-      }
-      try {
-        const res = await fetch('/api/wallets/init-hd', { method: 'POST' });
-        const d = await res.json();
-        if (d.error) return showToast(d.error);
-        document.getElementById('hd-seed-text').textContent = d.mnemonic;
-        box.hidden = false;
-      } catch {
-        showToast('Could not load HD seed');
-      }
-    });
+    const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+    function base58Encode(bytes) {
+      let n = 0n;
+      for (const b of bytes) n = (n << 8n) | BigInt(b);
+      let s = '';
+      while (n > 0n) { s = B58[Number(n % 58n)] + s; n /= 58n; }
+      for (const b of bytes) { if (b === 0) s = '1' + s; else break; }
+      return s;
+    }
+    async function encodeBase58Check(version, hash20) {
+      const payload = new Uint8Array(21);
+      payload[0] = version; payload.set(hash20, 1);
+      const chk = await sha256Bytes(await sha256Bytes(payload));
+      const full = new Uint8Array(25);
+      full.set(payload); full.set(chk.slice(0, 4), 21);
+      return base58Encode(full);
+    }
 
-    document.getElementById('btn-copy-seed').addEventListener('click', () => {
-      copyText(document.getElementById('hd-seed-text').textContent);
-    });
-
-    document.getElementById('create-wallet-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const name = document.getElementById('new-wallet-name').value.trim();
-      const type = document.getElementById('new-wallet-type').value;
-      try {
-        const res = await fetch('/api/wallets/new', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: name || null, type }),
-        });
-        const d = await res.json();
-        if (d.error) return showToast(d.error);
-        document.getElementById('new-wallet-name').value = '';
-        showToast(`Created ${d.address_type} wallet: ${d.label || shortHash(d.address, 12)}`);
-        await loadWallets();
-      } catch {
-        showToast('Failed to create wallet');
+    const BECH32_CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+    function bech32Polymod(vals) {
+      const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+      let chk = 1;
+      for (const v of vals) {
+        const top = chk >>> 25;
+        chk = ((chk & 0x1ffffff) << 5) ^ v;
+        for (let i = 0; i < 5; i++) if ((top >>> i) & 1) chk ^= GEN[i];
       }
-    });
+      return chk >>> 0;
+    }
+    function convertBits(data, fromBits, toBits) {
+      let acc = 0, bits = 0;
+      const out = [], maxv = (1 << toBits) - 1;
+      for (const v of data) {
+        acc = (acc << fromBits) | v; bits += fromBits;
+        while (bits >= toBits) { bits -= toBits; out.push((acc >>> bits) & maxv); }
+      }
+      if (bits > 0) out.push((acc << (toBits - bits)) & maxv);
+      return out;
+    }
+    function encodeSegwitAddress(hrp, witnessVer, program) {
+      const data = [witnessVer, ...convertBits(program, 8, 5)];
+      const hrpExp = [];
+      for (let i = 0; i < hrp.length; i++) hrpExp.push(hrp.charCodeAt(i) >> 5);
+      hrpExp.push(0);
+      for (let i = 0; i < hrp.length; i++) hrpExp.push(hrp.charCodeAt(i) & 31);
+      const spec = witnessVer === 0 ? 1 : 0x2bc830a3; // Bech32 vs Bech32m (BIP350)
+      const pm = bech32Polymod([...hrpExp, ...data, 0, 0, 0, 0, 0, 0]) ^ spec;
+      const chk = [];
+      for (let i = 0; i < 6; i++) chk.push((pm >>> (5 * (5 - i))) & 31);
+      return hrp + '1' + [...data, ...chk].map((d) => BECH32_CHARSET[d]).join('');
+    }
 
-    document.getElementById('send-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const banner = document.getElementById('send-status');
-      const btn = document.getElementById('btn-send-submit');
-      banner.className = 'status-banner';
+    async function generateWalletInBrowser() {
+      // Sample valid private scalar 1 <= k < SECP_N via browser CSPRNG
+      let k = 0n;
+      while (k === 0n || k >= SECP_N) {
+        const rnd = new Uint8Array(32);
+        crypto.getRandomValues(rnd);
+        k = BigInt('0x' + bytesToHex(rnd));
+      }
+      const privBytes = bigIntToBytes32(k);
+      const [px, py] = scalarMulG(k);
+      const xBytes = bigIntToBytes32(px);
+      const compressed = new Uint8Array(33);
+      compressed[0] = (py & 1n) === 0n ? 0x02 : 0x03;
+      compressed.set(xBytes, 1);
+
+      const pkh = ripemd160(await sha256Bytes(compressed));
+      const segwitAddr = encodeSegwitAddress(currentNetMeta.bech32_hrp, 0, pkh);
+      const taprootAddr = encodeSegwitAddress(currentNetMeta.bech32_hrp, 1, xBytes);
+      const legacyAddr = await encodeBase58Check(currentNetMeta.p2pkh_version, pkh);
+
+      return {
+        network: currentNetMeta.network,
+        private_key_hex: bytesToHex(privBytes),
+        public_key_hex: bytesToHex(compressed),
+        segwit_address: segwitAddr,
+        taproot_address: taprootAddr,
+        legacy_address: legacyAddr,
+        generated_at: new Date().toISOString(),
+        note: 'Generated 100% offline in-browser. Never share private_key_hex!',
+      };
+    }
+
+    document.getElementById('btn-gen-client-wallet').addEventListener('click', async () => {
+      const btn = document.getElementById('btn-gen-client-wallet');
       btn.disabled = true;
-      btn.textContent = 'Signing & Broadcasting…';
+      btn.textContent = 'Computing secp256k1…';
       try {
-        const payload = {
-          from: document.getElementById('send-from').value,
-          to: document.getElementById('send-to').value.trim(),
-          amount: document.getElementById('send-amount').value.trim(),
-          fee: document.getElementById('send-fee').value.trim(),
-          rbf: document.getElementById('send-rbf').checked,
-          memo: document.getElementById('send-memo').value.trim() || null,
-        };
-        const res = await fetch('/api/send', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        const d = await res.json();
-        if (d.error) {
-          banner.className = 'status-banner err';
-          banner.textContent = 'Error: ' + d.error;
-        } else {
-          banner.className = 'status-banner ok';
-          banner.innerHTML = `Transaction queued in mempool! <strong>${esc(d.amount_formatted)}</strong> (fee ${esc(d.fee_formatted)}, ${d.vsize} vB) — <button type="button" class="chip mono" id="btn-inspect-sent">${esc(shortHash(d.txid, 18))}</button>`;
-          document.getElementById('btn-inspect-sent').addEventListener('click', () => inspectTx(d.txid));
-          document.getElementById('send-amount').value = '';
-          document.getElementById('send-memo').value = '';
-          showToast('Signed tx added to mempool! Mine a block to confirm.');
-          await refresh();
-        }
-      } catch {
-        banner.className = 'status-banner err';
-        banner.textContent = 'Network error sending transaction.';
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Sign & Broadcast Transaction';
-      }
-    });
-
-    document.getElementById('offline-wallet-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const type = document.getElementById('offline-wallet-type').value;
-      const out = document.getElementById('offline-wallet-out');
-      try {
-        const res = await fetch('/api/wallets/generate-offline', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type }),
-        });
-        const d = await res.json();
-        if (d.error) return showToast(d.error);
+        const w = await generateWalletInBrowser();
+        lastGeneratedWallet = w;
+        const out = document.getElementById('client-wallet-out');
         out.hidden = false;
         out.innerHTML = `
           <div class="seed-box">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <strong style="font-size:0.84rem;color:var(--accent-bright);">Save Your 12-Word BIP39 Recovery Phrase</strong>
-              <span class="tag tag-sky">${esc(d.address_type)} · ${esc(d.derivation_path)}</span>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:0.84rem;color:var(--accent-bright);">Private Key (Keep Secret — Never Leaves Browser)</strong>
+              <button type="button" class="chip" id="btn-copy-priv">Copy Key</button>
             </div>
-            <div class="seed-words">${esc(d.mnemonic)}</div>
-            <div class="kv" style="margin-top:4px;">
-              <div class="k">Your New ${esc(d.network)} Address</div>
-              <div class="v mono">${esc(d.address)}</div>
-            </div>
+            <div class="seed-words" style="word-break:break-all;">${esc(w.private_key_hex)}</div>
+            <div class="kv"><div class="k">Native SegWit v0 (Bech32 — Recommended)</div><div class="v mono">${esc(w.segwit_address)}</div></div>
+            <div class="kv"><div class="k">Taproot v1 / BIP340 Schnorr (Bech32m)</div><div class="v mono">${esc(w.taproot_address)}</div></div>
+            <div class="kv"><div class="k">Legacy P2PKH (Base58Check)</div><div class="v mono">${esc(w.legacy_address)}</div></div>
           </div>
         `;
-        showToast('Fresh standalone wallet generated!');
-      } catch {
-        showToast('Failed to generate wallet');
+        document.getElementById('btn-copy-priv').addEventListener('click', () => copyText(w.private_key_hex));
+        document.getElementById('btn-download-wallet').hidden = false;
+        showToast('Generated offline in browser (0 network requests)');
+      } catch (e) {
+        showToast('Key generation failed: ' + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '⚡ Generate New Wallet Offline';
       }
+    });
+
+    document.getElementById('btn-download-wallet').addEventListener('click', () => {
+      if (!lastGeneratedWallet) return;
+      const blob = new Blob([JSON.stringify(lastGeneratedWallet, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `the-coin-wallet-${lastGeneratedWallet.segwit_address.slice(0, 12)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('Wallet backup JSON downloaded');
     });
 
     // --- Live Refresh Loop ---
@@ -1779,14 +1720,14 @@ docker compose up -d --build</div>
         const d = await res.json();
         if (d.error) return;
 
-        walletApiEnabled = Boolean(d.wallet_api_enabled);
-        document.getElementById('local-wallet-view').hidden = !walletApiEnabled;
-        document.getElementById('public-wallet-view').hidden = walletApiEnabled;
-        if (walletApiEnabled) loadWallets();
+        currentNetMeta = {
+          network: d.network || 'Mainnet',
+          p2pkh_version: d.p2pkh_version ?? 0x1C,
+          bech32_hrp: d.bech32_hrp || 'coin',
+        };
 
         document.getElementById('net-pill').textContent = d.network;
         document.getElementById('sync-status').textContent = `Height #${d.height}`;
-        mineBtn.hidden = !(d.is_regtest && walletApiEnabled);
 
         document.getElementById('kpi-height').textContent = `#${d.height}`;
         document.getElementById('kpi-blocks-sub').textContent = `${d.blocks_count} verified block(s)`;

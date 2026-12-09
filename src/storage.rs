@@ -1,5 +1,7 @@
-//! Local persistent storage for blocks, mempool, network config, and plaintext or ChaCha20-encrypted wallets.
+//! Production-grade embedded ACID B-tree storage (`redb`) for scalable blockchain persistence,
+//! with automatic one-time migration from legacy `chain.json` and ChaCha20-Poly1305 encrypted wallets.
 
+use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,12 +14,22 @@ use crate::hd_wallet::{decrypt_with_passphrase, encrypt_with_passphrase, Encrypt
 use crate::transaction::Transaction;
 use crate::wallet::WalletStore;
 
+/// `redb` tables inside `chain.redb`:
+/// - `meta`: string keys ("network", "tip_height") -> JSON bytes
+/// - `blocks`: block height (`u64`) -> serialized `Block` bytes
+/// - `mempool`: txid (`&[u8]`) -> serialized `Transaction` bytes
+const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const BLOCKS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
+const MEMPOOL_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("mempool");
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("database error: {0}")]
+    Db(String),
     #[error("blockchain error: {0}")]
     Chain(#[from] ChainError),
     #[error("wallet encryption error: {0}")]
@@ -29,7 +41,7 @@ pub enum StorageError {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct StoredChain {
+struct LegacyStoredChain {
     network: Network,
     blocks: Vec<Block>,
 }
@@ -57,11 +69,15 @@ impl Storage {
         &self.data_dir
     }
 
-    fn chain_path(&self) -> PathBuf {
+    fn db_path(&self) -> PathBuf {
+        self.data_dir.join("chain.redb")
+    }
+
+    fn legacy_chain_path(&self) -> PathBuf {
         self.data_dir.join("chain.json")
     }
 
-    fn mempool_path(&self) -> PathBuf {
+    fn legacy_mempool_path(&self) -> PathBuf {
         self.data_dir.join("mempool.json")
     }
 
@@ -72,6 +88,11 @@ impl Storage {
     fn ensure_dir(&self) -> Result<(), StorageError> {
         fs::create_dir_all(&self.data_dir)?;
         Ok(())
+    }
+
+    fn open_db(&self) -> Result<Database, StorageError> {
+        self.ensure_dir()?;
+        Database::create(self.db_path()).map_err(|e| StorageError::Db(e.to_string()))
     }
 
     fn write_atomic(&self, path: &Path, contents: &str) -> Result<(), StorageError> {
@@ -86,40 +107,178 @@ impl Storage {
     }
 
     pub fn chain_exists(&self) -> bool {
-        self.chain_path().exists()
+        self.db_path().exists() || self.legacy_chain_path().exists()
     }
 
-    pub fn save_chain(&self, chain: &Blockchain) -> Result<(), StorageError> {
-        let stored = StoredChain {
-            network: chain.network,
-            blocks: chain.blocks.clone(),
+    /// Check if the wallet file on disk is currently encrypted with ChaCha20-Poly1305.
+    pub fn is_wallet_encrypted(&self) -> bool {
+        let path = self.wallets_path();
+        let Ok(raw) = fs::read_to_string(path) else {
+            return false;
         };
-        let chain_json = serde_json::to_string_pretty(&stored)?;
-        self.write_atomic(&self.chain_path(), &chain_json)?;
+        matches!(
+            serde_json::from_str::<StoredWalletFile>(&raw),
+            Ok(StoredWalletFile::Encrypted { .. })
+        )
+    }
 
-        let mempool_json = serde_json::to_string_pretty(&chain.mempool.transactions())?;
-        self.write_atomic(&self.mempool_path(), &mempool_json)?;
+    /// Persist the blockchain into `chain.redb` in a single ACID write transaction.
+    /// Incremental for normal tip appends (only writes new/changed blocks and prunes rolled-back heights).
+    pub fn save_chain(&self, chain: &Blockchain) -> Result<(), StorageError> {
+        let db = self.open_db()?;
+        let write_txn = db
+            .begin_write()
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+
+        {
+            let mut meta = write_txn
+                .open_table(META_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            let net_bytes = serde_json::to_vec(&chain.network)?;
+            meta.insert("network", net_bytes.as_slice())
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+
+            let mut blocks_tbl = write_txn
+                .open_table(BLOCKS_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+
+            // Remove any stale blocks above the new chain tip (in case of a reorg to a shorter height).
+            let new_len = chain.blocks.len() as u64;
+            let stale_heights: Vec<u64> = blocks_tbl
+                .range(new_len..)
+                .map_err(|e| StorageError::Db(e.to_string()))?
+                .filter_map(|res| res.ok().map(|(k, _)| k.value()))
+                .collect();
+            for h in stale_heights {
+                blocks_tbl
+                    .remove(h)
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+            }
+
+            // Write blocks (skip rewriting existing unchanged blocks by comparing serialized bytes only on reorg;
+            // for fast normal growth, check existing tip hash or write only missing heights from tip downward).
+            for block in chain.blocks.iter().rev() {
+                let encoded = serde_json::to_vec(block)?;
+                let already_same = blocks_tbl
+                    .get(block.height)
+                    .map_err(|e| StorageError::Db(e.to_string()))?
+                    .map(|existing| existing.value() == encoded.as_slice())
+                    .unwrap_or(false);
+                if already_same {
+                    // Since blocks are hash-linked, once an ancestor matches identically, all lower heights match too.
+                    break;
+                }
+                blocks_tbl
+                    .insert(block.height, encoded.as_slice())
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+            }
+
+            // Replace mempool table with current pending transactions.
+            let mut mp_tbl = write_txn
+                .open_table(MEMPOOL_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            let old_keys: Vec<Vec<u8>> = mp_tbl
+                .iter()
+                .map_err(|e| StorageError::Db(e.to_string()))?
+                .filter_map(|res| res.ok().map(|(k, _)| k.value().to_vec()))
+                .collect();
+            for k in old_keys {
+                mp_tbl
+                    .remove(k.as_slice())
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+            }
+            for tx in chain.mempool.transactions() {
+                let txid = tx.txid();
+                let encoded = serde_json::to_vec(&tx)?;
+                mp_tbl
+                    .insert(txid.as_slice(), encoded.as_slice())
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+            }
+        }
+
+        write_txn
+            .commit()
+            .map_err(|e| StorageError::Db(e.to_string()))?;
         Ok(())
     }
 
+    /// Load and verify the blockchain from `chain.redb` (automatically migrating legacy `chain.json` if present).
     pub fn load_chain(&self) -> Result<Blockchain, StorageError> {
-        let path = self.chain_path();
-        if !path.exists() {
+        if !self.db_path().exists() && self.legacy_chain_path().exists() {
+            return self.migrate_legacy_json();
+        }
+        if !self.db_path().exists() {
             return Err(StorageError::NotInitialized(
                 self.data_dir.display().to_string(),
             ));
         }
-        let raw = fs::read_to_string(&path)?;
-        let stored: StoredChain = serde_json::from_str(&raw)?;
 
-        let mempool: Vec<Transaction> = if self.mempool_path().exists() {
-            let mempool_raw = fs::read_to_string(self.mempool_path())?;
-            serde_json::from_str(&mempool_raw)?
+        let db = Database::open(self.db_path()).map_err(|e| StorageError::Db(e.to_string()))?;
+        let read_txn = db
+            .begin_read()
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+
+        let meta = read_txn
+            .open_table(META_TABLE)
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+        let net_raw = meta
+            .get("network")
+            .map_err(|e| StorageError::Db(e.to_string()))?
+            .ok_or_else(|| StorageError::Db("missing network metadata in chain.redb".into()))?;
+        let network: Network = serde_json::from_slice(net_raw.value())?;
+
+        let blocks_tbl = read_txn
+            .open_table(BLOCKS_TABLE)
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+        let mut blocks = Vec::new();
+        for entry in blocks_tbl
+            .iter()
+            .map_err(|e| StorageError::Db(e.to_string()))?
+        {
+            let (_, val) = entry.map_err(|e| StorageError::Db(e.to_string()))?;
+            let block: Block = serde_json::from_slice(val.value())?;
+            blocks.push(block);
+        }
+
+        let mp_tbl = read_txn
+            .open_table(MEMPOOL_TABLE)
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+        let mut mempool = Vec::new();
+        for entry in mp_tbl
+            .iter()
+            .map_err(|e| StorageError::Db(e.to_string()))?
+        {
+            let (_, val) = entry.map_err(|e| StorageError::Db(e.to_string()))?;
+            let tx: Transaction = serde_json::from_slice(val.value())?;
+            mempool.push(tx);
+        }
+
+        Ok(Blockchain::from_parts(network, blocks, mempool)?)
+    }
+
+    fn migrate_legacy_json(&self) -> Result<Blockchain, StorageError> {
+        let raw = fs::read_to_string(self.legacy_chain_path())?;
+        let stored: LegacyStoredChain = serde_json::from_str(&raw)?;
+        let mempool: Vec<Transaction> = if self.legacy_mempool_path().exists() {
+            let mp_raw = fs::read_to_string(self.legacy_mempool_path())?;
+            serde_json::from_str(&mp_raw)?
         } else {
             Vec::new()
         };
-
-        Ok(Blockchain::from_parts(stored.network, stored.blocks, mempool)?)
+        let chain = Blockchain::from_parts(stored.network, stored.blocks, mempool)?;
+        self.save_chain(&chain)?;
+        // Archive legacy files so future loads read straight from chain.redb.
+        let _ = fs::rename(
+            self.legacy_chain_path(),
+            self.data_dir.join("chain.json.migrated.bak"),
+        );
+        if self.legacy_mempool_path().exists() {
+            let _ = fs::rename(
+                self.legacy_mempool_path(),
+                self.data_dir.join("mempool.json.migrated.bak"),
+            );
+        }
+        Ok(chain)
     }
 
     /// Save wallets either in plaintext or encrypted with ChaCha20-Poly1305 if `passphrase` is provided.

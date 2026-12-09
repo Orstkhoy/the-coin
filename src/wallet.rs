@@ -191,6 +191,21 @@ impl WalletStore {
         wallet
     }
 
+    /// Import an existing raw 32-byte hex private key (e.g., generated offline in browser) into the store.
+    pub fn import_private_key_hex(
+        &mut self,
+        privkey_hex: &str,
+        label: Option<String>,
+        address_type: AddressType,
+        network: Network,
+    ) -> Result<Wallet, CryptoError> {
+        let raw = hex::decode(privkey_hex.trim()).map_err(|_| CryptoError::InvalidPrivateKey)?;
+        let arr: [u8; 32] = raw.try_into().map_err(|_| CryptoError::InvalidPrivateKey)?;
+        let wallet = Wallet::from_private_key(arr, label, address_type, network, Some("imported".into()))?;
+        self.wallets.insert(wallet.address.clone(), wallet.clone());
+        Ok(wallet)
+    }
+
     pub fn get(&self, address: &str) -> Option<&Wallet> {
         self.wallets.get(address)
     }

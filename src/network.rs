@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::block::{Block, BlockHeader};
 use crate::blockchain::Blockchain;
@@ -22,6 +23,48 @@ use crate::storage::Storage;
 use crate::transaction::Transaction;
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_PEERS: usize = 64;
+const MAX_KNOWN_PEERS: usize = 256;
+const MAX_P2P_CONNS_PER_MIN: u32 = 120;
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct IpRateLimiter {
+    window_secs: u64,
+    max_hits: u32,
+    hits: HashMap<String, (Instant, u32)>,
+}
+
+impl IpRateLimiter {
+    fn new(window_secs: u64, max_hits: u32) -> Self {
+        Self {
+            window_secs,
+            max_hits,
+            hits: HashMap::new(),
+        }
+    }
+
+    fn allow(&mut self, ip: &str) -> bool {
+        let now = Instant::now();
+        if self.hits.len() > 4096 {
+            self.hits
+                .retain(|_, (ts, _)| now.duration_since(*ts).as_secs() < self.window_secs);
+        }
+        let entry = self.hits.entry(ip.to_string()).or_insert((now, 0));
+        if now.duration_since(entry.0).as_secs() >= self.window_secs {
+            *entry = (now, 1);
+            true
+        } else {
+            entry.1 += 1;
+            entry.1 <= self.max_hits
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvItem {
@@ -211,6 +254,8 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
     let state = Arc::new(Mutex::new(chain));
     let known_peers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(peers.clone()));
     let ban_scores: Arc<Mutex<HashMap<String, u32>>> = Arc::new(Mutex::new(HashMap::new()));
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let mut rate_limiter = IpRateLimiter::new(60, MAX_P2P_CONNS_PER_MIN);
     let storage = Arc::new(storage);
 
     for peer in &peers {
@@ -250,6 +295,18 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
             eprintln!("[P2P] Dropped connection from banned peer {peer_ip}");
             continue;
         }
+        if !rate_limiter.allow(&peer_ip) {
+            eprintln!("[P2P] Rate-limited peer {peer_ip}");
+            continue;
+        }
+        if active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_PEERS {
+            eprintln!("[P2P] Connection cap ({MAX_CONCURRENT_PEERS}) reached; dropping {peer_ip}");
+            continue;
+        }
+        active_conns.fetch_add(1, Ordering::Relaxed);
+        let guard = ConnGuard(Arc::clone(&active_conns));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
         let state = Arc::clone(&state);
         let storage = Arc::clone(&storage);
@@ -258,6 +315,7 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
         let listen_copy = listen_addr.to_string();
 
         thread::spawn(move || {
+            let _conn_guard = guard;
             let Ok(msg) = read_message(&mut stream, network) else {
                 return;
             };
@@ -275,7 +333,7 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                 P2pMessage::Version { height, listen_addr: peer_listen, .. } => {
                     if let Some(addr) = peer_listen {
                         let mut kp = known_peers.lock().unwrap();
-                        if addr != listen_copy && !kp.contains(&addr) {
+                        if addr != listen_copy && !kp.contains(&addr) && kp.len() < MAX_KNOWN_PEERS {
                             kp.push(addr);
                         }
                     }
@@ -367,7 +425,7 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                 P2pMessage::Addr(addrs) => {
                     let mut kp = known_peers.lock().unwrap();
                     for a in addrs {
-                        if a != listen_copy && !kp.contains(&a) {
+                        if a != listen_copy && !kp.contains(&a) && kp.len() < MAX_KNOWN_PEERS {
                             kp.push(a);
                         }
                     }
