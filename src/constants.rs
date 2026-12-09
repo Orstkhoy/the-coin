@@ -88,7 +88,7 @@ impl Network {
                 coinbase_maturity: 100,
                 initial_bits: 0x1f00ffff, // 16-bit leading zeros (~65k hashes; retargets automatically as miners join)
                 pow_limit_bits: 0x1f7fffff,
-                default_seeds: &[], // Add your public seed VPS host:port here before deploying mainnet seeds
+                default_seeds: &["iriguchi.proxy.rlwy.net:57364"],
             },
             Network::Testnet => NetworkParams {
                 network: self,
