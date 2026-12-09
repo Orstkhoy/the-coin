@@ -5,11 +5,11 @@ COPY src ./src
 RUN cargo build --release
 
 FROM debian:bookworm-slim
-RUN useradd -m coin
+RUN useradd -m coin && mkdir -p /data && chown coin:coin /data
 USER coin
 WORKDIR /home/coin
 COPY --from=builder /app/target/release/the-coin /usr/local/bin/the-coin
 VOLUME ["/data"]
-EXPOSE 8333 8332 8080
+EXPOSE 8080 8333
 ENTRYPOINT ["the-coin", "--data-dir", "/data"]
-CMD ["--network", "mainnet", "node", "--listen", "0.0.0.0:8333"]
+CMD ["--network", "mainnet", "serve"]

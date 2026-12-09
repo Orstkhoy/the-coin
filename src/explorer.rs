@@ -1,14 +1,22 @@
-//! Built-in Web Portal & Block Explorer for The Coin (`the-coin explorer --listen 0.0.0.0:8080`).
+//! Built-in Web Portal, Block Explorer & Local Wallet Dashboard for The Coin.
 //!
-//! Endpoints:
-//! - `GET /`                    — Full Web Portal & Live Block Explorer UI
-//! - `GET /api/status`          — Network metrics, supply, halving countdown, recent blocks & mempool
-//! - `GET /api/block/<id>`      — Detailed block & transaction inspector (by height or hash)
-//! - `GET /api/tx/<txid>`       — Detailed transaction inspector + live SPV Merkle inclusion proof
-//! - `GET /api/balance/<addr>`  — Address type validation, balance & UTXO list
-//! - `GET /api/search/<query>`  — Universal search across block heights, block hashes, txids & addresses
-//! - `POST /api/mine`           — Interactive Regtest-only block mining button (disabled on Mainnet/Testnet)
+//! Public-safe endpoints (always enabled):
+//! - `GET /`                              — Full Web Portal, Live Block Explorer & Wallet UI
+//! - `GET /api/status`                    — Network metrics, supply, halving countdown, recent blocks & mempool
+//! - `GET /api/block/<id>`                — Detailed block & transaction inspector (by height or hash)
+//! - `GET /api/tx/<txid>`                 — Detailed transaction inspector + live SPV Merkle inclusion proof
+//! - `GET /api/balance/<addr>`            — Address type validation, balance & UTXO list
+//! - `GET /api/search/<query>`            — Universal search across block heights, block hashes, txids & addresses
+//! - `POST /api/wallets/generate-offline` — Generates a fresh standalone BIP39 HD wallet in memory (never saved to server)
+//!
+//! Local-node wallet endpoints (enabled automatically on 127.0.0.1/localhost only, disabled on public 0.0.0.0):
+//! - `GET /api/wallets`                   — List local node wallets with live confirmed & spendable balances
+//! - `POST /api/wallets/init-hd`          — Initialize a 12-word BIP39 HD seed in local wallet store
+//! - `POST /api/wallets/new`              — Create/derive a new Legacy, SegWit, or Taproot wallet locally
+//! - `POST /api/send`                     — Sign & queue a UTXO transaction from a local wallet
+//! - `POST /api/mine`                     — Interactive Regtest-only block mining button
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -16,61 +24,174 @@ use std::time::Duration;
 
 use crate::block::Block;
 use crate::blockchain::Blockchain;
-use crate::constants::{block_subsidy, format_coins, Network, MAX_BLOCK_WEIGHT, MAX_SUPPLY};
-use crate::crypto::{decode_address, hash_to_hex, AddressType, DecodedAddress};
+use crate::constants::{
+    block_subsidy, format_coins, parse_coins, Network, MAX_BLOCK_WEIGHT, MAX_SUPPLY,
+};
+use crate::crypto::{decode_address, hash_to_hex, is_valid_address, AddressType, DecodedAddress};
 use crate::difficulty::difficulty_ratio;
+use crate::hd_wallet::{generate_mnemonic, mnemonic_to_seed, ExtendedPrivateKey};
 use crate::merkle::verify_merkle_proof;
 use crate::script::{Opcode, Script};
 use crate::storage::Storage;
 use crate::transaction::Transaction;
+use crate::wallet::Wallet;
 
 const EXPLORER_HTML: &str = include_str!("explorer.html");
 
-pub fn run_explorer(listen_addr: &str, storage: Storage) -> Result<(), String> {
+fn is_loopback_bind(addr: &str) -> bool {
+    let host = addr.split(':').next().unwrap_or("");
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+pub fn run_explorer(
+    listen_addr: &str,
+    storage: Storage,
+    passphrase: Option<String>,
+) -> Result<(), String> {
+    let wallet_api_enabled = is_loopback_bind(listen_addr);
     let listener = TcpListener::bind(listen_addr)
         .map_err(|e| format!("failed to bind Block Explorer on {listen_addr}: {e}"))?;
-    println!("[Explorer] The Coin Web Portal & Block Explorer live at http://{listen_addr}");
+    println!(
+        "[Explorer] The Coin Web Portal & Block Explorer live at http://{listen_addr} (local_wallet_api={wallet_api_enabled})"
+    );
 
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
             continue;
         };
-        handle_request(&mut stream, &storage);
+        handle_request(
+            &mut stream,
+            &storage,
+            wallet_api_enabled,
+            passphrase.as_deref(),
+        );
     }
     Ok(())
 }
 
-fn handle_request(stream: &mut TcpStream, storage: &Storage) {
+#[derive(Debug, Deserialize)]
+struct NewWalletReq {
+    name: Option<String>,
+    #[serde(default = "default_segwit")]
+    r#type: String,
+}
+
+fn default_segwit() -> String {
+    "segwit".into()
+}
+
+#[derive(Debug, Deserialize)]
+struct SendReq {
+    from: String,
+    to: String,
+    amount: String,
+    #[serde(default = "default_fee")]
+    fee: String,
+    #[serde(default = "default_true")]
+    rbf: bool,
+    memo: Option<String>,
+}
+
+fn default_fee() -> String {
+    "0.001".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = [0u8; 8192];
-    let Ok(n) = stream.read(&mut buf) else {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    let header_end = loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if raw.len() > 65536 {
+                    return None;
+                }
+            }
+        }
+    };
+
+    let headers_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut first_line = headers_str.lines().next().unwrap_or("").split_whitespace();
+    let method = first_line.next().unwrap_or("GET").to_string();
+    let raw_path = first_line.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or("/").to_string();
+
+    let mut content_length: usize = 0;
+    let mut expect_continue = false;
+    for line in headers_str.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(val) = lower.strip_prefix("content-length:") {
+            content_length = val.trim().parse().unwrap_or(0).min(1_048_576);
+        } else if lower.starts_with("expect:") && lower.contains("100-continue") {
+            expect_continue = true;
+        }
+    }
+
+    if expect_continue && raw.len() - header_end < content_length {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = stream.flush();
+    }
+
+    while raw.len() - header_end < content_length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+        }
+    }
+
+    let body_slice = &raw[header_end..raw.len().min(header_end + content_length)];
+    let body = String::from_utf8_lossy(body_slice).into_owned();
+    Some((method, path, body))
+}
+
+fn handle_request(
+    stream: &mut TcpStream,
+    storage: &Storage,
+    wallet_api_enabled: bool,
+    passphrase: Option<&str>,
+) {
+    let Some((method, path, body)) = read_http_request(stream) else {
         return;
     };
-    if n == 0 {
-        return;
-    }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/");
 
-    match (method, path) {
+    match (method.as_str(), path.as_str()) {
         ("GET", "/" | "/index.html") => {
             send_http(stream, "200 OK", "text/html; charset=utf-8", EXPLORER_HTML);
         }
         ("GET", "/api/status") => match storage.load_chain() {
-            Ok(chain) => send_json(stream, "200 OK", &build_status(&chain)),
-            Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+            Ok(chain) => send_json(stream, "200 OK", &build_status(&chain, wallet_api_enabled)),
+            Err(e) => send_json(
+                stream,
+                "500 Internal Server Error",
+                &json!({ "error": e.to_string() }),
+            ),
         },
         ("GET", p) if p.starts_with("/api/block/") => {
             let id = percent_decode(p.trim_start_matches("/api/block/"));
             match storage.load_chain() {
                 Ok(chain) => match find_block(&chain, &id) {
                     Some(b) => send_json(stream, "200 OK", &block_detail_json(b)),
-                    None => send_json(stream, "404 Not Found", &json!({ "error": format!("Block '{id}' not found") })),
+                    None => send_json(
+                        stream,
+                        "404 Not Found",
+                        &json!({ "error": format!("Block '{id}' not found") }),
+                    ),
                 },
-                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+                Err(e) => send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                ),
             }
         }
         ("GET", p) if p.starts_with("/api/tx/") => {
@@ -78,9 +199,17 @@ fn handle_request(stream: &mut TcpStream, storage: &Storage) {
             match storage.load_chain() {
                 Ok(chain) => match find_tx_json(&chain, &txid) {
                     Some(v) => send_json(stream, "200 OK", &v),
-                    None => send_json(stream, "404 Not Found", &json!({ "error": format!("Transaction '{txid}' not found") })),
+                    None => send_json(
+                        stream,
+                        "404 Not Found",
+                        &json!({ "error": format!("Transaction '{txid}' not found") }),
+                    ),
                 },
-                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+                Err(e) => send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                ),
             }
         }
         ("GET", p) if p.starts_with("/api/balance/") => {
@@ -90,15 +219,25 @@ fn handle_request(stream: &mut TcpStream, storage: &Storage) {
                     Ok(v) => send_json(stream, "200 OK", &v),
                     Err(msg) => send_json(stream, "400 Bad Request", &json!({ "error": msg })),
                 },
-                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+                Err(e) => send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                ),
             }
         }
         ("GET", p) if p.starts_with("/api/search/") => {
-            let q = percent_decode(p.trim_start_matches("/api/search/")).trim().to_string();
+            let q = percent_decode(p.trim_start_matches("/api/search/"))
+                .trim()
+                .to_string();
             match storage.load_chain() {
                 Ok(chain) => {
                     if let Some(b) = find_block(&chain, &q) {
-                        send_json(stream, "200 OK", &json!({ "kind": "block", "data": block_detail_json(b) }));
+                        send_json(
+                            stream,
+                            "200 OK",
+                            &json!({ "kind": "block", "data": block_detail_json(b) }),
+                        );
                     } else if let Some(tx) = find_tx_json(&chain, &q) {
                         send_json(stream, "200 OK", &json!({ "kind": "tx", "data": tx }));
                     } else if let Ok(addr) = address_detail_json(&chain, &q) {
@@ -111,58 +250,420 @@ fn handle_request(stream: &mut TcpStream, storage: &Storage) {
                         );
                     }
                 }
-                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+                Err(e) => send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                ),
             }
         }
-        ("POST", "/api/mine") => match storage.load_chain() {
-            Ok(mut chain) => {
-                if chain.network != Network::Regtest {
-                    send_json(
-                        stream,
-                        "403 Forbidden",
-                        &json!({ "error": "Interactive browser mining is only enabled on Regtest" }),
-                    );
-                    return;
-                }
-                let miner_addr = match storage.load_wallets(None) {
-                    Ok(mut store) => {
-                        if let Some(w) = store.wallets.values().next() {
-                            w.address.clone()
-                        } else {
-                            let w = store.create_wallet(Some("explorer-miner".into()), AddressType::Segwit, chain.network);
-                            let _ = storage.save_wallets(&store, None);
-                            w.address
-                        }
-                    }
-                    Err(_) => {
-                        send_json(stream, "400 Bad Request", &json!({ "error": "Encrypted wallet cannot auto-mine from browser" }));
+        // Public-safe ephemeral wallet generator (never stored on server disk).
+        ("POST", "/api/wallets/generate-offline") => match storage.load_chain() {
+            Ok(chain) => {
+                let req: NewWalletReq = serde_json::from_str(&body).unwrap_or(NewWalletReq {
+                    name: None,
+                    r#type: "segwit".into(),
+                });
+                let addr_type = match AddressType::parse(&req.r#type) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        send_json(stream, "400 Bad Request", &json!({ "error": e }));
                         return;
                     }
                 };
-                match chain.mine_block(&miner_addr) {
-                    Ok((block, attempts)) => {
-                        let _ = storage.save_chain(&chain);
+                match generate_standalone_hd_wallet(addr_type, chain.network) {
+                    Ok(v) => send_json(stream, "200 OK", &v),
+                    Err(e) => send_json(
+                        stream,
+                        "500 Internal Server Error",
+                        &json!({ "error": e }),
+                    ),
+                }
+            }
+            Err(e) => send_json(
+                stream,
+                "500 Internal Server Error",
+                &json!({ "error": e.to_string() }),
+            ),
+        },
+        // Local-only node wallet management & send endpoints
+        ("GET", "/api/wallets") => {
+            if !wallet_api_enabled {
+                send_json(
+                    stream,
+                    "403 Forbidden",
+                    &json!({ "error": "Local node wallet API is disabled on public internet binds for security" }),
+                );
+                return;
+            }
+            match (storage.load_chain(), storage.load_wallets(passphrase)) {
+                (Ok(chain), Ok(store)) => {
+                    let list: Vec<Value> = store
+                        .wallets
+                        .values()
+                        .map(|w| {
+                            let total = chain
+                                .utxo_set
+                                .balance_of(&w.address, chain.network)
+                                .unwrap_or(0);
+                            let spendable = chain
+                                .utxo_set
+                                .spendable_balance_of(&w.address, chain.network, chain.height() + 1)
+                                .unwrap_or(0);
+                            let script = Script::from_address(&w.address, chain.network).ok();
+                            let utxo_count = script
+                                .map(|s| chain.utxo_set.find_by_script(&s).len())
+                                .unwrap_or(0);
+                            json!({
+                                "label": w.label.clone().unwrap_or_else(|| "unnamed".into()),
+                                "address": w.address,
+                                "address_type": format!("{:?}", w.address_type),
+                                "derivation_path": w.derivation_path,
+                                "total_units": total,
+                                "spendable_units": spendable,
+                                "total_formatted": format_coins(total),
+                                "spendable_formatted": format_coins(spendable),
+                                "utxo_count": utxo_count,
+                            })
+                        })
+                        .collect();
+                    send_json(
+                        stream,
+                        "200 OK",
+                        &json!({
+                            "hd_enabled": store.hd_mnemonic.is_some(),
+                            "wallets": list,
+                        }),
+                    );
+                }
+                (Err(e), _) | (_, Err(e)) => send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", "/api/wallets/init-hd") => {
+            if !wallet_api_enabled {
+                send_json(
+                    stream,
+                    "403 Forbidden",
+                    &json!({ "error": "Local node wallet API is disabled on public binds" }),
+                );
+                return;
+            }
+            match storage.load_wallets(passphrase) {
+                Ok(mut store) => {
+                    if let Some(ref existing) = store.hd_mnemonic {
                         send_json(
                             stream,
                             "200 OK",
-                            &json!({
-                                "height": block.height,
-                                "hash": block.hash_hex(),
-                                "attempts": attempts,
-                                "reward_to": miner_addr,
-                            }),
+                            &json!({ "already_initialized": true, "mnemonic": existing }),
                         );
+                        return;
                     }
-                    Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+                    match store.init_hd_seed(None, 12) {
+                        Ok(phrase) => {
+                            if let Err(e) = storage.save_wallets(&store, passphrase) {
+                                send_json(
+                                    stream,
+                                    "500 Internal Server Error",
+                                    &json!({ "error": e.to_string() }),
+                                );
+                                return;
+                            }
+                            send_json(
+                                stream,
+                                "200 OK",
+                                &json!({ "already_initialized": false, "mnemonic": phrase }),
+                            );
+                        }
+                        Err(e) => send_json(
+                            stream,
+                            "500 Internal Server Error",
+                            &json!({ "error": e.to_string() }),
+                        ),
+                    }
                 }
+                Err(e) => send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                ),
             }
-            Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
-        },
+        }
+        ("POST", "/api/wallets/new") => {
+            if !wallet_api_enabled {
+                send_json(
+                    stream,
+                    "403 Forbidden",
+                    &json!({ "error": "Local node wallet API is disabled on public binds" }),
+                );
+                return;
+            }
+            let req: NewWalletReq = match serde_json::from_str(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    send_json(
+                        stream,
+                        "400 Bad Request",
+                        &json!({ "error": format!("invalid request JSON: {e}") }),
+                    );
+                    return;
+                }
+            };
+            let addr_type = match AddressType::parse(&req.r#type) {
+                Ok(t) => t,
+                Err(e) => {
+                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                    return;
+                }
+            };
+            let label = req.name.and_then(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            });
+            match (storage.load_chain(), storage.load_wallets(passphrase)) {
+                (Ok(chain), Ok(mut store)) => {
+                    let w = store.create_wallet(label, addr_type, chain.network);
+                    if let Err(e) = storage.save_wallets(&store, passphrase) {
+                        send_json(
+                            stream,
+                            "500 Internal Server Error",
+                            &json!({ "error": e.to_string() }),
+                        );
+                        return;
+                    }
+                    send_json(
+                        stream,
+                        "200 OK",
+                        &json!({
+                            "label": w.label,
+                            "address": w.address,
+                            "address_type": format!("{:?}", w.address_type),
+                            "derivation_path": w.derivation_path,
+                        }),
+                    );
+                }
+                (Err(e), _) | (_, Err(e)) => send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", "/api/send") => {
+            if !wallet_api_enabled {
+                send_json(
+                    stream,
+                    "403 Forbidden",
+                    &json!({ "error": "Sending from server wallets is disabled on public binds" }),
+                );
+                return;
+            }
+            let req: SendReq = match serde_json::from_str(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    send_json(
+                        stream,
+                        "400 Bad Request",
+                        &json!({ "error": format!("invalid send JSON: {e}") }),
+                    );
+                    return;
+                }
+            };
+            let amount_units = match parse_coins(&req.amount) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                    return;
+                }
+            };
+            let fee_units = match parse_coins(&req.fee) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                    return;
+                }
+            };
+            match (storage.load_chain(), storage.load_wallets(passphrase)) {
+                (Ok(mut chain), Ok(store)) => {
+                    let Some(sender) = store.resolve(req.from.trim()) else {
+                        send_json(
+                            stream,
+                            "400 Bad Request",
+                            &json!({ "error": format!("Sender wallet '{}' not found", req.from) }),
+                        );
+                        return;
+                    };
+                    let recipient = if let Some(w) = store.resolve(req.to.trim()) {
+                        w.address.clone()
+                    } else if is_valid_address(req.to.trim(), chain.network) {
+                        req.to.trim().to_string()
+                    } else {
+                        send_json(
+                            stream,
+                            "400 Bad Request",
+                            &json!({ "error": format!("Invalid recipient address or wallet label '{}'", req.to) }),
+                        );
+                        return;
+                    };
+                    let memo_bytes = req.memo.and_then(|m| {
+                        let t = m.trim().to_string();
+                        if t.is_empty() { None } else { Some(t.into_bytes()) }
+                    });
+                    match chain.create_and_queue_tx(
+                        sender,
+                        &recipient,
+                        amount_units,
+                        fee_units,
+                        req.rbf,
+                        0,
+                        memo_bytes,
+                    ) {
+                        Ok(tx) => {
+                            if let Err(e) = storage.save_chain(&chain) {
+                                send_json(
+                                    stream,
+                                    "500 Internal Server Error",
+                                    &json!({ "error": e.to_string() }),
+                                );
+                                return;
+                            }
+                            send_json(
+                                stream,
+                                "200 OK",
+                                &json!({
+                                    "txid": tx.txid_hex(),
+                                    "wtxid": hash_to_hex(&tx.wtxid()),
+                                    "vsize": tx.vsize(),
+                                    "weight": tx.weight(),
+                                    "from": sender.address,
+                                    "to": recipient,
+                                    "amount_formatted": format_coins(amount_units),
+                                    "fee_formatted": format_coins(fee_units),
+                                }),
+                            );
+                        }
+                        Err(e) => send_json(
+                            stream,
+                            "400 Bad Request",
+                            &json!({ "error": e.to_string() }),
+                        ),
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", "/api/mine") => {
+            if !wallet_api_enabled {
+                send_json(
+                    stream,
+                    "403 Forbidden",
+                    &json!({ "error": "Interactive browser mining is only enabled locally" }),
+                );
+                return;
+            }
+            match storage.load_chain() {
+                Ok(mut chain) => {
+                    if chain.network != Network::Regtest {
+                        send_json(
+                            stream,
+                            "403 Forbidden",
+                            &json!({ "error": "Interactive browser mining is only enabled on Regtest" }),
+                        );
+                        return;
+                    }
+                    let miner_addr = match storage.load_wallets(passphrase) {
+                        Ok(mut store) => {
+                            if let Some(w) = store.wallets.values().next() {
+                                w.address.clone()
+                            } else {
+                                let w = store.create_wallet(
+                                    Some("explorer-miner".into()),
+                                    AddressType::Segwit,
+                                    chain.network,
+                                );
+                                let _ = storage.save_wallets(&store, passphrase);
+                                w.address
+                            }
+                        }
+                        Err(_) => {
+                            send_json(
+                                stream,
+                                "400 Bad Request",
+                                &json!({ "error": "Encrypted wallet cannot auto-mine without passphrase" }),
+                            );
+                            return;
+                        }
+                    };
+                    match chain.mine_block(&miner_addr) {
+                        Ok((block, attempts)) => {
+                            let _ = storage.save_chain(&chain);
+                            send_json(
+                                stream,
+                                "200 OK",
+                                &json!({
+                                    "height": block.height,
+                                    "hash": block.hash_hex(),
+                                    "attempts": attempts,
+                                    "reward_to": miner_addr,
+                                }),
+                            );
+                        }
+                        Err(e) => send_json(
+                            stream,
+                            "500 Internal Server Error",
+                            &json!({ "error": e.to_string() }),
+                        ),
+                    }
+                }
+                Err(e) => send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": e.to_string() }),
+                ),
+            }
+        }
         _ => send_http(stream, "404 Not Found", "text/plain; charset=utf-8", "Not Found"),
     }
 }
 
-fn build_status(chain: &Blockchain) -> Value {
+fn generate_standalone_hd_wallet(
+    addr_type: AddressType,
+    network: Network,
+) -> Result<Value, String> {
+    let mnemonic = generate_mnemonic(12).map_err(|e| e.to_string())?;
+    let seed = mnemonic_to_seed(&mnemonic, "").map_err(|e| e.to_string())?;
+    let master = ExtendedPrivateKey::from_seed(&seed).map_err(|e| e.to_string())?;
+    let purpose = match addr_type {
+        AddressType::Legacy => 44,
+        AddressType::Segwit => 84,
+        AddressType::Taproot => 86,
+    };
+    let coin_type = match network {
+        Network::Mainnet => 0,
+        Network::Testnet | Network::Regtest => 1,
+    };
+    let path = format!("m/{purpose}'/{coin_type}'/0'/0/0");
+    let child = master.derive_path(&path).map_err(|e| e.to_string())?;
+    let w = Wallet::from_private_key(child.key, None, addr_type, network, Some(path.clone()))
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "mnemonic": mnemonic,
+        "address": w.address,
+        "address_type": format!("{:?}", w.address_type),
+        "network": format!("{:?}", network),
+        "derivation_path": path,
+        "public_key": w.public_key_hex,
+    }))
+}
+
+fn build_status(chain: &Blockchain, wallet_api_enabled: bool) -> Value {
     let tip = chain.tip().ok();
     let params = chain.network.params();
     let height = chain.height();
@@ -206,6 +707,7 @@ fn build_status(chain: &Blockchain) -> Value {
     json!({
         "network": format!("{:?}", chain.network),
         "is_regtest": chain.network == Network::Regtest,
+        "wallet_api_enabled": wallet_api_enabled,
         "height": height,
         "blocks_count": chain.blocks.len(),
         "best_hash": tip.map(Block::hash_hex).unwrap_or_default(),
@@ -267,7 +769,10 @@ fn block_detail_json(b: &Block) -> Value {
     let txs: Vec<Value> = b.transactions.iter().map(tx_summary_json).collect();
     if let Some(obj) = base.as_object_mut() {
         obj.insert("version".into(), json!(format!("0x{:08x}", b.header.version)));
-        obj.insert("witness_commitment_valid".into(), json!(b.has_valid_witness_commitment()));
+        obj.insert(
+            "witness_commitment_valid".into(),
+            json!(b.has_valid_witness_commitment()),
+        );
         obj.insert("transactions".into(), json!(txs));
     }
     base
@@ -282,7 +787,10 @@ fn tx_summary_json(tx: &Transaction) -> Value {
             if o.script_pubkey.is_op_return() {
                 if let Some(Opcode::PushBytes(bytes)) = o.script_pubkey.ops.get(1) {
                     if bytes.starts_with(&[0xaa, 0x21, 0xa9, 0xed]) {
-                        return Some(format!("BIP141 Witness Commitment ({}...)", &hex::encode(&bytes[4..])[..16]));
+                        return Some(format!(
+                            "BIP141 Witness Commitment ({}...)",
+                            &hex::encode(&bytes[4..])[..16]
+                        ));
                     }
                     return Some(String::from_utf8_lossy(bytes).into_owned());
                 }
@@ -348,9 +856,12 @@ fn find_tx_json(chain: &Blockchain, query: &str) -> Option<Value> {
         return None;
     }
 
-    // Search confirmed blocks first.
     for block in &chain.blocks {
-        if let Some(tx) = block.transactions.iter().find(|t| t.txid_hex().starts_with(&q)) {
+        if let Some(tx) = block
+            .transactions
+            .iter()
+            .find(|t| t.txid_hex().starts_with(&q))
+        {
             let mut v = tx_summary_json(tx);
             let proof = chain.merkle_proof_for_tx(&tx.txid()).map(|p| {
                 let valid = verify_merkle_proof(&p);
@@ -367,21 +878,26 @@ fn find_tx_json(chain: &Blockchain, query: &str) -> Option<Value> {
                 obj.insert("status".into(), json!("Confirmed"));
                 obj.insert("block_height".into(), json!(block.height));
                 obj.insert("block_hash".into(), json!(block.hash_hex()));
-                obj.insert("confirmations".into(), json!(chain.height().saturating_sub(block.height) + 1));
+                obj.insert(
+                    "confirmations".into(),
+                    json!(chain.height().saturating_sub(block.height) + 1),
+                );
                 obj.insert("spv_proof".into(), json!(proof));
             }
             return Some(v);
         }
     }
 
-    // Search pending mempool.
     for entry in chain.mempool.entries.values() {
         if entry.tx.txid_hex().starts_with(&q) {
             let mut v = tx_summary_json(&entry.tx);
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("status".into(), json!("Unconfirmed (Mempool)"));
                 obj.insert("fee_formatted".into(), json!(format_coins(entry.fee)));
-                obj.insert("fee_rate".into(), json!((entry.fee_rate() * 100.0).round() / 100.0));
+                obj.insert(
+                    "fee_rate".into(),
+                    json!((entry.fee_rate() * 100.0).round() / 100.0),
+                );
                 obj.insert("confirmations".into(), json!(0));
             }
             return Some(v);
@@ -451,7 +967,12 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn send_json(stream: &mut TcpStream, status: &str, value: &Value) {
-    send_http(stream, status, "application/json; charset=utf-8", &value.to_string());
+    send_http(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        &value.to_string(),
+    );
 }
 
 fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {

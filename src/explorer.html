@@ -629,6 +629,161 @@
       color: var(--muted);
     }
 
+    /* Wallet & Send Tab Layout */
+    .wallet-grid {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 18px;
+      align-items: start;
+    }
+    @media (max-width: 880px) {
+      .wallet-grid { grid-template-columns: 1fr; }
+    }
+
+    .wallet-panel {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .wallet-panel h3 {
+      margin: 0;
+      font-size: 1.02rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .wallet-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .wallet-item {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      transition: border-color 0.15s;
+    }
+    .wallet-item:hover { border-color: var(--border-strong); }
+
+    .wallet-item-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .wallet-addr-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: #060a13;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 0.78rem;
+      word-break: break-all;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .field label {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--text-soft);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .field input, .field select {
+      width: 100%;
+      background: #060a13;
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      color: var(--text);
+      padding: 10px 12px;
+      font-size: 0.9rem;
+      font-family: var(--sans);
+      outline: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    .field input.mono-in { font-family: var(--mono); }
+    .field input:focus, .field select:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(247, 147, 26, 0.15);
+    }
+
+    .field-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    @media (max-width: 520px) { .field-row { grid-template-columns: 1fr; } }
+
+    .seed-box {
+      background: rgba(247, 147, 26, 0.08);
+      border: 1px solid rgba(247, 147, 26, 0.45);
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .seed-words {
+      font-family: var(--mono);
+      font-size: 0.9rem;
+      color: var(--accent-bright);
+      background: #05080f;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      line-height: 1.6;
+    }
+
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.85rem;
+      color: var(--text-soft);
+      cursor: pointer;
+    }
+    .checkbox-row input { width: auto; accent-color: var(--accent); }
+
+    .status-banner {
+      padding: 10px 13px;
+      border-radius: 9px;
+      font-size: 0.84rem;
+      display: none;
+    }
+    .status-banner.ok {
+      display: block;
+      background: var(--green-dim);
+      border: 1px solid rgba(34, 197, 94, 0.4);
+      color: #86efac;
+    }
+    .status-banner.err {
+      display: block;
+      background: rgba(248, 113, 113, 0.12);
+      border: 1px solid rgba(248, 113, 113, 0.4);
+      color: #fca5a5;
+    }
+
     /* Native Modal Dialog with Top-Layer Animations (Modern Web Guidance) */
     dialog {
       max-width: min(820px, calc(100vw - 28px));
@@ -885,6 +1040,7 @@
     <section aria-label="Explorer Views">
       <div class="tabs-bar" role="tablist" aria-label="Explorer Sections" id="tablist">
         <button type="button" role="tab" id="tab-blocks" aria-selected="true" tabindex="0">Recent Blocks</button>
+        <button type="button" role="tab" id="tab-wallet" aria-selected="false" tabindex="-1">Wallet &amp; Send</button>
         <button type="button" role="tab" id="tab-mempool" aria-selected="false" tabindex="-1">Mempool (<span id="mempool-tab-count">0</span>)</button>
         <button type="button" role="tab" id="tab-protocol" aria-selected="false" tabindex="-1">Protocol &amp; Specs</button>
         <button type="button" role="tab" id="tab-join" aria-selected="false" tabindex="-1">Join &amp; Mine</button>
@@ -913,7 +1069,114 @@
         </div>
       </div>
 
-      <!-- Tab 2: Mempool -->
+      <!-- Tab 2: Wallet & Send -->
+      <div role="tabpanel" id="panel-wallet" aria-labelledby="tab-wallet" hidden="until-found">
+        <div class="panel-inner">
+          <!-- Local Node Full Wallet & Send UI -->
+          <div id="local-wallet-view" class="wallet-grid" hidden>
+            <div class="wallet-panel">
+              <h3>
+                <span>My Local Wallets</span>
+                <button type="button" class="btn" id="btn-show-seed" style="padding:5px 10px;font-size:0.78rem;">🔑 HD Seed</button>
+              </h3>
+              <div id="hd-seed-banner" class="seed-box" hidden>
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <strong style="font-size:0.84rem;color:var(--accent-bright);">BIP39 12-Word Master Recovery Phrase</strong>
+                  <button type="button" class="chip" id="btn-copy-seed">Copy</button>
+                </div>
+                <div class="seed-words" id="hd-seed-text"></div>
+              </div>
+              <form id="create-wallet-form" style="display:grid;grid-template-columns:1fr 145px auto;gap:8px;align-items:end;">
+                <div class="field">
+                  <label for="new-wallet-name">New Wallet Label</label>
+                  <input id="new-wallet-name" type="text" placeholder="e.g. charlie" autocomplete="off" />
+                </div>
+                <div class="field">
+                  <label for="new-wallet-type">Address Type</label>
+                  <select id="new-wallet-type">
+                    <option value="segwit">SegWit (Bech32)</option>
+                    <option value="taproot">Taproot (Schnorr)</option>
+                    <option value="legacy">Legacy (P2PKH)</option>
+                  </select>
+                </div>
+                <button type="submit" class="btn btn-primary" style="height:40px;">+ Create</button>
+              </form>
+              <div class="wallet-list" id="wallet-list">
+                <div class="empty-state">Loading local wallets…</div>
+              </div>
+            </div>
+
+            <div class="wallet-panel">
+              <h3><span>Send The Coin (COIN)</span> <span class="tag tag-sky">UTXO Signed</span></h3>
+              <form id="send-form" style="display:flex;flex-direction:column;gap:12px;">
+                <div class="field">
+                  <label for="send-from">From Wallet</label>
+                  <select id="send-from" required></select>
+                </div>
+                <div class="field">
+                  <label for="send-to">Recipient Address or Label</label>
+                  <input id="send-to" class="mono-in" type="text" required placeholder="bob or rcoin1... / coin1..." autocomplete="off" />
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;" id="recipient-chips"></div>
+                </div>
+                <div class="field-row">
+                  <div class="field">
+                    <label for="send-amount">Amount (COIN)</label>
+                    <input id="send-amount" class="mono-in" type="text" required placeholder="5.0" />
+                  </div>
+                  <div class="field">
+                    <label for="send-fee">Miner Fee (COIN)</label>
+                    <input id="send-fee" class="mono-in" type="text" value="0.001" required />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="send-memo">Optional OP_RETURN Memo</label>
+                  <input id="send-memo" type="text" placeholder="On-chain note (optional)" autocomplete="off" />
+                </div>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="send-rbf" checked />
+                  <span>Enable BIP125 Replace-By-Fee (RBF)</span>
+                </label>
+                <div id="send-status" class="status-banner" role="status"></div>
+                <button type="submit" class="btn btn-primary" id="btn-send-submit" style="padding:11px 16px;">Sign &amp; Broadcast Transaction</button>
+              </form>
+            </div>
+          </div>
+
+          <!-- Public Internet Safe Standalone Wallet Generator -->
+          <div id="public-wallet-view" hidden>
+            <div class="wallet-grid">
+              <div class="wallet-panel">
+                <h3><span>Generate Standalone HD Wallet</span> <span class="tag tag-green">Zero Server Storage</span></h3>
+                <p style="margin:0;font-size:0.86rem;color:var(--text-soft);">
+                  This node is running in <strong>public mode</strong>. Generate a fresh BIP39 12-word recovery phrase and address below — keys are generated ephemerally and <strong>never saved</strong> on this server.
+                </p>
+                <form id="offline-wallet-form" style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;">
+                  <div class="field" style="flex:1;min-width:180px;">
+                    <label for="offline-wallet-type">Address Format</label>
+                    <select id="offline-wallet-type">
+                      <option value="segwit">Native SegWit v0 (Bech32)</option>
+                      <option value="taproot">Taproot v1 / BIP340 Schnorr (Bech32m)</option>
+                      <option value="legacy">Legacy P2PKH (Base58Check)</option>
+                    </select>
+                  </div>
+                  <button type="submit" class="btn btn-primary" style="height:40px;">Generate Fresh Wallet</button>
+                </form>
+                <div id="offline-wallet-out" hidden></div>
+              </div>
+              <div class="wallet-panel">
+                <h3><span>Send Coins (Non-Custodial)</span> <span class="tag tag-amber">Your Keys</span></h3>
+                <p style="margin:0;font-size:0.86rem;color:var(--text-soft);">
+                  For your security, a public seed node never holds your private keys. To restore your 12-word seed and send transactions from your own browser UI, run <strong>The Coin</strong> locally on your machine:
+                </p>
+                <div class="code-box" style="margin:0;">the-coin --network mainnet wallet init-hd --mnemonic "&lt;12 words&gt;"
+the-coin --network mainnet explorer --listen 127.0.0.1:8080</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Mempool -->
       <div role="tabpanel" id="panel-mempool" aria-labelledby="tab-mempool" hidden="until-found">
         <div class="panel-inner">
           <div id="mempool-content"></div>
@@ -1327,6 +1590,188 @@ docker compose up -d --build</div>
       }
     });
 
+    // --- Wallet & Send Logic ---
+    let walletApiEnabled = false;
+
+    async function loadWallets() {
+      if (!walletApiEnabled) return;
+      try {
+        const res = await fetch('/api/wallets');
+        const d = await res.json();
+        if (d.error) return;
+        const listEl = document.getElementById('wallet-list');
+        const fromSel = document.getElementById('send-from');
+        const recipChips = document.getElementById('recipient-chips');
+        const prevFrom = fromSel.value;
+
+        if (!d.wallets.length) {
+          listEl.innerHTML = '<div class="empty-state">No wallets yet — create your first SegWit or Taproot wallet above!</div>';
+          fromSel.innerHTML = '<option value="">No wallets available</option>';
+          recipChips.innerHTML = '';
+          return;
+        }
+
+        listEl.innerHTML = d.wallets.map((w) => `
+          <div class="wallet-item">
+            <div class="wallet-item-head">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <strong>${esc(w.label)}</strong>
+                <span class="tag ${w.address_type === 'Taproot' ? 'tag-violet' : w.address_type === 'Segwit' ? 'tag-sky' : 'tag-amber'}">${esc(w.address_type)}</span>
+                ${w.derivation_path ? `<span class="mono" style="font-size:0.74rem;color:var(--muted);">${esc(w.derivation_path)}</span>` : ''}
+              </div>
+              <strong class="mono" style="color:var(--green);">${esc(w.total_formatted)}</strong>
+            </div>
+            <div class="wallet-addr-row mono">
+              <span>${esc(w.address)}</span>
+              <div style="display:flex;gap:6px;flex-shrink:0;">
+                <button type="button" class="chip" data-w-copy="${esc(w.address)}">Copy</button>
+                <button type="button" class="chip" data-w-inspect="${esc(w.address)}">UTXOs (${w.utxo_count})</button>
+              </div>
+            </div>
+          </div>
+        `).join('');
+
+        listEl.querySelectorAll('[data-w-copy]').forEach((b) => {
+          b.addEventListener('click', () => copyText(b.dataset.wCopy));
+        });
+        listEl.querySelectorAll('[data-w-inspect]').forEach((b) => {
+          b.addEventListener('click', () => runSearch(b.dataset.wInspect));
+        });
+
+        fromSel.innerHTML = d.wallets.map((w) =>
+          `<option value="${esc(w.address)}">${esc(w.label)} — ${esc(w.spendable_formatted)} (${esc(shortHash(w.address, 14))})</option>`
+        ).join('');
+        if (prevFrom && d.wallets.some((w) => w.address === prevFrom)) {
+          fromSel.value = prevFrom;
+        }
+
+        recipChips.innerHTML = d.wallets.map((w) =>
+          `<button type="button" class="chip" data-fill-to="${esc(w.address)}">To: ${esc(w.label)}</button>`
+        ).join('');
+        recipChips.querySelectorAll('[data-fill-to]').forEach((b) => {
+          b.addEventListener('click', () => {
+            document.getElementById('send-to').value = b.dataset.fillTo;
+          });
+        });
+      } catch {}
+    }
+
+    document.getElementById('btn-show-seed').addEventListener('click', async () => {
+      const box = document.getElementById('hd-seed-banner');
+      if (!box.hidden) {
+        box.hidden = true;
+        return;
+      }
+      try {
+        const res = await fetch('/api/wallets/init-hd', { method: 'POST' });
+        const d = await res.json();
+        if (d.error) return showToast(d.error);
+        document.getElementById('hd-seed-text').textContent = d.mnemonic;
+        box.hidden = false;
+      } catch {
+        showToast('Could not load HD seed');
+      }
+    });
+
+    document.getElementById('btn-copy-seed').addEventListener('click', () => {
+      copyText(document.getElementById('hd-seed-text').textContent);
+    });
+
+    document.getElementById('create-wallet-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = document.getElementById('new-wallet-name').value.trim();
+      const type = document.getElementById('new-wallet-type').value;
+      try {
+        const res = await fetch('/api/wallets/new', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: name || null, type }),
+        });
+        const d = await res.json();
+        if (d.error) return showToast(d.error);
+        document.getElementById('new-wallet-name').value = '';
+        showToast(`Created ${d.address_type} wallet: ${d.label || shortHash(d.address, 12)}`);
+        await loadWallets();
+      } catch {
+        showToast('Failed to create wallet');
+      }
+    });
+
+    document.getElementById('send-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const banner = document.getElementById('send-status');
+      const btn = document.getElementById('btn-send-submit');
+      banner.className = 'status-banner';
+      btn.disabled = true;
+      btn.textContent = 'Signing & Broadcasting…';
+      try {
+        const payload = {
+          from: document.getElementById('send-from').value,
+          to: document.getElementById('send-to').value.trim(),
+          amount: document.getElementById('send-amount').value.trim(),
+          fee: document.getElementById('send-fee').value.trim(),
+          rbf: document.getElementById('send-rbf').checked,
+          memo: document.getElementById('send-memo').value.trim() || null,
+        };
+        const res = await fetch('/api/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const d = await res.json();
+        if (d.error) {
+          banner.className = 'status-banner err';
+          banner.textContent = 'Error: ' + d.error;
+        } else {
+          banner.className = 'status-banner ok';
+          banner.innerHTML = `Transaction queued in mempool! <strong>${esc(d.amount_formatted)}</strong> (fee ${esc(d.fee_formatted)}, ${d.vsize} vB) — <button type="button" class="chip mono" id="btn-inspect-sent">${esc(shortHash(d.txid, 18))}</button>`;
+          document.getElementById('btn-inspect-sent').addEventListener('click', () => inspectTx(d.txid));
+          document.getElementById('send-amount').value = '';
+          document.getElementById('send-memo').value = '';
+          showToast('Signed tx added to mempool! Mine a block to confirm.');
+          await refresh();
+        }
+      } catch {
+        banner.className = 'status-banner err';
+        banner.textContent = 'Network error sending transaction.';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Sign & Broadcast Transaction';
+      }
+    });
+
+    document.getElementById('offline-wallet-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const type = document.getElementById('offline-wallet-type').value;
+      const out = document.getElementById('offline-wallet-out');
+      try {
+        const res = await fetch('/api/wallets/generate-offline', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type }),
+        });
+        const d = await res.json();
+        if (d.error) return showToast(d.error);
+        out.hidden = false;
+        out.innerHTML = `
+          <div class="seed-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <strong style="font-size:0.84rem;color:var(--accent-bright);">Save Your 12-Word BIP39 Recovery Phrase</strong>
+              <span class="tag tag-sky">${esc(d.address_type)} · ${esc(d.derivation_path)}</span>
+            </div>
+            <div class="seed-words">${esc(d.mnemonic)}</div>
+            <div class="kv" style="margin-top:4px;">
+              <div class="k">Your New ${esc(d.network)} Address</div>
+              <div class="v mono">${esc(d.address)}</div>
+            </div>
+          </div>
+        `;
+        showToast('Fresh standalone wallet generated!');
+      } catch {
+        showToast('Failed to generate wallet');
+      }
+    });
+
     // --- Live Refresh Loop ---
     async function refresh() {
       try {
@@ -1334,9 +1779,14 @@ docker compose up -d --build</div>
         const d = await res.json();
         if (d.error) return;
 
+        walletApiEnabled = Boolean(d.wallet_api_enabled);
+        document.getElementById('local-wallet-view').hidden = !walletApiEnabled;
+        document.getElementById('public-wallet-view').hidden = walletApiEnabled;
+        if (walletApiEnabled) loadWallets();
+
         document.getElementById('net-pill').textContent = d.network;
         document.getElementById('sync-status').textContent = `Height #${d.height}`;
-        mineBtn.hidden = !d.is_regtest;
+        mineBtn.hidden = !(d.is_regtest && walletApiEnabled);
 
         document.getElementById('kpi-height').textContent = `#${d.height}`;
         document.getElementById('kpi-blocks-sub').textContent = `${d.blocks_count} verified block(s)`;

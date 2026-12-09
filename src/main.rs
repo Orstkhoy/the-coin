@@ -97,10 +97,20 @@ enum Commands {
         #[arg(long)]
         peer: Option<String>,
     },
-    /// Launch the built-in Web Block Explorer UI.
+    /// Launch the built-in Web Block Explorer & Wallet Dashboard UI.
     Explorer {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: String,
+    },
+    /// All-in-one cloud server: auto-initializes canonical Genesis, runs P2P node + Public Web Portal (honors $PORT).
+    Serve {
+        #[arg(long, default_value = "0.0.0.0:8333")]
+        p2p_listen: String,
+        /// Optional web bind override (defaults to 0.0.0.0:$PORT or 0.0.0.0:8080).
+        #[arg(long)]
+        web_listen: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        peers: Vec<String>,
     },
     /// Inspect pending transactions in the smart mempool (ordered by sat/vB fee rate).
     Mempool,
@@ -428,7 +438,32 @@ fn run() -> Result<(), String> {
         }
 
         Commands::Explorer { listen } => {
-            run_explorer(&listen, storage)?;
+            run_explorer(&listen, storage, cli.wallet_passphrase)?;
+        }
+
+        Commands::Serve {
+            p2p_listen,
+            web_listen,
+            peers,
+        } => {
+            if !storage.chain_exists() {
+                println!(
+                    "[Serve] Initializing canonical fair-launch {COIN_NAME} [{network:?}] Genesis Block..."
+                );
+                let chain = Blockchain::init_canonical_genesis(network);
+                storage.save_chain(&chain).map_err(|e| e.to_string())?;
+            }
+            let web_addr = web_listen.unwrap_or_else(|| {
+                let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
+                format!("0.0.0.0:{port}")
+            });
+            let p2p_storage = storage.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = run_node(&p2p_listen, peers, p2p_storage) {
+                    eprintln!("[Serve][P2P] Error: {e}");
+                }
+            });
+            run_explorer(&web_addr, storage, cli.wallet_passphrase)?;
         }
 
         Commands::Mempool => {
