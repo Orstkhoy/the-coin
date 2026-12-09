@@ -3,9 +3,18 @@
 
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use thiserror::Error;
+
+/// Process-wide pool of open `redb::Database` handles so concurrent threads (e.g. P2P writer +
+/// Explorer MVCC readers inside `the-coin serve`) share one handle without OS file-lock conflicts.
+fn db_pool() -> &'static Mutex<HashMap<PathBuf, Arc<Database>>> {
+    static POOL: OnceLock<Mutex<HashMap<PathBuf, Arc<Database>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 use crate::block::Block;
 use crate::blockchain::{Blockchain, ChainError};
@@ -90,9 +99,21 @@ impl Storage {
         Ok(())
     }
 
-    fn open_db(&self) -> Result<Database, StorageError> {
+    fn open_db(&self) -> Result<Arc<Database>, StorageError> {
         self.ensure_dir()?;
-        Database::create(self.db_path()).map_err(|e| StorageError::Db(e.to_string()))
+        let path = self.db_path();
+        let key = fs::canonicalize(&self.data_dir)
+            .map(|d| d.join("chain.redb"))
+            .unwrap_or_else(|_| path.clone());
+        let mut pool = db_pool().lock().unwrap();
+        if let Some(existing) = pool.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        let db = Arc::new(
+            Database::create(&path).map_err(|e| StorageError::Db(e.to_string()))?,
+        );
+        pool.insert(key, Arc::clone(&db));
+        Ok(db)
     }
 
     fn write_atomic(&self, path: &Path, contents: &str) -> Result<(), StorageError> {
@@ -213,7 +234,7 @@ impl Storage {
             ));
         }
 
-        let db = Database::open(self.db_path()).map_err(|e| StorageError::Db(e.to_string()))?;
+        let db = self.open_db()?;
         let read_txn = db
             .begin_read()
             .map_err(|e| StorageError::Db(e.to_string()))?;

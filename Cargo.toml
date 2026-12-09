@@ -1,6 +1,6 @@
 [package]
 name = "the-coin"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 description = "The Coin (COIN) - A full-featured Bitcoin-architecture cryptocurrency built from scratch in Rust"
 
