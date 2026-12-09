@@ -1,0 +1,516 @@
+//! High-speed multi-threaded SHA-256d midstate CPU miner with real-time hashrate sampling,
+//! rolling sparkline history, and background stale-tip detection.
+
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use the_coin::block::{current_unix_timestamp, Block, BlockHeader};
+use the_coin::blockchain::Blockchain;
+use the_coin::constants::{block_subsidy, format_coins, Network};
+use the_coin::difficulty::{bits_to_target, U256};
+use the_coin::merkle::compute_witness_commitment;
+use the_coin::network::{broadcast_block, read_message, send_message, sync_from_peer, P2pMessage};
+use the_coin::storage::Storage;
+use the_coin::transaction::Transaction;
+
+#[derive(Clone, Debug)]
+pub struct LogEntry {
+    pub ts: u64,
+    pub level: &'static str,
+    pub message: String,
+}
+
+pub struct MinerState {
+    pub running: Arc<AtomicBool>,
+    pub threads: Arc<AtomicU64>,
+    pub max_threads: usize,
+    pub hashes_total: Arc<AtomicU64>,
+    pub hashrate_hps: Arc<AtomicU64>,
+    pub peak_hashrate_hps: Arc<AtomicU64>,
+    pub blocks_found: Arc<AtomicU64>,
+    pub reward_earned_units: Arc<AtomicU64>,
+    pub current_target_height: Arc<AtomicU64>,
+    pub payout_address: Arc<Mutex<String>>,
+    pub hashrate_history: Arc<Mutex<VecDeque<u64>>>,
+    pub logs: Arc<Mutex<VecDeque<LogEntry>>>,
+}
+
+impl MinerState {
+    pub fn new() -> Self {
+        let max_threads = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 64);
+        let default_threads = (max_threads / 2).clamp(1, 16) as u64;
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            threads: Arc::new(AtomicU64::new(default_threads)),
+            max_threads,
+            hashes_total: Arc::new(AtomicU64::new(0)),
+            hashrate_hps: Arc::new(AtomicU64::new(0)),
+            peak_hashrate_hps: Arc::new(AtomicU64::new(0)),
+            blocks_found: Arc::new(AtomicU64::new(0)),
+            reward_earned_units: Arc::new(AtomicU64::new(0)),
+            current_target_height: Arc::new(AtomicU64::new(0)),
+            payout_address: Arc::new(Mutex::new(String::new())),
+            hashrate_history: Arc::new(Mutex::new(VecDeque::with_capacity(64))),
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(150))),
+        }
+    }
+
+    pub fn log(&self, level: &'static str, msg: impl Into<String>) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut logs = self.logs.lock().unwrap();
+        if logs.len() >= 140 {
+            logs.pop_front();
+        }
+        logs.push_back(LogEntry {
+            ts,
+            level,
+            message: msg.into(),
+        });
+    }
+
+    pub fn push_hashrate_sample(&self, hps: u64) {
+        self.hashrate_hps.store(hps, Ordering::Relaxed);
+        let prev_peak = self.peak_hashrate_hps.load(Ordering::Relaxed);
+        if hps > prev_peak {
+            self.peak_hashrate_hps.store(hps, Ordering::Relaxed);
+        }
+        let mut hist = self.hashrate_history.lock().unwrap();
+        if hist.len() >= 60 {
+            hist.pop_front();
+        }
+        hist.push_back(hps);
+    }
+}
+
+/// Fast zero-allocation SHA-256d check using precomputed 64-byte midstate.
+///
+/// Header layout (88 bytes total):
+///   [0..4]   version (u32 LE)
+///   [4..36]  prev_block_hash (32 bytes)
+///   [36..68] merkle_root (32 bytes)
+///   [68..76] timestamp (u64 LE)
+///   [76..80] bits (u32 LE)
+///   [80..88] nonce (u64 LE)
+///
+/// Bytes [0..64] are constant across all nonces & timestamps for a candidate block,
+/// so we hash them once into `midstate` and clone only the 32-byte SHA-256 state per nonce.
+#[inline(always)]
+fn build_header_prefix_and_tail(hdr: &BlockHeader) -> (Sha256, [u8; 24]) {
+    let mut first64 = [0u8; 64];
+    first64[0..4].copy_from_slice(&hdr.version.to_le_bytes());
+    first64[4..36].copy_from_slice(&hdr.prev_block_hash);
+    first64[36..64].copy_from_slice(&hdr.merkle_root[0..28]);
+
+    let mut midstate = Sha256::new();
+    midstate.update(first64);
+
+    let mut tail = [0u8; 24];
+    tail[0..4].copy_from_slice(&hdr.merkle_root[28..32]);
+    tail[4..12].copy_from_slice(&hdr.timestamp.to_le_bytes());
+    tail[12..16].copy_from_slice(&hdr.bits.to_le_bytes());
+    tail[16..24].copy_from_slice(&hdr.nonce.to_le_bytes());
+
+    (midstate, tail)
+}
+
+#[inline(always)]
+fn hash_meets_u256_target(hash: &[u8; 32], target: &U256) -> bool {
+    let w0 = u64::from_be_bytes([
+        hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+    ]);
+    if w0 != target.0[0] {
+        return w0 < target.0[0];
+    }
+    let w1 = u64::from_be_bytes([
+        hash[8], hash[9], hash[10], hash[11], hash[12], hash[13], hash[14], hash[15],
+    ]);
+    if w1 != target.0[1] {
+        return w1 < target.0[1];
+    }
+    let w2 = u64::from_be_bytes([
+        hash[16], hash[17], hash[18], hash[19], hash[20], hash[21], hash[22], hash[23],
+    ]);
+    if w2 != target.0[2] {
+        return w2 < target.0[2];
+    }
+    let w3 = u64::from_be_bytes([
+        hash[24], hash[25], hash[26], hash[27], hash[28], hash[29], hash[30], hash[31],
+    ]);
+    w3 <= target.0[3]
+}
+
+/// Lightweight check whether the peer has strictly more cumulative work than our current chain.
+fn peer_has_heavier_tip(peer_addr: &str, network: Network, local_work: U256) -> bool {
+    let Ok(mut stream) = TcpStream::connect(peer_addr) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+    if send_message(&mut stream, &P2pMessage::GetHeaders { from_height: 0 }, network).is_err() {
+        return false;
+    }
+    match read_message(&mut stream, network) {
+        Ok(P2pMessage::Headers(headers)) => {
+            let peer_work = headers
+                .iter()
+                .fold(U256::ZERO, |acc, h| acc.saturating_add(h.work()));
+            peer_work > local_work
+        }
+        _ => false,
+    }
+}
+
+pub fn run_miner_loop(
+    network: Network,
+    peer: Option<String>,
+    storage: Storage,
+    chain: Arc<Mutex<Blockchain>>,
+    miner: Arc<MinerState>,
+    peer_connected: Arc<AtomicBool>,
+) {
+    // Spawn a real-time 500ms hashrate sampler while mining is active.
+    let sampler_running = Arc::clone(&miner.running);
+    let sampler_miner = Arc::clone(&miner);
+    let sampler_handle = thread::spawn(move || {
+        let mut last_hashes = sampler_miner.hashes_total.load(Ordering::Relaxed);
+        let mut last_time = Instant::now();
+        while sampler_running.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(500));
+            if !sampler_running.load(Ordering::Relaxed) {
+                break;
+            }
+            let now = Instant::now();
+            let cur_hashes = sampler_miner.hashes_total.load(Ordering::Relaxed);
+            let dt = now.duration_since(last_time).as_secs_f64();
+            if dt > 0.05 {
+                let delta = cur_hashes.saturating_sub(last_hashes);
+                let hps = (delta as f64 / dt) as u64;
+                sampler_miner.push_hashrate_sample(hps);
+                last_hashes = cur_hashes;
+                last_time = now;
+            }
+        }
+        sampler_miner.hashrate_hps.store(0, Ordering::Relaxed);
+    });
+
+    while miner.running.load(Ordering::Relaxed) {
+        let threads = miner
+            .threads
+            .load(Ordering::Relaxed)
+            .clamp(1, miner.max_threads as u64) as usize;
+        let payout = miner.payout_address.lock().unwrap().clone();
+
+        // 1. Sync with seed peer WITHOUT holding the chain mutex across network I/O.
+        if let Some(ref p) = peer {
+            let mut working_copy = chain.lock().unwrap().clone();
+            match sync_from_peer(p, &mut working_copy) {
+                Ok(true) => {
+                    peer_connected.store(true, Ordering::Relaxed);
+                    let new_h = working_copy.height();
+                    {
+                        let mut guard = chain.lock().unwrap();
+                        if working_copy.total_chainwork() > guard.total_chainwork() {
+                            *guard = working_copy;
+                            let _ = storage.save_chain(&guard);
+                        }
+                    }
+                    miner.log("sync", format!("Synced newer tip #{new_h} from {p}"));
+                }
+                Ok(false) => {
+                    peer_connected.store(true, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    peer_connected.store(false, Ordering::Relaxed);
+                    miner.log("warn", format!("Peer sync warning ({p}): {e}"));
+                }
+            }
+        }
+
+        let (template, coinbase_reward, local_work) = {
+            let guard = chain.lock().unwrap();
+
+            let Ok(tip) = guard.tip() else {
+                miner.log("err", "Blockchain has no tip — stopping miner.");
+                break;
+            };
+            let height = tip.height + 1;
+            let prev_hash = tip.hash();
+            let bits = guard.next_bits();
+            let min_ts = Blockchain::median_time_past(&guard.blocks).saturating_add(1);
+            let (included_txs, total_fees) =
+                guard.mempool.select_for_block(&guard.utxo_set, height, network);
+            let subsidy = block_subsidy(height, network.params().halving_interval);
+            let reward = subsidy.saturating_add(total_fees);
+            let has_segwit = included_txs.iter().any(Transaction::has_witness);
+
+            let witness_commitment = if has_segwit {
+                let Ok(dummy_cb) = Transaction::new_coinbase(
+                    &payout,
+                    reward,
+                    height,
+                    &format!("TheCoinMiner #{height}"),
+                    Some([0u8; 32]),
+                    network,
+                ) else {
+                    miner.log("err", "Failed to build witness coinbase template.");
+                    break;
+                };
+                let mut tmp = Vec::with_capacity(included_txs.len() + 1);
+                tmp.push(dummy_cb);
+                tmp.extend(included_txs.iter().cloned());
+                Some(compute_witness_commitment(&tmp))
+            } else {
+                None
+            };
+
+            let Ok(coinbase) = Transaction::new_coinbase(
+                &payout,
+                reward,
+                height,
+                &format!("TheCoinMiner #{height}"),
+                witness_commitment,
+                network,
+            ) else {
+                miner.log("err", "Failed to build coinbase transaction for payout address.");
+                break;
+            };
+
+            let mut all_txs = Vec::with_capacity(included_txs.len() + 1);
+            all_txs.push(coinbase);
+            all_txs.extend(included_txs);
+
+            let blk = Block::new(height, prev_hash, all_txs, bits, min_ts);
+            let work = guard.total_chainwork();
+            (blk, reward, work)
+        };
+
+        miner
+            .current_target_height
+            .store(template.height, Ordering::Relaxed);
+
+        let started = Instant::now();
+        let round_done = Arc::new(AtomicBool::new(false));
+        let stale_tip = Arc::new(AtomicBool::new(false));
+        let round_hashes = Arc::new(AtomicU64::new(0));
+        let winner = Arc::new(Mutex::new(None::<BlockHeader>));
+
+        // 2. Background stale-tip watcher so we never waste hashes on an outdated block height.
+        let watcher_handle = if let Some(p_watch) = peer.clone() {
+            let w_running = Arc::clone(&miner.running);
+            let w_done = Arc::clone(&round_done);
+            let w_stale = Arc::clone(&stale_tip);
+            let w_connected = Arc::clone(&peer_connected);
+            Some(thread::spawn(move || {
+                let mut elapsed_ms = 0u64;
+                while w_running.load(Ordering::Relaxed) && !w_done.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(250));
+                    elapsed_ms += 250;
+                    if elapsed_ms >= 8000 {
+                        elapsed_ms = 0;
+                        if peer_has_heavier_tip(&p_watch, network, local_work) {
+                            w_connected.store(true, Ordering::Relaxed);
+                            w_stale.store(true, Ordering::SeqCst);
+                            w_done.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        // 3. Precompute SHA-256 midstate & 256-bit target once for this round.
+        let (midstate, base_tail) = build_header_prefix_and_tail(&template.header);
+        let target = bits_to_target(template.header.bits);
+        let base_header = template.header.clone();
+
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let midstate = midstate.clone();
+            let mut tail = base_tail;
+            let mut hdr = base_header.clone();
+            let mut nonce = tid as u64;
+            let stride = threads as u64;
+
+            let running = Arc::clone(&miner.running);
+            let round_done = Arc::clone(&round_done);
+            let round_hashes = Arc::clone(&round_hashes);
+            let total_hashes = Arc::clone(&miner.hashes_total);
+            let winner = Arc::clone(&winner);
+
+            handles.push(thread::spawn(move || {
+                let mut batch: u64 = 0;
+                while running.load(Ordering::Relaxed) && !round_done.load(Ordering::Relaxed) {
+                    tail[16..24].copy_from_slice(&nonce.to_le_bytes());
+
+                    let mut h1 = midstate.clone();
+                    h1.update(tail);
+                    let first = h1.finalize();
+                    let second = Sha256::digest(first);
+                    let hash_bytes: [u8; 32] = second.into();
+
+                    batch += 1;
+                    if hash_meets_u256_target(&hash_bytes, &target) {
+                        hdr.nonce = nonce;
+                        // Double-check against canonical header hash before declaring victory.
+                        if hdr.has_valid_pow() && !round_done.swap(true, Ordering::SeqCst) {
+                            *winner.lock().unwrap() = Some(hdr);
+                        }
+                        break;
+                    }
+
+                    let (next_nonce, wrapped) = nonce.overflowing_add(stride);
+                    nonce = next_nonce;
+                    if wrapped {
+                        hdr.timestamp = current_unix_timestamp().max(hdr.timestamp + 1);
+                        tail[4..12].copy_from_slice(&hdr.timestamp.to_le_bytes());
+                    }
+
+                    if batch >= 4096 {
+                        round_hashes.fetch_add(batch, Ordering::Relaxed);
+                        total_hashes.fetch_add(batch, Ordering::Relaxed);
+                        batch = 0;
+                    }
+                }
+                if batch > 0 {
+                    round_hashes.fetch_add(batch, Ordering::Relaxed);
+                    total_hashes.fetch_add(batch, Ordering::Relaxed);
+                }
+            }));
+        }
+
+        for h in handles {
+            let _ = h.join();
+        }
+        round_done.store(true, Ordering::SeqCst);
+        if let Some(wh) = watcher_handle {
+            let _ = wh.join();
+        }
+
+        if stale_tip.load(Ordering::Relaxed) {
+            miner.log(
+                "sync",
+                format!(
+                    "Network moved ahead of height #{} — switching to new tip",
+                    template.height
+                ),
+            );
+            continue;
+        }
+
+        let Some(winning_hdr) = winner.lock().unwrap().take() else {
+            break; // Stopped cleanly by user
+        };
+
+        let mut mined_block = template;
+        mined_block.header = winning_hdr;
+        let elapsed = started.elapsed().as_secs_f64().max(1e-4);
+        let rh = round_hashes.load(Ordering::Relaxed);
+
+        // 4. Append locally, save to redb, and broadcast to public Mainnet seed.
+        let append_ok = {
+            let mut guard = chain.lock().unwrap();
+            match guard.append_block(mined_block.clone()) {
+                Ok(()) => {
+                    let _ = storage.save_chain(&guard);
+                    true
+                }
+                Err(e) => {
+                    miner.log(
+                        "warn",
+                        format!("Block #{} became stale before append: {e}", mined_block.height),
+                    );
+                    false
+                }
+            }
+        };
+
+        if append_ok {
+            miner.blocks_found.fetch_add(1, Ordering::Relaxed);
+            miner
+                .reward_earned_units
+                .fetch_add(coinbase_reward, Ordering::Relaxed);
+
+            let peer_msg = match peer.as_deref() {
+                Some(p) => match broadcast_block(p, &mined_block, network) {
+                    Ok(ack) => {
+                        peer_connected.store(true, Ordering::Relaxed);
+                        format!("broadcast -> {p}: {ack}")
+                    }
+                    Err(e) => {
+                        peer_connected.store(false, Ordering::Relaxed);
+                        format!("broadcast err: {e}")
+                    }
+                },
+                None => "saved locally".into(),
+            };
+
+            miner.log(
+                "mined",
+                format!(
+                    "MINED Block #{} ({}...) | {} hashes in {:.2}s ({:.1} kH/s) | +{} | {}",
+                    mined_block.height,
+                    &mined_block.hash_hex()[..14],
+                    rh,
+                    elapsed,
+                    (rh as f64 / elapsed) / 1000.0,
+                    format_coins(coinbase_reward),
+                    peer_msg
+                ),
+            );
+        }
+    }
+
+    miner.running.store(false, Ordering::SeqCst);
+    miner.hashrate_hps.store(0, Ordering::Relaxed);
+    let _ = sampler_handle.join();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use the_coin::difficulty::hash_meets_target;
+
+    #[test]
+    fn midstate_hash_matches_canonical_block_header_hash() {
+        let mut hdr = BlockHeader {
+            version: 0x2000_0000,
+            prev_block_hash: [0xAB; 32],
+            merkle_root: [0x42; 32],
+            timestamp: 1_700_000_123,
+            bits: 0x1f00_ffff,
+            nonce: 0,
+        };
+        let (midstate, mut tail) = build_header_prefix_and_tail(&hdr);
+        let target = bits_to_target(hdr.bits);
+
+        for nonce in [0u64, 1, 7, 42_000, u64::MAX - 1, 0x0123_4567_89ab_cdef] {
+            hdr.nonce = nonce;
+            tail[16..24].copy_from_slice(&nonce.to_le_bytes());
+
+            let mut h1 = midstate.clone();
+            h1.update(tail);
+            let first = h1.finalize();
+            let second: [u8; 32] = Sha256::digest(first).into();
+
+            assert_eq!(second, hdr.hash(), "midstate mismatch for nonce {nonce}");
+            assert_eq!(
+                hash_meets_u256_target(&second, &target),
+                hash_meets_target(&second, hdr.bits)
+            );
+        }
+    }
+}
+

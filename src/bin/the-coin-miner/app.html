@@ -1,0 +1,1547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>The Coin Miner &amp; Wallet — Mainnet Desktop App</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070a12;
+      --elev: #0d1322;
+      --card: #121b2e;
+      --card-hover: #17233c;
+      --border: #203050;
+      --border-strong: #324a78;
+      --text: #eef3fc;
+      --soft: #9db2d4;
+      --muted: #6f84aa;
+      --accent: #f7931a;
+      --accent-hi: #ffb652;
+      --accent-dim: rgba(247, 147, 26, 0.14);
+      --green: #22c55e;
+      --green-dim: rgba(34, 197, 94, 0.14);
+      --sky: #38bdf8;
+      --sky-dim: rgba(56, 189, 248, 0.14);
+      --violet: #a78bfa;
+      --violet-dim: rgba(167, 139, 250, 0.14);
+      --red: #f87171;
+      --red-dim: rgba(248, 113, 113, 0.14);
+      --scrollbar-thumb: #334a74;
+      --scrollbar-track: #0a101d;
+      --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      --sans: "Inter", "Segoe UI Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      accent-color: var(--accent);
+      scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    }
+
+    @supports not (scrollbar-color: auto) {
+      ::-webkit-scrollbar { width: 10px; height: 10px; }
+      ::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 6px; }
+      ::-webkit-scrollbar-track { background: var(--scrollbar-track); }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html, body {
+      margin: 0;
+      min-height: 100dvh;
+      background:
+        radial-gradient(900px 420px at 14% -110px, rgba(247, 147, 26, 0.14), transparent 70%),
+        radial-gradient(750px 380px at 90% -80px, rgba(34, 197, 94, 0.09), transparent 70%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.5;
+    }
+
+    .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    .visually-hidden {
+      position: absolute; clip-path: inset(50%); overflow: hidden;
+      width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; white-space: nowrap;
+    }
+
+    /* Top Header */
+    .topbar {
+      position: sticky; top: 0; z-index: 20;
+      background: rgba(7, 10, 18, 0.88);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1280px; margin: 0 auto; padding: 12px 22px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 11px; }
+    .brand-icon {
+      width: 34px; height: 34px; border-radius: 10px;
+      background: linear-gradient(135deg, var(--accent-hi), var(--accent));
+      color: #090d16; font-weight: 900; font-size: 1.15rem;
+      display: grid; place-items: center; box-shadow: 0 4px 16px rgba(247, 147, 26, 0.28);
+    }
+    .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
+    .brand-title { font-weight: 800; font-size: 1.02rem; letter-spacing: -0.01em; }
+    .brand-sub { font-size: 0.74rem; color: var(--muted); }
+
+    .status-strip { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 11px; border-radius: 999px; font-size: 0.76rem; font-weight: 700;
+      border: 1px solid var(--border); background: var(--elev); color: var(--soft);
+    }
+    .pill-amber { background: var(--accent-dim); border-color: rgba(247, 147, 26, 0.42); color: var(--accent-hi); }
+    .pill-green { background: var(--green-dim); border-color: rgba(34, 197, 94, 0.42); color: #86efac; }
+    .pill-red { background: var(--red-dim); border-color: rgba(248, 113, 113, 0.42); color: #fca5a5; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(34, 197, 94, 0.7); }
+    .dot.warn { background: var(--accent); }
+
+    /* Navigation Tabs */
+    .nav-bar {
+      max-width: 1280px; margin: 0 auto; padding: 16px 22px 0;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
+    .tabs { display: flex; gap: 6px; flex-wrap: wrap; border-bottom: 1px solid var(--border); flex: 1; }
+    .tab-btn {
+      position: relative; background: transparent; border: none; color: var(--soft);
+      padding: 10px 16px; font-size: 0.9rem; font-weight: 700; cursor: pointer;
+      border-bottom: 2px solid transparent; margin-bottom: -1px;
+      transition: color 0.15s, border-color 0.15s;
+    }
+    .tab-btn:hover { color: var(--text); }
+    .tab-btn[aria-selected="true"] { color: var(--accent-hi); border-bottom-color: var(--accent); }
+
+    main { max-width: 1280px; margin: 0 auto; padding: 20px 22px 54px; display: flex; flex-direction: column; gap: 18px; }
+    .panel[hidden] { display: none; }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+      padding: 9px 14px; min-height: 38px; border-radius: 9px;
+      font: inherit; font-size: 0.86rem; font-weight: 600;
+      border: 1px solid var(--border-strong); background: var(--card); color: var(--text);
+      cursor: pointer; text-decoration: none;
+      transition: background 0.15s, border-color 0.15s, transform 0.08s;
+    }
+    .btn:hover:not(:disabled) { background: var(--card-hover); border-color: #46659e; }
+    .btn:active:not(:disabled) { transform: translateY(1px); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, .tab-btn:focus-visible {
+      outline: 2px solid var(--accent-hi); outline-offset: 2px;
+    }
+    .btn-sm { padding: 6px 11px; min-height: 32px; font-size: 0.78rem; }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--accent-hi), var(--accent));
+      color: #090d16; border-color: transparent; font-weight: 800;
+    }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.06); }
+    .btn-start {
+      background: linear-gradient(135deg, #22c55e, #16a34a);
+      color: #041309; border-color: transparent; font-weight: 800;
+      padding: 12px 24px; min-height: 46px; font-size: 0.95rem;
+    }
+    .btn-stop {
+      background: linear-gradient(135deg, #ef4444, #dc2626);
+      color: #ffffff; border-color: transparent; font-weight: 800;
+      padding: 12px 24px; min-height: 46px; font-size: 0.95rem;
+    }
+
+    /* Cards & Layout */
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 20px;
+    }
+    .card-header {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; flex-wrap: wrap; margin-bottom: 14px;
+    }
+    .card h2 { margin: 0; font-size: 1.04rem; font-weight: 800; letter-spacing: -0.01em; }
+    .card-sub { font-size: 0.82rem; color: var(--soft); margin: 4px 0 0; }
+
+    .banner {
+      background: linear-gradient(135deg, rgba(247, 147, 26, 0.14), rgba(56, 189, 248, 0.08));
+      border: 1px solid rgba(247, 147, 26, 0.45);
+      border-radius: 14px; padding: 18px 20px;
+      display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    }
+    .banner h2 { margin: 0 0 4px; font-size: 1.02rem; color: var(--accent-hi); }
+    .banner p { margin: 0; font-size: 0.86rem; color: var(--soft); }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 900px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .kpi {
+      background: var(--elev); border: 1px solid var(--border);
+      border-radius: 12px; padding: 14px 16px;
+    }
+    .kpi-label { font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .kpi-val { margin-top: 6px; font-size: 1.35rem; font-weight: 800; letter-spacing: -0.01em; }
+    .kpi-sub { margin-top: 4px; font-size: 0.76rem; color: var(--soft); }
+
+    .grid-2 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 18px; align-items: start; }
+    @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    /* Forms */
+    .form-stack { display: flex; flex-direction: column; gap: 14px; }
+    .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 720px) { .form-row { grid-template-columns: 1fr; } }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field label { font-size: 0.78rem; font-weight: 700; color: var(--soft); }
+    .field .hint { font-size: 0.75rem; color: var(--muted); }
+    input[type="text"], input[type="password"], select, textarea {
+      width: 100%; background: #060a13; border: 1px solid var(--border-strong);
+      border-radius: 9px; color: var(--text); font: inherit; font-size: 0.92rem;
+      padding: 10px 12px; min-height: 42px;
+    }
+    textarea { min-height: 82px; resize: vertical; }
+    input:user-invalid, select:user-invalid, textarea:user-invalid { border-color: var(--red); }
+
+    fieldset {
+      border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin: 0;
+    }
+    legend { font-size: 0.76rem; font-weight: 700; color: var(--soft); padding: 0 6px; }
+    .radio-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+    @media (max-width: 640px) { .radio-cards { grid-template-columns: 1fr; } }
+    .radio-card {
+      display: flex; align-items: flex-start; gap: 8px; cursor: pointer;
+      background: var(--elev); border: 1px solid var(--border); border-radius: 9px; padding: 10px;
+    }
+    .radio-card:has(input:checked) { border-color: var(--accent); background: rgba(247, 147, 26, 0.08); }
+    .radio-card input { margin-top: 3px; }
+    .radio-title { font-size: 0.84rem; font-weight: 700; display: block; }
+    .radio-desc { font-size: 0.72rem; color: var(--muted); display: block; }
+
+    .checkbox-row { display: flex; align-items: center; gap: 8px; font-size: 0.86rem; color: var(--soft); }
+    .checkbox-row input { width: 17px; height: 17px; }
+
+    /* Miner Controls & Sparkline */
+    .miner-panel { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 18px; align-items: stretch; }
+    @media (max-width: 960px) { .miner-panel { grid-template-columns: 1fr; } }
+    .thread-box {
+      background: var(--elev); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+    }
+    .thread-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .preset-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+    input[type="range"] { width: 100%; cursor: pointer; }
+
+    .spark-wrap {
+      background: #05080f; border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px; display: flex; flex-direction: column; justify-content: space-between; min-height: 155px;
+    }
+    .spark-svg { width: 100%; height: 96px; display: block; }
+
+    .log-box {
+      background: #05080f; border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px; height: 220px; overflow-y: auto;
+      font-family: var(--mono); font-size: 0.78rem;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .log-row { display: flex; gap: 10px; line-height: 1.4; word-break: break-word; }
+    .log-ts { color: var(--muted); flex-shrink: 0; }
+    .log-mined { color: #86efac; font-weight: 700; }
+    .log-sync { color: var(--sky); }
+    .log-warn { color: var(--accent-hi); }
+    .log-err { color: var(--red); }
+    .log-info { color: #c7d6ee; }
+
+    /* Wallets */
+    .wallet-list { display: flex; flex-direction: column; gap: 12px; }
+    .wallet-card {
+      background: var(--elev); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .wallet-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .wallet-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .tag { display: inline-flex; padding: 2px 8px; border-radius: 6px; font-size: 0.72rem; font-weight: 700; }
+    .tag-segwit { background: var(--sky-dim); color: var(--sky); }
+    .tag-taproot { background: var(--violet-dim); color: var(--violet); }
+    .tag-legacy { background: var(--accent-dim); color: var(--accent-hi); }
+    .tag-path { background: rgba(148, 163, 184, 0.14); color: var(--soft); }
+    .addr-box {
+      background: #05080f; border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 11px; font-size: 0.8rem; word-break: break-all;
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .wallet-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+
+    /* Blocks Table */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    th { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    tr:hover td { background: rgba(255, 255, 255, 0.02); }
+    a.link { color: var(--sky); text-decoration: none; }
+    a.link:hover { text-decoration: underline; }
+
+    /* Native Modal Dialogs */
+    dialog {
+      background: var(--card); color: var(--text);
+      border: 1px solid var(--border-strong); border-radius: 16px;
+      padding: 0; max-width: 560px; width: calc(100% - 28px);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+    }
+    dialog:modal { overscroll-behavior: contain; }
+    dialog::backdrop {
+      background: rgba(3, 6, 14, 0.76); backdrop-filter: blur(4px);
+      overflow: hidden; overscroll-behavior: contain;
+    }
+    .dlg-body { padding: 22px; display: flex; flex-direction: column; gap: 14px; }
+    .dlg-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .dlg-head h1 { margin: 0; font-size: 1.12rem; font-weight: 800; }
+    .secret-box {
+      background: rgba(247, 147, 26, 0.08); border: 1px solid rgba(247, 147, 26, 0.45);
+      border-radius: 10px; padding: 14px; font-family: var(--mono); font-size: 0.88rem;
+      word-break: break-word; line-height: 1.65; color: #ffe0b2;
+    }
+    .dlg-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+
+    /* Status Toast */
+    #toast-region {
+      position: fixed; right: 20px; bottom: 20px; z-index: 40;
+      display: flex; flex-direction: column; gap: 8px; max-width: 420px;
+    }
+    .toast {
+      background: #101a30; border: 1px solid var(--border-strong); color: var(--text);
+      padding: 11px 15px; border-radius: 10px; font-size: 0.85rem; font-weight: 600;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    }
+    .toast.ok { border-color: rgba(34, 197, 94, 0.6); color: #bbf7d0; }
+    .toast.err { border-color: rgba(248, 113, 113, 0.65); color: #fecaca; }
+
+    .password-wrap { display: flex; gap: 8px; }
+    .password-wrap input { flex: 1; }
+    .footer-bar {
+      max-width: 1280px; margin: 0 auto; padding: 0 22px 24px;
+      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+      font-size: 0.76rem; color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">C</div>
+        <div class="brand-text">
+          <span class="brand-title">The Coin Miner &amp; Wallet</span>
+          <span class="brand-sub">Standalone Non-Custodial Desktop App &middot; SHA-256d Midstate Engine</span>
+        </div>
+      </div>
+      <div class="status-strip">
+        <span id="badge-network" class="pill pill-amber">MAINNET</span>
+        <span id="badge-height" class="pill mono">Height #0</span>
+        <span id="badge-peer" class="pill"><span id="peer-dot" class="dot"></span><span id="peer-text">Connecting...</span></span>
+        <button id="btn-sync" type="button" class="btn btn-sm">Sync Now</button>
+        <a id="link-explorer" class="btn btn-sm" href="https://the-coin-mainnet-production.up.railway.app/" target="_blank" rel="noopener">Explorer</a>
+        <button id="btn-open-dir" type="button" class="btn btn-sm">Data Folder</button>
+        <button id="btn-quit" type="button" class="btn btn-sm" title="Stop miner and exit app">Quit</button>
+      </div>
+    </div>
+  </header>
+
+  <nav class="nav-bar" aria-label="Primary Sections">
+    <div class="tabs" role="tablist">
+      <button id="tab-miner" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-miner">Mining Rig</button>
+      <button id="tab-wallet" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-wallet">Wallets &amp; Keys</button>
+      <button id="tab-send" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-send">Send COIN</button>
+      <button id="tab-blocks" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-blocks">Recent Blocks</button>
+    </div>
+  </nav>
+
+  <main>
+    <!-- Disconnected Banner -->
+    <section id="disconnected-banner" class="banner" style="border-color: rgba(248, 113, 113, 0.55); background: rgba(248, 113, 113, 0.12);" hidden>
+      <div>
+        <h2 style="color: #fca5a5;">Local Miner Engine Disconnected</h2>
+        <p>This window lost connection to <code>the-coin-miner</code> (likely an old window from a previous launch). Close this window and double-click <code>the-coin-miner.exe</code> again.</p>
+      </div>
+    </section>
+
+    <!-- Locked Vault Banner -->
+    <section id="locked-banner" class="banner" hidden>
+      <div>
+        <h2>Wallet Vault Locked</h2>
+        <p>Your local wallet keys are encrypted with ChaCha20-Poly1305. Unlock your vault to view wallets, mine to saved addresses, or send COIN.</p>
+      </div>
+      <button id="btn-banner-unlock" type="button" class="btn btn-primary">Unlock Vault</button>
+    </section>
+
+    <!-- First-Run Quick Setup Banner -->
+    <section id="onboarding-banner" class="banner" hidden>
+      <div>
+        <h2>Welcome! Ready to Mine The Coin (COIN)?</h2>
+        <p>Create your local 12-word BIP39 HD wallet &amp; Native SegWit (<code>coin1q...</code>) mining address in one click. Private keys never leave your PC.</p>
+      </div>
+      <button id="btn-quick-setup" type="button" class="btn btn-primary">Create Wallet &amp; Mining Address</button>
+    </section>
+
+    <!-- PANEL 1: MINING RIG -->
+    <section id="panel-miner" class="panel" role="tabpanel" aria-labelledby="tab-miner">
+      <div class="kpi-grid" style="margin-bottom: 18px;">
+        <div class="kpi">
+          <div class="kpi-label">Live Hashrate</div>
+          <div id="kpi-hashrate" class="kpi-val mono">0 H/s</div>
+          <div id="kpi-peak" class="kpi-sub mono">Peak: 0 H/s</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Blocks Mined (Session)</div>
+          <div id="kpi-blocks" class="kpi-val mono">0</div>
+          <div id="kpi-earned" class="kpi-sub mono">+0.00000000 COIN</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Total Hashes</div>
+          <div id="kpi-hashes" class="kpi-val mono">0</div>
+          <div id="kpi-target" class="kpi-sub mono">Next: #1</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Network Difficulty</div>
+          <div id="kpi-diff" class="kpi-val mono">1</div>
+          <div id="kpi-subsidy" class="kpi-sub mono">Reward: 50.00000000 COIN</div>
+        </div>
+      </div>
+
+      <div class="miner-panel" style="margin-bottom: 18px;">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Multi-Threaded CPU Miner</h2>
+              <p class="card-sub">Zero-allocation SHA-256d midstate engine with automatic stale-tip switching &amp; Mainnet broadcast.</p>
+            </div>
+            <span id="miner-status-pill" class="pill">IDLE</span>
+          </div>
+
+          <form id="miner-form" class="form-stack" action="/api/miner/start" method="POST">
+            <div class="field">
+              <label for="miner-wallet-select">Payout Wallet</label>
+              <select id="miner-wallet-select" name="wallet_select">
+                <option value="__custom__">Enter custom COIN address...</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="miner-payout-input">Payout Address (coin1q..., coin1p..., or C...)</label>
+              <input id="miner-payout-input" name="to" type="text" class="mono" required
+                     autocorrect="off" autocapitalize="none" spellcheck="false"
+                     placeholder="Create a wallet or paste your Mainnet address" />
+              <span id="miner-payout-hint" class="hint">Block rewards (currently 50 COIN) mature after 6 confirmations on Mainnet.</span>
+            </div>
+
+            <div class="thread-box">
+              <div class="thread-head">
+                <label for="miner-threads" style="font-size: 0.8rem; font-weight: 700; color: var(--soft);">CPU Worker Threads</label>
+                <span id="miner-threads-val" class="pill pill-amber mono">4 / 8 threads</span>
+              </div>
+              <input id="miner-threads" name="threads" type="range" min="1" max="16" value="4" />
+              <div class="preset-row">
+                <button id="preset-eco" type="button" class="btn btn-sm">Eco (25%)</button>
+                <button id="preset-bal" type="button" class="btn btn-sm">Balanced (50%)</button>
+                <button id="preset-max" type="button" class="btn btn-sm">Full Power (100%)</button>
+              </div>
+            </div>
+
+            <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+              <button id="btn-miner-start" type="submit" class="btn btn-start">Start Mining</button>
+              <button id="btn-miner-stop" type="button" class="btn btn-stop" hidden>Stop Mining</button>
+              <span id="miner-active-hint" class="card-sub" style="margin: 0;"></span>
+            </div>
+          </form>
+        </div>
+
+        <div class="card" style="display: flex; flex-direction: column; gap: 14px;">
+          <div class="card-header" style="margin-bottom: 0;">
+            <div>
+              <h2>Hashrate Telemetry</h2>
+              <p class="card-sub">Live 500ms sampling window</p>
+            </div>
+            <span id="spark-latest" class="mono" style="font-weight: 800; color: var(--accent-hi);">0 H/s</span>
+          </div>
+          <div class="spark-wrap">
+            <svg id="spark-svg" class="spark-svg" viewBox="0 0 360 96" preserveAspectRatio="none" aria-label="Live hashrate sparkline">
+              <defs>
+                <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#f7931a" stop-opacity="0.38" />
+                  <stop offset="100%" stop-color="#f7931a" stop-opacity="0.0" />
+                </linearGradient>
+              </defs>
+              <path id="spark-area" d="" fill="url(#sparkFill)" />
+              <path id="spark-line" d="" fill="none" stroke="#f7931a" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" />
+            </svg>
+            <div style="display: flex; justify-content: space-between; font-size: 0.74rem; color: var(--muted);">
+              <span>30s ago</span>
+              <span id="spark-range" class="mono">0 H/s max</span>
+              <span>Now</span>
+            </div>
+          </div>
+          <div class="kpi" style="margin-top: auto;">
+            <div class="kpi-label">Wallet Total Balance</div>
+            <div id="miner-portfolio-total" class="kpi-val mono">0.00000000 COIN</div>
+            <div id="miner-portfolio-split" class="kpi-sub mono">Spendable: 0.00000000 &middot; Immature: 0.00000000</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Live Miner &amp; Network Log</h2>
+            <p class="card-sub">Real-time block discovery, P2P sync, and broadcast acknowledgements</p>
+          </div>
+          <span id="log-count" class="pill mono">0 events</span>
+        </div>
+        <div id="log-box" class="log-box" role="log" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <!-- PANEL 2: WALLETS & KEYS -->
+    <section id="panel-wallet" class="panel" role="tabpanel" aria-labelledby="tab-wallet" hidden>
+      <div class="kpi-grid" style="margin-bottom: 18px;">
+        <div class="kpi">
+          <div class="kpi-label">Total Balance</div>
+          <div id="w-kpi-total" class="kpi-val mono">0.00000000 COIN</div>
+          <div class="kpi-sub">Across all local addresses</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Spendable Now</div>
+          <div id="w-kpi-spendable" class="kpi-val mono" style="color: #86efac;">0.00000000 COIN</div>
+          <div class="kpi-sub">Confirmed &amp; mature UTXOs</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Immature Coinbase</div>
+          <div id="w-kpi-immature" class="kpi-val mono" style="color: var(--accent-hi);">0.00000000 COIN</div>
+          <div id="w-kpi-maturity" class="kpi-sub">Needs 6 confirmations</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Vault Security</div>
+          <div id="w-kpi-security" class="kpi-val">Plaintext</div>
+          <div id="w-kpi-hd" class="kpi-sub">HD Seed: Not initialized</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Your Local Wallets</h2>
+              <p class="card-sub">100% non-custodial. Stored locally in your data folder.</p>
+            </div>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+              <button id="btn-backup-mnemonic" type="button" class="btn btn-sm">Backup Seed Phrase</button>
+              <button id="btn-open-import" type="button" class="btn btn-sm">Import / Restore</button>
+              <button id="btn-open-encrypt" type="button" class="btn btn-sm">Encrypt Vault</button>
+              <button id="btn-lock-vault" type="button" class="btn btn-sm" hidden>Lock Vault</button>
+            </div>
+          </div>
+          <div id="wallet-list" class="wallet-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Create New Address</h2>
+              <p class="card-sub">Derives deterministically from your BIP39 HD seed if enabled, or generates a fresh secp256k1 keypair.</p>
+            </div>
+          </div>
+          <form id="new-wallet-form" class="form-stack" action="/api/wallets/new" method="POST">
+            <div class="field">
+              <label for="new-wallet-name">Wallet Label (optional)</label>
+              <input id="new-wallet-name" name="name" type="text" placeholder="e.g., Main Miner, Cold Savings, Trading" />
+            </div>
+
+            <fieldset>
+              <legend>Address Standard</legend>
+              <div class="radio-cards">
+                <label class="radio-card">
+                  <input type="radio" name="type" value="segwit" checked />
+                  <span>
+                    <span class="radio-title">Native SegWit</span>
+                    <span class="radio-desc mono">coin1q... (BIP84)</span>
+                  </span>
+                </label>
+                <label class="radio-card">
+                  <input type="radio" name="type" value="taproot" />
+                  <span>
+                    <span class="radio-title">Taproot</span>
+                    <span class="radio-desc mono">coin1p... (BIP86)</span>
+                  </span>
+                </label>
+                <label class="radio-card">
+                  <input type="radio" name="type" value="legacy" />
+                  <span>
+                    <span class="radio-title">Legacy P2PKH</span>
+                    <span class="radio-desc mono">C... (BIP44)</span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
+            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+              <button type="submit" class="btn btn-primary">Generate Address</button>
+              <button id="btn-init-hd" type="button" class="btn">Initialize 12-Word HD Seed</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- PANEL 3: SEND COIN -->
+    <section id="panel-send" class="panel" role="tabpanel" aria-labelledby="tab-send" hidden>
+      <div class="card" style="max-width: 740px;">
+        <div class="card-header">
+          <div>
+            <h2>Send COIN Transaction</h2>
+            <p class="card-sub">Locally signed (ECDSA or BIP340 Schnorr) and broadcast directly to the Mainnet P2P network.</p>
+          </div>
+        </div>
+        <form id="send-form" class="form-stack" action="/api/send" method="POST">
+          <div class="field">
+            <label for="send-from">From Wallet</label>
+            <select id="send-from" name="from" required></select>
+          </div>
+          <div class="field">
+            <label for="send-to">Recipient Address</label>
+            <input id="send-to" name="to" type="text" class="mono" required
+                   autocorrect="off" autocapitalize="none" spellcheck="false"
+                   placeholder="coin1q..., coin1p..., or C..." />
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="send-amount">Amount (COIN)</label>
+              <div style="display: flex; gap: 8px;">
+                <input id="send-amount" name="amount" type="text" class="mono" required inputmode="decimal" placeholder="10.0" />
+                <button id="btn-send-max" type="button" class="btn btn-sm">Max</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="send-fee">Network Fee (COIN)</label>
+              <input id="send-fee" name="fee" type="text" class="mono" required inputmode="decimal" value="0.001" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="send-memo">Optional OP_RETURN Memo</label>
+            <input id="send-memo" name="memo" type="text" maxlength="80" placeholder="Optional on-chain note (max 80 bytes)" />
+          </div>
+          <label class="checkbox-row">
+            <input id="send-rbf" name="rbf" type="checkbox" checked />
+            <span>Enable BIP125 Replace-By-Fee (RBF)</span>
+          </label>
+          <div>
+            <button id="btn-send-submit" type="submit" class="btn btn-primary">Sign &amp; Broadcast Transaction</button>
+          </div>
+          <div id="send-result" class="secret-box" hidden></div>
+        </form>
+      </div>
+    </section>
+
+    <!-- PANEL 4: RECENT BLOCKS -->
+    <section id="panel-blocks" class="panel" role="tabpanel" aria-labelledby="tab-blocks" hidden>
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Synced Blockchain Tip (Latest 20 Blocks)</h2>
+            <p class="card-sub">Stored locally in ACID <code>chain.redb</code> and synchronized with the Mainnet seed node.</p>
+          </div>
+          <span id="blocks-circulating" class="pill mono">0 COIN circulating</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Height</th>
+                <th>Block Hash</th>
+                <th>Txs</th>
+                <th>Reward</th>
+                <th>Weight</th>
+                <th>nBits</th>
+                <th>Nonce</th>
+                <th>Inspect</th>
+              </tr>
+            </thead>
+            <tbody id="blocks-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer-bar">
+    <span id="footer-data-dir" class="mono">Data: ...</span>
+    <span>The Coin (COIN) &middot; Non-Custodial Desktop Wallet &amp; CPU Miner</span>
+  </footer>
+
+  <!-- MODAL 1: Secret Backup / Export -->
+  <dialog id="dlg-secret" aria-labelledby="dlg-secret-title" closedby="any">
+    <div class="dlg-body">
+      <div class="dlg-head">
+        <h1 id="dlg-secret-title">Secret Backup</h1>
+        <form method="dialog"><button type="submit" class="btn btn-sm">Close</button></form>
+      </div>
+      <p id="dlg-secret-warn" class="card-sub" style="margin: 0; color: #fca5a5;">
+        Keep this secret completely private and write it down offline. Anyone with it controls your COIN.
+      </p>
+      <div id="dlg-secret-value" class="secret-box"></div>
+      <div id="dlg-secret-meta" class="mono" style="font-size: 0.78rem; color: var(--soft);"></div>
+      <div class="dlg-actions">
+        <button id="btn-copy-secret" type="button" class="btn btn-primary" autofocus>Copy Secret</button>
+        <form method="dialog"><button type="submit" class="btn">Done</button></form>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MODAL 2: Import Private Key / Restore BIP39 Mnemonic -->
+  <dialog id="dlg-import" aria-labelledby="dlg-import-title" closedby="any">
+    <div class="dlg-body">
+      <div class="dlg-head">
+        <h1 id="dlg-import-title">Import Key or Restore HD Seed</h1>
+        <form method="dialog"><button type="submit" class="btn btn-sm">Close</button></form>
+      </div>
+
+      <form id="restore-hd-form" class="form-stack" action="/api/wallets/init-hd" method="POST">
+        <div class="field">
+          <label for="restore-mnemonic">Restore 12 or 24-Word BIP39 Recovery Phrase</label>
+          <textarea id="restore-mnemonic" name="mnemonic" required autocorrect="off" autocapitalize="none" spellcheck="false"
+                    placeholder="word1 word2 word3 ..."></textarea>
+        </div>
+        <button type="submit" class="btn btn-primary">Restore HD Seed</button>
+      </form>
+
+      <hr style="width: 100%; border: 0; border-top: 1px solid var(--border); margin: 4px 0;" />
+
+      <form id="import-key-form" class="form-stack" action="/api/wallets/import" method="POST">
+        <div class="field">
+          <label for="import-hex">Or Import Single Private Key (64-char Hex)</label>
+          <input id="import-hex" name="private_key_hex" type="text" class="mono" required
+                 autocorrect="off" autocapitalize="none" spellcheck="false"
+                 placeholder="64 hex characters (e.g. from browser wallet generator)" />
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label for="import-label">Label (optional)</label>
+            <input id="import-label" name="name" type="text" placeholder="Imported Wallet" />
+          </div>
+          <div class="field">
+            <label for="import-type">Address Format</label>
+            <select id="import-type" name="type">
+              <option value="segwit">Native SegWit (coin1q...)</option>
+              <option value="taproot">Taproot (coin1p...)</option>
+              <option value="legacy">Legacy P2PKH (C...)</option>
+            </select>
+          </div>
+        </div>
+        <div class="dlg-actions">
+          <button type="submit" class="btn">Import Private Key</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- MODAL 3: Vault Encryption / Unlock -->
+  <dialog id="dlg-vault" aria-labelledby="dlg-vault-title" closedby="any">
+    <div class="dlg-body">
+      <div class="dlg-head">
+        <h1 id="dlg-vault-title">Vault Security</h1>
+        <form method="dialog"><button type="submit" class="btn btn-sm">Close</button></form>
+      </div>
+      <p id="dlg-vault-desc" class="card-sub" style="margin: 0;"></p>
+      <form id="vault-form" class="form-stack" method="POST">
+        <div class="field">
+          <label for="vault-pass">Vault Passphrase</label>
+          <div class="password-wrap">
+            <input id="vault-pass" name="passphrase" type="password" minlength="8" required
+                   autocomplete="current-password" autofocus />
+            <button id="btn-toggle-pass" type="button" class="btn btn-sm" aria-pressed="false" aria-label="Show passphrase">Show</button>
+          </div>
+          <span class="hint">Encrypted locally with ChaCha20-Poly1305 + PBKDF2. Remember this passphrase — it cannot be recovered.</span>
+        </div>
+        <div class="dlg-actions">
+          <button id="btn-vault-submit" type="submit" class="btn btn-primary">Confirm</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <div id="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+  <script>
+    (() => {
+      const params = new URLSearchParams(window.location.search);
+      const urlToken = params.get("token");
+      if (urlToken) {
+        try { sessionStorage.setItem("the_coin_session_token", urlToken); } catch {}
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
+      const token = urlToken || (() => {
+        try { return sessionStorage.getItem("the_coin_session_token") || ""; } catch { return ""; }
+      })();
+
+      window.addEventListener("pagehide", () => {
+        if (token && navigator.sendBeacon) {
+          navigator.sendBeacon(`/api/bye?token=${encodeURIComponent(token)}`);
+        }
+      });
+
+      let lastState = null;
+      let vaultMode = "encrypt"; // "encrypt" | "unlock"
+      let userEditedPayout = false;
+
+      // Progressive light-dismiss fallback for <dialog closedby="any">
+      if (!("closedBy" in HTMLDialogElement.prototype)) {
+        const outside = (e, dlg) => {
+          const r = dlg.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
+          let downOutside = false;
+          dlg.addEventListener("pointerdown", (e) => { downOutside = outside(e, dlg); });
+          dlg.addEventListener("pointerup", (e) => { if (downOutside && outside(e, dlg)) dlg.close(); });
+        }
+      }
+      for (const dlg of document.querySelectorAll("dialog")) {
+        dlg.addEventListener("close", () => { dlg.returnValue = ""; });
+      }
+
+      function toast(msg, kind = "ok") {
+        const box = document.getElementById("toast-region");
+        const el = document.createElement("div");
+        el.className = `toast ${kind}`;
+        el.textContent = msg;
+        box.appendChild(el);
+        setTimeout(() => { el.remove(); }, 4200);
+      }
+
+      async function api(path, method = "GET", body = null) {
+        const opts = {
+          method,
+          headers: {
+            "Authorization": `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+        };
+        if (body !== null) opts.body = JSON.stringify(body);
+        const res = await fetch(path, opts);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        return data;
+      }
+
+      function formatHashrate(hps) {
+        if (hps >= 1_000_000_000) return `${(hps / 1_000_000_000).toFixed(2)} GH/s`;
+        if (hps >= 1_000_000) return `${(hps / 1_000_000).toFixed(2)} MH/s`;
+        if (hps >= 1_000) return `${(hps / 1_000).toFixed(1)} kH/s`;
+        return `${hps} H/s`;
+      }
+
+      function formatInt(n) {
+        return Number(n || 0).toLocaleString();
+      }
+
+      function formatTime(ts) {
+        if (!ts) return "--:--:--";
+        const d = new Date(ts * 1000);
+        return d.toLocaleTimeString([], { hour12: false });
+      }
+
+      async function copyText(text, label = "Copied to clipboard") {
+        try {
+          await navigator.clipboard.writeText(text);
+          toast(label, "ok");
+        } catch {
+          toast("Clipboard unavailable — select and copy manually", "err");
+        }
+      }
+
+      // Tabs
+      const tabs = [
+        ["tab-miner", "panel-miner"],
+        ["tab-wallet", "panel-wallet"],
+        ["tab-send", "panel-send"],
+        ["tab-blocks", "panel-blocks"],
+      ];
+      function selectTab(tabId) {
+        for (const [t, p] of tabs) {
+          const isSel = t === tabId;
+          document.getElementById(t).setAttribute("aria-selected", isSel ? "true" : "false");
+          document.getElementById(p).hidden = !isSel;
+        }
+      }
+      for (const [t] of tabs) {
+        document.getElementById(t).addEventListener("click", () => selectTab(t));
+      }
+
+      function showSecretModal(title, value, metaText = "") {
+        document.getElementById("dlg-secret-title").textContent = title;
+        document.getElementById("dlg-secret-value").textContent = value;
+        document.getElementById("dlg-secret-meta").textContent = metaText;
+        document.getElementById("dlg-secret").showModal();
+      }
+
+      function openVaultModal(mode) {
+        vaultMode = mode;
+        const passInput = document.getElementById("vault-pass");
+        passInput.value = "";
+        passInput.type = "password";
+        const toggleBtn = document.getElementById("btn-toggle-pass");
+        toggleBtn.setAttribute("aria-pressed", "false");
+        toggleBtn.textContent = "Show";
+
+        if (mode === "unlock") {
+          document.getElementById("dlg-vault-title").textContent = "Unlock Encrypted Vault";
+          document.getElementById("dlg-vault-desc").textContent = "Enter your ChaCha20-Poly1305 passphrase to unlock your local wallets.";
+          document.getElementById("btn-vault-submit").textContent = "Unlock Vault";
+          passInput.autocomplete = "current-password";
+        } else {
+          document.getElementById("dlg-vault-title").textContent = "Encrypt Wallet Vault";
+          document.getElementById("dlg-vault-desc").textContent = "Choose a strong passphrase (8+ chars) to encrypt wallets.json on disk with ChaCha20-Poly1305.";
+          document.getElementById("btn-vault-submit").textContent = "Encrypt Vault";
+          passInput.autocomplete = "new-password";
+        }
+        document.getElementById("dlg-vault").showModal();
+      }
+
+      function renderSparkline(history) {
+        const line = document.getElementById("spark-line");
+        const area = document.getElementById("spark-area");
+        const rangeEl = document.getElementById("spark-range");
+        if (!history || history.length < 2) {
+          line.setAttribute("d", "M 0 92 L 360 92");
+          area.setAttribute("d", "");
+          rangeEl.textContent = "0 H/s max";
+          return;
+        }
+        const maxVal = Math.max(...history, 1);
+        rangeEl.textContent = `${formatHashrate(maxVal)} max`;
+        const w = 360;
+        const h = 92;
+        const step = w / (history.length - 1);
+        const pts = history.map((v, i) => {
+          const x = (i * step).toFixed(1);
+          const y = (h - (v / maxVal) * (h - 8) - 4).toFixed(1);
+          return [x, y];
+        });
+        const dLine = pts.map(([x, y], i) => `${i === 0 ? "M" : "L"} ${x} ${y}`).join(" ");
+        const dArea = `${dLine} L ${w} ${h} L 0 ${h} Z`;
+        line.setAttribute("d", dLine);
+        area.setAttribute("d", dArea);
+      }
+
+      function renderWallets(state) {
+        const list = document.getElementById("wallet-list");
+        const minerSel = document.getElementById("miner-wallet-select");
+        const sendSel = document.getElementById("send-from");
+        const prevMinerSel = minerSel.value;
+        const prevSendSel = sendSel.value;
+
+        list.textContent = "";
+        minerSel.textContent = "";
+        sendSel.textContent = "";
+
+        const customOpt = document.createElement("option");
+        customOpt.value = "__custom__";
+        customOpt.textContent = "Custom COIN address...";
+        minerSel.appendChild(customOpt);
+
+        if (!state.wallet_unlocked) {
+          const p = document.createElement("p");
+          p.className = "card-sub";
+          p.textContent = "Vault is locked. Click Unlock Vault above to access your addresses.";
+          list.appendChild(p);
+          return;
+        }
+
+        if (!state.wallets || state.wallets.length === 0) {
+          const p = document.createElement("p");
+          p.className = "card-sub";
+          p.textContent = "No wallets yet. Click 'Create Wallet & Mining Address' above or generate an address on the right.";
+          list.appendChild(p);
+          const emptyOpt = document.createElement("option");
+          emptyOpt.value = "";
+          emptyOpt.textContent = "No wallets available";
+          sendSel.appendChild(emptyOpt);
+          return;
+        }
+
+        const payoutInput = document.getElementById("miner-payout-input");
+        if (!userEditedPayout && !payoutInput.value.trim() && state.wallets.length > 0) {
+          payoutInput.value = state.miner.payout_address || state.wallets[0].address;
+        }
+
+        for (const w of state.wallets) {
+          // Miner dropdown option
+          const mOpt = document.createElement("option");
+          mOpt.value = w.address;
+          mOpt.textContent = `${w.label} (${w.address.slice(0, 14)}... — ${w.total_formatted})`;
+          minerSel.appendChild(mOpt);
+
+          // Send dropdown option
+          const sOpt = document.createElement("option");
+          sOpt.value = w.address;
+          sOpt.textContent = `${w.label} — Spendable: ${w.spendable_formatted}`;
+          sendSel.appendChild(sOpt);
+
+          // Wallet card
+          const card = document.createElement("div");
+          card.className = "wallet-card";
+
+          const top = document.createElement("div");
+          top.className = "wallet-top";
+
+          const meta = document.createElement("div");
+          meta.className = "wallet-meta";
+          const nameEl = document.createElement("strong");
+          nameEl.textContent = w.label;
+          meta.appendChild(nameEl);
+
+          const typeTag = document.createElement("span");
+          const tl = (w.address_type || "").toLowerCase();
+          typeTag.className = `tag ${tl === "taproot" ? "tag-taproot" : tl === "legacy" ? "tag-legacy" : "tag-segwit"}`;
+          typeTag.textContent = w.address_type;
+          meta.appendChild(typeTag);
+
+          if (w.derivation_path) {
+            const pathTag = document.createElement("span");
+            pathTag.className = "tag tag-path mono";
+            pathTag.textContent = w.derivation_path;
+            meta.appendChild(pathTag);
+          }
+
+          const balEl = document.createElement("div");
+          balEl.className = "mono";
+          balEl.style.fontWeight = "800";
+          balEl.textContent = w.total_formatted;
+
+          top.appendChild(meta);
+          top.appendChild(balEl);
+          card.appendChild(top);
+
+          const addrBox = document.createElement("div");
+          addrBox.className = "addr-box mono";
+          const addrSpan = document.createElement("span");
+          addrSpan.textContent = w.address;
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "btn btn-sm";
+          copyBtn.textContent = "Copy";
+          copyBtn.addEventListener("click", () => copyText(w.address, "Address copied"));
+          addrBox.appendChild(addrSpan);
+          addrBox.appendChild(copyBtn);
+          card.appendChild(addrBox);
+
+          const actions = document.createElement("div");
+          actions.className = "wallet-actions";
+
+          const subBal = document.createElement("span");
+          subBal.className = "mono";
+          subBal.style.fontSize = "0.76rem";
+          subBal.style.color = "var(--soft)";
+          subBal.textContent = `Spendable: ${w.spendable_formatted} · Immature: ${w.immature_formatted} · ${w.utxo_count} UTXO(s)`;
+          actions.appendChild(subBal);
+
+          const btnGroup = document.createElement("div");
+          btnGroup.style.display = "flex";
+          btnGroup.style.gap = "6px";
+
+          const mineBtn = document.createElement("button");
+          mineBtn.type = "button";
+          mineBtn.className = "btn btn-sm btn-primary";
+          mineBtn.textContent = "Mine to This";
+          mineBtn.addEventListener("click", () => {
+            document.getElementById("miner-payout-input").value = w.address;
+            document.getElementById("miner-wallet-select").value = w.address;
+            userEditedPayout = true;
+            selectTab("tab-miner");
+            toast(`Mining payout set to ${w.label}`, "ok");
+          });
+
+          const expBtn = document.createElement("button");
+          expBtn.type = "button";
+          expBtn.className = "btn btn-sm";
+          expBtn.textContent = "Export Key";
+          expBtn.addEventListener("click", async () => {
+            try {
+              const res = await api("/api/wallets/export", "POST", { address: w.address });
+              showSecretModal(
+                `Private Key — ${res.label || w.address.slice(0, 14)}`,
+                res.private_key_hex,
+                `Address: ${res.address}\nFormat: ${res.address_type}${res.derivation_path ? ` · Path: ${res.derivation_path}` : ""}`
+              );
+            } catch (err) {
+              toast(err.message, "err");
+            }
+          });
+
+          btnGroup.appendChild(mineBtn);
+          btnGroup.appendChild(expBtn);
+          actions.appendChild(btnGroup);
+          card.appendChild(actions);
+
+          list.appendChild(card);
+        }
+
+        if (state.wallets.some((w) => w.address === prevMinerSel)) {
+          minerSel.value = prevMinerSel;
+        } else if (state.wallets.some((w) => w.address === payoutInput.value.trim())) {
+          minerSel.value = payoutInput.value.trim();
+        }
+        if (state.wallets.some((w) => w.address === prevSendSel)) {
+          sendSel.value = prevSendSel;
+        }
+      }
+
+      function renderBlocks(state) {
+        const tbody = document.getElementById("blocks-tbody");
+        tbody.textContent = "";
+        document.getElementById("blocks-circulating").textContent =
+          `${state.circulating_formatted} (${state.circulating_pct.toFixed(4)}%)`;
+
+        for (const b of state.recent_blocks || []) {
+          const tr = document.createElement("tr");
+
+          const tdH = document.createElement("td");
+          tdH.className = "mono";
+          tdH.style.fontWeight = "800";
+          tdH.style.color = "var(--accent-hi)";
+          tdH.textContent = `#${b.height}`;
+
+          const tdHash = document.createElement("td");
+          tdHash.className = "mono";
+          tdHash.textContent = `${b.hash.slice(0, 18)}...${b.hash.slice(-6)}`;
+
+          const tdTxs = document.createElement("td");
+          tdTxs.className = "mono";
+          tdTxs.textContent = String(b.txs);
+
+          const tdRew = document.createElement("td");
+          tdRew.className = "mono";
+          tdRew.style.color = "#86efac";
+          tdRew.textContent = b.reward_formatted;
+
+          const tdW = document.createElement("td");
+          tdW.className = "mono";
+          tdW.textContent = `${formatInt(b.weight)} WU`;
+
+          const tdBits = document.createElement("td");
+          tdBits.className = "mono";
+          tdBits.textContent = b.bits;
+
+          const tdNonce = document.createElement("td");
+          tdNonce.className = "mono";
+          tdNonce.textContent = formatInt(b.nonce);
+
+          const tdLink = document.createElement("td");
+          const a = document.createElement("a");
+          a.className = "link";
+          a.href = state.explorer_url;
+          a.target = "_blank";
+          a.rel = "noopener";
+          a.textContent = "Explorer";
+          tdLink.appendChild(a);
+
+          tr.append(tdH, tdHash, tdTxs, tdRew, tdW, tdBits, tdNonce, tdLink);
+          tbody.appendChild(tr);
+        }
+      }
+
+      function renderLogs(logs) {
+        const box = document.getElementById("log-box");
+        const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 36;
+        box.textContent = "";
+        document.getElementById("log-count").textContent = `${logs.length} event${logs.length === 1 ? "" : "s"}`;
+        for (const l of logs) {
+          const row = document.createElement("div");
+          row.className = "log-row";
+          const ts = document.createElement("span");
+          ts.className = "log-ts";
+          ts.textContent = `[${formatTime(l.ts)}]`;
+          const msg = document.createElement("span");
+          msg.className = `log-${l.level || "info"}`;
+          msg.textContent = l.message;
+          row.append(ts, msg);
+          box.appendChild(row);
+        }
+        if (atBottom) box.scrollTop = box.scrollHeight;
+      }
+
+      function renderState(s) {
+        lastState = s;
+
+        document.getElementById("badge-network").textContent = (s.network || "MAINNET").toUpperCase();
+        document.getElementById("badge-height").textContent = `Height #${formatInt(s.height)}`;
+        document.getElementById("link-explorer").href = s.explorer_url;
+        document.getElementById("footer-data-dir").textContent = `Data: ${s.data_dir}`;
+
+        const dot = document.getElementById("peer-dot");
+        const peerText = document.getElementById("peer-text");
+        if (s.peer_connected) {
+          dot.className = "dot on";
+          peerText.textContent = s.peer || "Peer Online";
+        } else {
+          dot.className = "dot warn";
+          peerText.textContent = s.peer ? `Seed: ${s.peer}` : "Local Only";
+        }
+
+        // Banners
+        document.getElementById("locked-banner").hidden = s.wallet_unlocked;
+        document.getElementById("onboarding-banner").hidden = !s.wallet_unlocked || (s.wallets && s.wallets.length > 0);
+
+        // Miner KPIs
+        const m = s.miner;
+        document.getElementById("kpi-hashrate").textContent = formatHashrate(m.hashrate_hps);
+        document.getElementById("kpi-peak").textContent = `Peak: ${formatHashrate(m.peak_hashrate_hps)}`;
+        document.getElementById("spark-latest").textContent = formatHashrate(m.hashrate_hps);
+        document.getElementById("kpi-blocks").textContent = formatInt(m.blocks_found);
+        document.getElementById("kpi-earned").textContent = `+${m.reward_earned_formatted}`;
+        document.getElementById("kpi-hashes").textContent = formatInt(m.hashes_total);
+        document.getElementById("kpi-target").textContent = `Next: #${formatInt(m.running ? m.target_height : s.height + 1)}`;
+        document.getElementById("kpi-diff").textContent = Number(s.difficulty || 1).toFixed(2);
+        document.getElementById("kpi-subsidy").textContent = `Reward: ${s.subsidy_formatted}`;
+
+        // Threads slider bounds
+        const slider = document.getElementById("miner-threads");
+        slider.max = String(m.max_threads || 16);
+        if (!slider.dataset.touched) {
+          slider.value = String(m.threads || 4);
+        }
+        document.getElementById("miner-threads-val").textContent = `${slider.value} / ${m.max_threads} threads`;
+
+        // Miner running state
+        const statusPill = document.getElementById("miner-status-pill");
+        const startBtn = document.getElementById("btn-miner-start");
+        const stopBtn = document.getElementById("btn-miner-stop");
+        const activeHint = document.getElementById("miner-active-hint");
+        if (m.running) {
+          statusPill.textContent = "MINING LIVE";
+          statusPill.className = "pill pill-green";
+          startBtn.hidden = true;
+          stopBtn.hidden = false;
+          activeHint.textContent = `Mining block #${m.target_height} on ${m.threads} thread(s)...`;
+        } else {
+          statusPill.textContent = "IDLE";
+          statusPill.className = "pill";
+          startBtn.hidden = false;
+          stopBtn.hidden = true;
+          activeHint.textContent = "";
+        }
+
+        // Portfolio KPIs
+        document.getElementById("miner-portfolio-total").textContent = s.portfolio.total_formatted;
+        document.getElementById("miner-portfolio-split").textContent =
+          `Spendable: ${s.portfolio.spendable_formatted} · Immature: ${s.portfolio.immature_formatted}`;
+        document.getElementById("w-kpi-total").textContent = s.portfolio.total_formatted;
+        document.getElementById("w-kpi-spendable").textContent = s.portfolio.spendable_formatted;
+        document.getElementById("w-kpi-immature").textContent = s.portfolio.immature_formatted;
+        document.getElementById("w-kpi-maturity").textContent =
+          `Needs ${s.coinbase_maturity} confirmation${s.coinbase_maturity === 1 ? "" : "s"}`;
+        document.getElementById("miner-payout-hint").textContent =
+          `Block rewards (currently ${s.subsidy_formatted}) mature after ${s.coinbase_maturity} confirmation${s.coinbase_maturity === 1 ? "" : "s"} on ${s.network}.`;
+
+        const secEl = document.getElementById("w-kpi-security");
+        if (!s.wallet_encrypted) {
+          secEl.textContent = "Unencrypted";
+          secEl.style.color = "var(--accent-hi)";
+        } else if (s.wallet_unlocked) {
+          secEl.textContent = "Encrypted (Unlocked)";
+          secEl.style.color = "#86efac";
+        } else {
+          secEl.textContent = "Encrypted (Locked)";
+          secEl.style.color = "var(--red)";
+        }
+        document.getElementById("w-kpi-hd").textContent = s.hd_enabled
+          ? "BIP39 HD Seed: Active"
+          : "BIP39 HD Seed: Not initialized";
+        document.getElementById("btn-lock-vault").hidden = !(s.wallet_encrypted && s.wallet_unlocked);
+
+        renderSparkline(m.hashrate_history);
+        renderWallets(s);
+        renderBlocks(s);
+        renderLogs(m.logs || []);
+      }
+
+      let pollFailures = 0;
+      async function poll() {
+        try {
+          const state = await api("/api/state");
+          pollFailures = 0;
+          document.getElementById("disconnected-banner").hidden = true;
+          renderState(state);
+        } catch (err) {
+          pollFailures += 1;
+          if (pollFailures >= 2) {
+            document.getElementById("disconnected-banner").hidden = false;
+          }
+          console.error("Poll error:", err);
+        }
+      }
+
+      document.getElementById("btn-quit").addEventListener("click", async () => {
+        try { await api("/api/quit", "POST"); } catch {}
+        window.close();
+      });
+
+      // Event listeners
+      document.getElementById("btn-sync").addEventListener("click", async () => {
+        const btn = document.getElementById("btn-sync");
+        btn.disabled = true;
+        try {
+          const res = await api("/api/sync", "POST");
+          toast(res.message, "ok");
+          await poll();
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      document.getElementById("btn-open-dir").addEventListener("click", async () => {
+        try {
+          await api("/api/open-data-dir", "POST");
+          toast("Opened local data folder in Explorer", "ok");
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+
+      document.getElementById("btn-quick-setup").addEventListener("click", async () => {
+        try {
+          const res = await api("/api/wallets/quick-setup", "POST");
+          document.getElementById("miner-payout-input").value = res.address;
+          userEditedPayout = true;
+          showSecretModal(
+            "Your 12-Word BIP39 Recovery Phrase",
+            res.mnemonic,
+            `Primary Mining Address: ${res.address}\nPath: ${res.derivation_path || "m/84'/0'/0'/0/0"}`
+          );
+          toast("Wallet created and selected for mining!", "ok");
+          await poll();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+
+      document.getElementById("miner-wallet-select").addEventListener("change", (e) => {
+        if (e.target.value !== "__custom__") {
+          document.getElementById("miner-payout-input").value = e.target.value;
+          userEditedPayout = true;
+        }
+      });
+      document.getElementById("miner-payout-input").addEventListener("input", () => {
+        userEditedPayout = true;
+      });
+
+      const threadSlider = document.getElementById("miner-threads");
+      threadSlider.addEventListener("input", () => {
+        threadSlider.dataset.touched = "1";
+        const maxT = lastState ? lastState.miner.max_threads : 16;
+        document.getElementById("miner-threads-val").textContent = `${threadSlider.value} / ${maxT} threads`;
+      });
+      threadSlider.addEventListener("change", async () => {
+        if (lastState && lastState.miner.running) {
+          try {
+            await api("/api/miner/threads", "POST", { threads: Number(threadSlider.value) });
+            toast(`Miner threads updated to ${threadSlider.value}`, "ok");
+          } catch (err) {
+            toast(err.message, "err");
+          }
+        }
+      });
+
+      function setPreset(frac) {
+        const maxT = lastState ? lastState.miner.max_threads : 8;
+        const val = Math.max(1, Math.round(maxT * frac));
+        threadSlider.value = String(val);
+        threadSlider.dataset.touched = "1";
+        document.getElementById("miner-threads-val").textContent = `${val} / ${maxT} threads`;
+        threadSlider.dispatchEvent(new Event("change"));
+      }
+      document.getElementById("preset-eco").addEventListener("click", () => setPreset(0.25));
+      document.getElementById("preset-bal").addEventListener("click", () => setPreset(0.5));
+      document.getElementById("preset-max").addEventListener("click", () => setPreset(1.0));
+
+      document.getElementById("miner-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const to = document.getElementById("miner-payout-input").value.trim();
+        const threads = Number(threadSlider.value);
+        if (!to) {
+          toast("Create a wallet or enter a payout address first", "err");
+          return;
+        }
+        try {
+          await api("/api/miner/start", "POST", { to, threads });
+          toast(`Mining started on ${threads} thread(s)!`, "ok");
+          await poll();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+
+      document.getElementById("btn-miner-stop").addEventListener("click", async () => {
+        try {
+          await api("/api/miner/stop", "POST");
+          toast("Stopping miner...", "ok");
+          await poll();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+
+      document.getElementById("new-wallet-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        try {
+          const res = await api("/api/wallets/new", "POST", {
+            name: fd.get("name"),
+            type: fd.get("type"),
+          });
+          e.target.reset();
+          toast(`Created ${res.address_type} wallet: ${res.address.slice(0, 16)}...`, "ok");
+          await poll();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+
+      document.getElementById("btn-init-hd").addEventListener("click", async () => {
+        try {
+          const res = await api("/api/wallets/init-hd", "POST", { words: 12 });
+          showSecretModal(
+            res.existing ? "Existing BIP39 HD Recovery Phrase" : "New 12-Word BIP39 Recovery Phrase",
+            res.mnemonic,
+            "All future addresses you create will derive deterministically from this seed."
+          );
+          await poll();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+
+      document.getElementById("btn-backup-mnemonic").addEventListener("click", async () => {
+        try {
+          const res = await api("/api/wallets/export", "POST", {});
+          showSecretModal("BIP39 HD Recovery Phrase", res.mnemonic, "Write these 12/24 words down in order and keep them offline.");
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+
+      document.getElementById("btn-copy-secret").addEventListener("click", () => {
+        copyText(document.getElementById("dlg-secret-value").textContent, "Secret copied to clipboard");
+      });
+
+      document.getElementById("btn-open-import").addEventListener("click", () => {
+        document.getElementById("dlg-import").showModal();
+      });
+
+      document.getElementById("restore-hd-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const mnemonic = document.getElementById("restore-mnemonic").value.trim();
+        try {
+          await api("/api/wallets/init-hd", "POST", { mnemonic });
+          e.target.reset();
+          document.getElementById("dlg-import").close();
+          toast("BIP39 HD seed restored and primary address derived!", "ok");
+          await poll();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+
+      document.getElementById("import-key-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        try {
+          const res = await api("/api/wallets/import", "POST", {
+            private_key_hex: fd.get("private_key_hex"),
+            name: fd.get("name"),
+            type: fd.get("type"),
+          });
+          e.target.reset();
+          document.getElementById("dlg-import").close();
+          toast(`Imported wallet: ${res.address.slice(0, 16)}...`, "ok");
+          await poll();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+
+      document.getElementById("btn-open-encrypt").addEventListener("click", () => openVaultModal("encrypt"));
+      document.getElementById("btn-banner-unlock").addEventListener("click", () => openVaultModal("unlock"));
+
+      document.getElementById("btn-lock-vault").addEventListener("click", async () => {
+        try {
+          await api("/api/wallets/lock", "POST");
+          toast("Vault locked", "ok");
+          await poll();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+
+      document.getElementById("btn-toggle-pass").addEventListener("click", (e) => {
+        const inp = document.getElementById("vault-pass");
+        const showing = inp.type === "text";
+        inp.type = showing ? "password" : "text";
+        e.currentTarget.setAttribute("aria-pressed", showing ? "false" : "true");
+        e.currentTarget.textContent = showing ? "Show" : "Hide";
+      });
+
+      document.getElementById("vault-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const passphrase = document.getElementById("vault-pass").value;
+        try {
+          if (vaultMode === "unlock") {
+            await api("/api/wallets/unlock", "POST", { passphrase });
+            toast("Vault unlocked!", "ok");
+          } else {
+            await api("/api/wallets/encrypt", "POST", { passphrase });
+            toast("Vault encrypted with ChaCha20-Poly1305!", "ok");
+          }
+          document.getElementById("dlg-vault").close();
+          await poll();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+
+      document.getElementById("btn-send-max").addEventListener("click", () => {
+        if (!lastState || !lastState.wallets) return;
+        const fromAddr = document.getElementById("send-from").value;
+        const w = lastState.wallets.find((x) => x.address === fromAddr);
+        if (!w) return;
+        const feeVal = parseFloat(document.getElementById("send-fee").value || "0.001") || 0;
+        const spendableCoin = w.spendable_units / 100_000_000;
+        const maxSend = Math.max(0, spendableCoin - feeVal);
+        document.getElementById("send-amount").value = maxSend.toFixed(8).replace(/\.?0+$/, "") || "0";
+      });
+
+      document.getElementById("send-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const btn = document.getElementById("btn-send-submit");
+        const outBox = document.getElementById("send-result");
+        btn.disabled = true;
+        outBox.hidden = true;
+        try {
+          const res = await api("/api/send", "POST", {
+            from: document.getElementById("send-from").value,
+            to: document.getElementById("send-to").value.trim(),
+            amount: document.getElementById("send-amount").value.trim(),
+            fee: document.getElementById("send-fee").value.trim(),
+            rbf: document.getElementById("send-rbf").checked,
+            memo: document.getElementById("send-memo").value.trim() || null,
+          });
+          outBox.textContent = `Broadcasted!\nTXID: ${res.txid}\nVirtual Size: ${res.vsize} vB\nPeer Ack: ${res.peer_ack || "saved locally"}`;
+          outBox.hidden = false;
+          toast("Transaction signed & broadcast!", "ok");
+          await poll();
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      poll();
+      setInterval(poll, 1000);
+    })();
+  </script>
+</body>
+</html>
