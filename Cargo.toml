@@ -1,3 +1,8 @@
+[workspace]
+members = ["mobile/core"]
+exclude = ["vendor/ledger_bitcoin_client"]
+resolver = "2"
+
 [package]
 name = "the-coin"
 version = "0.7.1"

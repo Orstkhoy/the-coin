@@ -1,0 +1,4 @@
+module CoinCore {
+  header "coin.h"
+  export *
+}

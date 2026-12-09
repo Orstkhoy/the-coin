@@ -1,0 +1,129 @@
+import React,{useEffect,useRef,useState} from 'react';
+import {Pressable,Share,View} from 'react-native';
+import {ArrowDownLeft,ArrowUpRight,History,LayoutGrid,Settings2,Workflow} from 'lucide-react-native';
+import {Account,Address,addresses,coins,engine,Network,Profile,Review,Secret,Signed} from './engine';
+import {broadcast,connect,discover,endpoint,inspectTx,Snapshot} from './explorer';
+import {ledger} from './ledger';
+import {Busy,Button,Card,Choices,Code,Field,Page,Row,Run,ScanButton,Toggle,Txt,useColors} from './ui';
+import {Config,keyFor,read,Receipt,write} from './vault';
+
+type Journal={receive:number;change:number;receipts:Receipt[]};
+const initial:Journal={receive:0,change:0,receipts:[]};
+type Tab='Wallet'|'Activity'|'Workbench'|'Settings';
+type Screen=Tab|'Receive'|'Send';
+type Draft={review:Review;changeIndex?:number;prior?:string};
+type Props={profile:Profile;config:Config;run:Run;alive:()=>boolean;authorize:()=>Promise<Secret>;configure:(c:Config)=>Promise<void>;switchNetwork:(n:Network)=>void;protect:(biometric:boolean)=>Promise<void>};
+export function Wallet({profile,config,run,alive,authorize,configure,switchNetwork,protect}:Props){
+  const c=useColors(), [screen,go]=useState<Screen>('Wallet');
+  const [book,setBook]=useState<Journal>(initial),journal=useRef(initial),ready=useRef(false);
+  const [snap,setSnap]=useState<Snapshot>(),[addr,setAddr]=useState<Address>(),[verified,verify]=useState(''),[detail,setDetail]=useState<Awaited<ReturnType<typeof inspectTx>>>();
+  const [to,setTo]=useState(''),[amount,setAmount]=useState(''),[rate,setRate]=useState('2'),[memo,setMemo]=useState(''),[strategy,pick]=useState('CoinSelect'),[rbf,setRbf]=useState(true);
+  const [draft,setDraft]=useState<Draft>(),[signed,setSigned]=useState<Signed>(),[blob,setBlob]=useState(''),[other,setOther]=useState(''),[version,setVersion]=useState('v2'),[qr,setQr]=useState(false);
+  const [explorer,setExplorer]=useState(config.explorer),[rpc,setRpc]=useState(config.rpc),[backup,setBackup]=useState(''),[exportIndex,setExportIndex]=useState('0'),[change,setChange]=useState(false);
+  const [newId,setNewId]=useState(''),[lookup,setLookup]=useState('');
+  const net=config.network, fixed=profile.kind==='wif'||(!profile.account.policy_keys.length&&!profile.account.policy_template.includes('*'));
+  const storageKey=keyFor(profile);
+  const acct=():Account=>({...profile.account,next_receive_index:journal.current.receive,next_change_index:journal.current.change});
+  const save=async(next:Journal)=>{await write(storageKey,next);journal.current=next;if(alive())setBook(next);};
+  const guard=()=>{if(!alive())throw new Error('Wallet locked.');};
+  const refresh=async()=>{
+    guard();const snapshot=await discover(config,acct(),fixed,alive);guard();
+    const old=journal.current;
+    await save({...old,receive:Math.max(old.receive,snapshot.receive),change:Math.max(old.change,snapshot.change)});
+    guard();setSnap(snapshot);setRate(String(snapshot.rate));
+    // Stop manual rotation before it would hide funds beyond a restoration scan's gap.
+    setAddr((await addresses(acct(),false,journal.current.receive))[0]);
+  };
+  useEffect(()=>{run(async()=>{const saved=await read<Journal>(storageKey);guard();
+    journal.current=saved||initial;setBook(journal.current);ready.current=true;
+    setAddr((await addresses(acct(),false,journal.current.receive))[0]); if(config.explorer)await refresh();});},[]);
+  const navigate=(s:Screen)=>{go(s);setBackup('');verify('');setQr(false);};
+  const moveAddress=async()=>{
+    if(!ready.current)throw new Error('Wallet is opening.');
+    const n=journal.current.receive+1;
+    // The highest used index is found from address history, including fully spent outputs.
+    if(!snap||n >= (snap.usedReceive ?? 0)+20)throw new Error('Gap limit reached. Use a reserved address and refresh before rotating.');
+    const next=(await addresses(acct(),false,n))[0];guard();await save({...journal.current,receive:n});setAddr(next);verify('');
+  };
+  const makeDraft=(d:Draft)=>{setDraft(d);setSigned(undefined);setQr(false);setNewId('');go('Workbench');};
+  const build=async()=>{
+    const s=await discover(config,acct(),fixed,alive);guard();
+    const a=acct();a.next_change_index=Math.max(a.next_change_index,s.change);
+    if(!fixed && a.next_change_index>=s.usedChange+20)throw new Error('Pending change reservations reached the gap limit. Confirm a payment before requesting more.');
+    const reserved=new Set<string>();
+    for(const entry of journal.current.receipts){
+      const onChain=s.activity.find(t=>t.txid===entry.txid);
+      if(!onChain?.confirmed){const tx=await engine<{spent:string[]}>('transaction',{hex:entry.hex});tx.spent.forEach(op=>reserved.add(op));}
+    }
+    const utxos=s.utxos.filter(u=>!reserved.has(u.txid+':'+u.vout));
+    const review=await engine<Review>('build',{account:a,utxos,network:net,recipient:to.trim(),amount:amount.trim(),rate:Number(rate),rbf,memo,strategy});
+    const hasChange=review.outputs.length>(memo?2:1);
+    guard();await save({...journal.current,receive:Math.max(journal.current.receive,s.receive),change:a.next_change_index+(hasChange&&!fixed?1:0)});
+    setSnap(s);makeDraft({review,changeIndex:hasChange?a.next_change_index:undefined});
+  };
+  const sign=async()=>{
+    if(!draft)return;const psbt=draft.review.psbt_v0_base64;
+    let review:Review;
+    if(profile.kind==='ledger')review=await ledger<Review>(profile.deviceId!,'sign',{account:acct(),psbt});
+    else{const secret=await authorize();guard();review=await engine<Review>('sign',{...secret,network:net,psbt});}
+    guard();setDraft({...draft,review});setSigned(undefined);
+  };
+  const send=async()=>{
+    if(!draft||!signed)return;
+    const receipt:Receipt={...signed,psbt:draft.review.psbt_v0_base64,changeIndex:draft.changeIndex??-1};
+    const recorded=journal.current.receipts.filter(r=>r.txid!==signed.txid);
+    // Persist before the request. A timeout may happen after a node has accepted the payment.
+    await save({...journal.current,receipts:[receipt,...recorded]});guard();
+    await broadcast(config,signed);guard();setNewId(signed.txid);setSigned(undefined);setDraft(undefined);
+    go('Activity');await refresh();
+  };
+  const replace=async(r:Receipt)=>{
+    const tx=await inspectTx(config,r.txid);if(tx.confirmations!==0)throw new Error('Only pending transactions can be replaced.');
+    const review=await engine<Review>('bump',{account:acct(),network:net,psbt:r.psbt,previousHex:r.hex,changeIndex:r.changeIndex,rate:Number(rate)});
+    makeDraft({review,changeIndex:r.changeIndex,prior:r.txid});
+  };
+  const inspect=(txid:string)=>run(async()=>{const d=await inspectTx(config,txid);guard();setDetail(d);});
+  const activity=snap?.activity||[];
+  const row=(t:(typeof activity)[number])=><Pressable accessibilityRole="button" key={t.txid} onPress={()=>inspect(t.txid)} style={{paddingVertical:12,borderTopWidth:1,borderColor:c.line,gap:5}}>
+    <Row>{t.net_units>=0?<ArrowDownLeft color={c.muted} size={16}/>:<ArrowUpRight color={c.muted} size={16}/>}<Txt tone="mono">{coins(t.net_units)} COIN</Txt></Row><Txt tone="muted">{t.confirmed?'Confirmed':'Pending'} · {t.txid.slice(0,14)}…</Txt></Pressable>;
+  const primaryTab=screen==='Send'||screen==='Receive'?'Wallet':screen;
+  return <><Page key={screen}><Txt tone="title">{screen==='Wallet'?'Portfolio':screen==='Workbench'?'PSBT workbench':screen}</Txt>
+    {screen==='Wallet'&&<><Card><Txt tone="label">SPENDABLE BALANCE</Txt><Txt tone="big">{snap?coins(snap.utxos.filter(u=>u.spendable).reduce((s,u)=>s+u.value,0)):'—'}</Txt><Txt tone="muted">COIN · {profile.kind==='seed'?'Recovery phrase':profile.kind==='ledger'?'Ledger':profile.kind==='wif'?'Imported key':'Watch-only'}</Txt>
+    <Row><Button primary title="↗  Send" onPress={()=>navigate('Send')}/><Button title="↙  Receive" onPress={()=>navigate('Receive')}/></Row></Card>
+    <Card><Txt tone="label">NETWORK</Txt><Row><Txt>{snap?'Block '+snap.height:'Awaiting sync'}</Txt>{snap&&<Txt tone="mono">{snap.rate} units/vB</Txt>}</Row><Button title="Refresh account" onPress={()=>run(refresh)}/></Card>
+    <Card><Txt>Recent activity</Txt>{activity.length?activity.slice(0,3).map(row):<Txt tone="muted">{snap?'No transactions found.':'Sync to load transactions.'}</Txt>}</Card></>}
+    {screen==='Receive'&&<Card><Txt tone="label">{fixed?'IMPORTED ADDRESS':'RECEIVE ADDRESS · '+book.receive}</Txt>{addr&&<><Code value={addr.address}/><Txt tone="mono" selectable>{addr.address}</Txt><Txt tone="muted">{addr.path}</Txt></>}
+      {!fixed&&<Button title="Reserve next address" onPress={()=>run(moveAddress)}/>}
+      {profile.kind==='ledger'&&<Button title="Verify on Ledger" onPress={()=>run(async()=>{const r=await ledger<{device:string;coin:string}>(profile.deviceId!,'address',{account:acct(),index:book.receive,change:false});if(r.coin!==addr?.address)throw new Error('Device address differs.');verify('Verified device address '+r.device);})}/>}
+      {!!verified&&<Txt tone="mono">{verified}</Txt>}</Card>}
+    {screen==='Send'&&<Card><Field label="Recipient address" value={to} set={setTo}/><ScanButton onData={a=>setTo(a.replace(/^coin:/i,'').trim())}/>
+      <Field label="Amount in COIN" value={amount} set={setAmount} keyboardType="decimal-pad" placeholder="0.00000000"/><Field label="Fee rate · base units per vbyte" value={rate} set={setRate} keyboardType="number-pad"/>
+      <Txt tone="label">COIN SELECTION</Txt><Choices items={['CoinSelect','DeepFirst','Merge']} value={strategy} set={pick}/><Toggle title="Allow fee replacement" on={rbf} set={setRbf}/>
+      <Field label="Public memo (optional, 80 bytes)" value={memo} set={setMemo}/><Button primary title="Review payment" onPress={()=>run(build)}/></Card>}
+    {screen==='Activity'&&<>{!!newId&&<Card><Txt>Submitted to node</Txt><Txt tone="mono" selectable>{newId}</Txt></Card>}
+      <Card><Field label="Inspect transaction ID" value={lookup} set={setLookup}/><Row><Button title="Inspect" onPress={()=>inspect(lookup.trim())}/><Button title="Refresh" onPress={()=>run(refresh)}/></Row>
+      {detail&&<><Txt tone="mono" selectable>{detail.txid}</Txt><Txt>{detail.status} · {detail.confirmations} confirmations</Txt>{detail.block&&<Txt tone="mono">{detail.block}</Txt>}<Txt>{detail.proof===null?'No inclusion proof yet':detail.proof?'Merkle inclusion verified against the explorer’s proof-of-work header':'Invalid inclusion proof'}</Txt>{detail.memos.map((m,i)=><Txt key={i}>{m}</Txt>)}</>}</Card>
+      <Card><Txt>Transactions</Txt>{activity.length?activity.map(row):<Txt tone="muted">No synced transactions.</Txt>}</Card>
+      {!!book.receipts.length&&<Card><Txt>Local submissions</Txt><Field label="Replacement fee rate · units/vB" value={rate} set={setRate} keyboardType="number-pad"/>{book.receipts.map(r=><View key={r.txid} style={{gap:8}}><Txt tone="mono" selectable>{r.txid}</Txt><Row><Button title="Retry broadcast" onPress={()=>run(async()=>{await broadcast(config,r);await refresh();})}/>{r.changeIndex>=0&&<Button title="Review fee bump" onPress={()=>run(()=>replace(r))}/>}</Row></View>)}</Card>}</>}
+    {screen==='Workbench'&&<><Card><Field label="PSBT · base64 or hex" value={blob} set={setBlob} multi/><Row><ScanButton psbt onData={setBlob}/><Button title="Inspect PSBT" onPress={()=>run(async()=>makeDraft({review:await engine<Review>('inspect',{psbt:blob.trim(),network:net})}))}/></Row></Card>
+      {draft&&<><Card><Txt tone="label">{draft.prior?'REPLACEMENT OUTPUTS':'TRANSACTION OUTPUTS'}</Txt>{draft.review.outputs.map((o,i)=><View key={i} style={{gap:4}}><Txt tone="mono">{coins(o.value)} COIN</Txt><Txt tone="mono" selectable>{o.address==='OP_RETURN'?o.address+' · '+o.script:o.address}</Txt></View>)}
+        <Txt tone="label">NETWORK FEE</Txt><Txt tone="mono">{draft.review.fee===null?'Unknown':coins(draft.review.fee)+' COIN'}</Txt><Txt tone="muted">{draft.review.inputs.length} input(s) · {draft.review.outputs.length} output(s)</Txt>
+        {['seed','wif','ledger'].includes(profile.kind)&&<Button primary title={profile.kind==='ledger'?'Review and sign on Ledger':'Authorize signature'} onPress={()=>run(sign)}/>}
+        <Button title="Finalize and verify signatures" onPress={()=>run(async()=>setSigned(await engine<Signed>('finalize',{psbt:draft.review.psbt_v0_base64,network:net})))}/>
+        {signed&&<><Txt tone="mono">{signed.txid}</Txt><Button primary title="Broadcast signed transaction" onPress={()=>run(send)}/></>}</Card>
+      <Card><Txt>Air-gapped transfer</Txt><Choices items={['v0','v2']} value={version} set={setVersion}/><Button title={qr?'Hide transfer':'Show transfer QR'} onPress={()=>setQr(!qr)}/>{qr&&<Code psbt value={version==='v0'?draft.review.psbt_v0_base64:draft.review.psbt_v2_base64}/>}
+      <Field label="Cosigner PSBT" multi value={other} set={setOther}/><ScanButton psbt onData={setOther}/><Button title="Combine signatures" onPress={()=>run(async()=>{const review=await engine<Review>('combine',{psbt:draft.review.psbt_v0_base64,other,network:net});setDraft({...draft,review});setSigned(undefined);setOther('');})}/></Card></>}</>}
+    {screen==='Settings'&&<><Card><Txt tone="label">NETWORK</Txt><Choices items={['mainnet','testnet','regtest']} value={net} set={switchNetwork}/>
+      <Field label="HTTPS explorer URL" value={explorer} set={setExplorer}/><Field label="HTTPS JSON-RPC URL (optional)" value={rpc} set={setRpc}/>
+      <Button title="Verify and save endpoints" onPress={()=>run(async()=>{const next={...config,explorer:endpoint(explorer),rpc:rpc?endpoint(rpc):''};await connect(next);await configure(next);setSnap(undefined);})}/></Card>
+      <Card><Txt>Device security</Txt><Toggle title="Allow biometric unlock" on={config.biometric} set={b=>run(()=>protect(b))}/><Txt tone="muted">Device passcode fallback is available. The wallet locks when backgrounded.</Txt></Card>
+      <Card><Txt>Backup and export</Txt><Button title="Share public descriptor" onPress={()=>run(async()=>{const message=await engine<string>('descriptor',{account:acct()});await Share.share({message});})}/>
+      {profile.kind==='seed'&&<Button title="Reveal recovery words" onPress={()=>run(async()=>{const s=await authorize();guard();setBackup('phrase' in s?s.phrase:'');})}/>}
+      {profile.kind==='seed'&&<><Field label="Child index for WIF export" value={exportIndex} set={setExportIndex} keyboardType="number-pad"/><Toggle title="Export from change chain" on={change} set={setChange}/></>}
+      {['seed','wif'].includes(profile.kind)&&<Button title="Reveal private WIF" onPress={()=>run(async()=>{if(profile.kind==='seed'&&(!/^\d+$/.test(exportIndex)||Number(exportIndex)>=2**31))throw new Error('Invalid child index.');const s=await authorize();guard();setBackup(await engine<string>('exportWif',{account:acct(),...s,index:Number(exportIndex||0),change}));})}/>}
+      {!!backup&&<><Txt tone="mono">{backup}</Txt><Button title="Hide backup" onPress={()=>setBackup('')}/></>}</Card></>}
+    </Page><View style={{flexDirection:'row',borderTopWidth:1,borderColor:c.line,backgroundColor:c.card,paddingVertical:6}}>
+    {([['Wallet',LayoutGrid],['Activity',History],['Workbench',Workflow],['Settings',Settings2]] as const).map(([name,Icon])=><Pressable key={name} accessibilityRole="tab" accessibilityState={{selected:primaryTab===name}} onPress={()=>navigate(name)} style={{flex:1,minHeight:50,alignItems:'center',justifyContent:'center',gap:4}}>
+    <Icon color={primaryTab===name?c.text:c.muted} size={20}/><Txt tone="label" color={primaryTab===name?c.text:c.muted}>{name}</Txt></Pressable>)}</View></>;
+}
+

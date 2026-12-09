@@ -1,0 +1,37 @@
+{
+  "name": "the-coin-wallet",
+  "version": "0.7.0",
+  "main": "index.js",
+  "scripts": {
+    "test": "cargo test --locked --manifest-path core/Cargo.toml",
+    "android": "expo run:android",
+    "ios": "bash scripts/ios-core.sh && expo run:ios",
+    "start": "expo start",
+    "typecheck": "tsc --noEmit",
+    "bundle": "expo export --platform all"
+  },
+  "dependencies": {
+    "@ledgerhq/react-native-hw-transport-ble": "6.41.0",
+    "@react-native-async-storage/async-storage": "2.2.0",
+    "@types/react": "~19.2.10",
+    "bbqr": "1.2.0",
+    "buffer": "6.0.3",
+    "expo": "55.0.32",
+    "expo-build-properties": "~55.0.18",
+    "expo-camera": "~55.0.23",
+    "expo-local-authentication": "~55.0.18",
+    "expo-screen-capture": "~55.0.18",
+    "expo-system-ui": "~55.0.22",
+    "lucide-react-native": "1.89.0",
+    "react": "19.2.0",
+    "react-native": "0.83.10",
+    "react-native-ble-plx": "3.4.0",
+    "react-native-get-random-values": "1.11.0",
+    "react-native-keychain": "11.0.0",
+    "react-native-qrcode-svg": "6.3.58",
+    "react-native-safe-area-context": "5.6.2",
+    "react-native-svg": "15.15.3",
+    "typescript": "~5.9.2"
+  },
+  "private": "true"
+}

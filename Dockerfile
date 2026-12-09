@@ -2,6 +2,7 @@ FROM rust:slim AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY vendor ./vendor
+COPY mobile/core ./mobile/core
 COPY src ./src
 RUN cargo build --release --bins
 

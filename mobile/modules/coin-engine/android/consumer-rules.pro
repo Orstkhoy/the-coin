@@ -1,0 +1,1 @@
+-keep class org.thecoin.engine.CoinEngineModule { native <methods>; }

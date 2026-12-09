@@ -1,0 +1,55 @@
+import React,{useCallback,useEffect,useRef,useState} from 'react';
+import {AppState,Platform,StatusBar,View} from 'react-native';
+import {SafeAreaProvider,SafeAreaView} from 'react-native-safe-area-context';
+import * as ScreenCapture from 'expo-screen-capture';
+import {LockKeyhole} from 'lucide-react-native';
+import {Network,Profile,Secret} from './src/engine';
+import {Onboarding} from './src/Onboarding';
+import {Wallet} from './src/Wallet';
+import {Config,defaults,exists,MAINNET,read,store,unlock,write} from './src/vault';
+import {Busy,Button,Card,Choices,Header,Notice,Page,Txt,useColors} from './src/ui';
+
+function Shell(){
+  const c=useColors(),[cfg,setCfg]=useState(defaults),[profile,setProfile]=useState<Profile>(),[mode,modeSet]=useState<'loading'|'locked'|'new'>('loading');
+  const [busy,setBusy]=useState(false),[error,setError]=useState(''),[revision,rev]=useState(0);
+  const epoch=useRef(0),working=useRef(false),auth=useRef(false),current=useRef(defaults),stored=useRef(false);
+  ScreenCapture.usePreventScreenCapture();
+  const lock=useCallback(()=>{epoch.current++;working.current=false;setBusy(false);setError('');setProfile(undefined);modeSet(stored.current?'locked':'new');rev(n=>n+1);},[]);
+  const run=useCallback((f:()=>Promise<void>)=>{if(working.current)return;const id=epoch.current;
+    working.current=true;setBusy(true);setError('');void f().catch(e=>{if(id===epoch.current)setError(e instanceof Error?e.message:String(e));}).finally(()=>{if(id===epoch.current){working.current=false;setBusy(false);}});
+  },[]);
+  const openNetwork=async(n:Network)=>{
+    const settings=await read<Config>('config:'+n)||{...defaults,network:n,explorer:n==='mainnet'?MAINNET:''};
+    const has=await exists(n);await write('activeNetwork',n);current.current=settings;setCfg(settings);stored.current=has;lock();
+  };
+  useEffect(()=>{
+    run(async()=>openNetwork(await read<Network>('activeNetwork')||'mainnet'));
+    if(Platform.OS==='ios')void ScreenCapture.enableAppSwitcherProtectionAsync(1).catch(()=>{});
+    const sub=AppState.addEventListener('change',state=>{if(state==='background'&&!auth.current)lock();});
+    return()=>{sub.remove();};
+  },[]);
+  const authenticate=async<T,>(fn:()=>Promise<T>)=>{
+    const token=epoch.current;auth.current=true;
+    try{const result=await fn();if(token!==epoch.current||AppState.currentState==='background')throw new Error('Unlock again to continue.');return result;}
+    finally{auth.current=false;if(AppState.currentState==='background')lock();}
+  };
+  const configure=async(next:Config)=>{await write('config:'+next.network,next);setCfg(next);current.current=next;};
+  const finish=async(p:Profile,secret:Secret)=>{
+    if(await exists(p.account.network))throw new Error('A wallet already exists on this network.');
+    await authenticate(()=>store(p,secret,cfg.biometric));stored.current=true;setProfile(p);modeSet('locked');
+  };
+  const session=epoch.current,alive=()=>session===epoch.current;
+  const switchNetwork=(n:Network)=>{if(n!==cfg.network)run(()=>openNetwork(n));};
+  return <SafeAreaView style={{flex:1,backgroundColor:c.bg}}><StatusBar barStyle={c.bg==='#000000'?'light-content':'dark-content'}/><Header network={cfg.network} lock={profile?lock:undefined}/>
+    <Notice busy={busy} error={error}/><Busy.Provider value={busy}>{profile?<Wallet key={revision} profile={profile} config={cfg} alive={alive} run={run}
+      authorize={async()=>(await authenticate(()=>unlock(cfg.network))).secret} configure={configure} switchNetwork={switchNetwork}
+      protect={async biometric=>{const data=await authenticate(()=>unlock(cfg.network));await authenticate(()=>store(data.profile,data.secret,biometric));await configure({...cfg,biometric});}}/>:
+      mode==='new'?<Onboarding key={revision} network={cfg.network} finish={finish} run={run} switchNetwork={switchNetwork}/>:
+      <Page><Card><LockKeyhole size={32} color={c.text}/><Txt tone="title">{mode==='loading'?'Opening wallet':'Wallet locked'}</Txt>
+       <Button primary title={mode==='loading'?'Open wallet':'Unlock wallet'} onPress={()=>run(async()=>{if(mode==='loading'){await openNetwork(cfg.network);return;}
+         const data=await authenticate(()=>unlock(cfg.network));setProfile(data.profile);})}/>
+       <Choices items={['mainnet','testnet','regtest']} value={cfg.network} set={switchNetwork}/></Card></Page>}</Busy.Provider>
+    </SafeAreaView>;
+}
+export default function App(){return <SafeAreaProvider><Shell/></SafeAreaProvider>;}
+

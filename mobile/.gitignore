@@ -1,0 +1,9 @@
+node_modules/
+.expo/
+dist/
+/android/
+/ios/
+modules/coin-engine/ios/CoinCore.xcframework/
+modules/coin-engine/android/build/
+*.log
+
