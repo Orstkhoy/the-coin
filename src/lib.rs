@@ -27,9 +27,9 @@ mod tests {
     use serde_json::json;
 
     use crate::blockchain::Blockchain;
-    use crate::constants::{block_subsidy, parse_coins, Network, UNITS_PER_COIN};
+    use crate::constants::{block_subsidy, parse_coins, Network, INITIAL_SUBSIDY, UNITS_PER_COIN};
     use crate::crypto::{decode_address, is_valid_address, sha256, AddressType, DecodedAddress};
-    use crate::difficulty::{bits_to_target, calculate_next_bits, target_to_bits};
+    use crate::difficulty::{bits_to_target, calculate_next_bits, difficulty_ratio, target_to_bits};
     use crate::hd_wallet::{
         decrypt_with_passphrase, encrypt_with_passphrase, generate_mnemonic, mnemonic_to_seed,
         ExtendedPrivateKey,
