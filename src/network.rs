@@ -375,7 +375,12 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                 P2pMessage::NewBlock(block) => {
                     let mut guard = state.lock().unwrap();
                     let height = block.height;
+                    let block_hash_bytes = block.hash();
                     let hash = block.hash_hex();
+                    if guard.blocks.iter().any(|b| b.hash() == block_hash_bytes) {
+                        let _ = send_message(&mut stream, &P2pMessage::Ack("block already known".into()), network);
+                        return;
+                    }
                     match guard.append_block(block.clone()) {
                         Ok(()) => {
                             let _ = storage.save_chain(&guard);
@@ -396,7 +401,12 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                 }
                 P2pMessage::NewTx(tx) => {
                     let mut guard = state.lock().unwrap();
+                    let txid_bytes = tx.txid();
                     let txid = tx.txid_hex();
+                    if guard.mempool.entries.contains_key(&txid_bytes) {
+                        let _ = send_message(&mut stream, &P2pMessage::Ack("tx already known".into()), network);
+                        return;
+                    }
                     match guard.add_to_mempool(tx.clone()) {
                         Ok((fee, replaced)) => {
                             let _ = storage.save_chain(&guard);
