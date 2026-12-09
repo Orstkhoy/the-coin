@@ -85,7 +85,7 @@ impl Network {
                 halving_interval: 210_000,
                 target_block_time_secs: 600,
                 retarget_interval: 2016,
-                coinbase_maturity: 100,
+                coinbase_maturity: 6,
                 initial_bits: 0x1f00ffff, // 16-bit leading zeros (~65k hashes; retargets automatically as miners join)
                 pow_limit_bits: 0x1f7fffff,
                 default_seeds: &["iriguchi.proxy.rlwy.net:57364"],
