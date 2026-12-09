@@ -8,14 +8,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::block::{Block, BlockHeader};
-use crate::blockchain::Blockchain;
+use crate::blockchain::{Blockchain, ChainError};
 use crate::constants::{Network, BAN_THRESHOLD, PROTOCOL_VERSION};
 use crate::crypto::Hash256;
 use crate::difficulty::U256;
@@ -26,6 +26,21 @@ const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_PEERS: usize = 64;
 const MAX_KNOWN_PEERS: usize = 256;
 const MAX_P2P_CONNS_PER_MIN: u32 = 120;
+const BAN_DURATION_SECS: u64 = 600; // 10-minute auto-expiring ban window
+
+/// Returns true for loopback, RFC 1918 private, and RFC 6598 CGNAT (`100.64.0.0/10`) proxy IPs
+/// (such as Railway's TCP proxy). Never IP-ban shared proxy IPs or all external peers get locked out.
+fn is_proxy_or_internal_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT (Railway TCP proxy)
+        }
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
 
 struct ConnGuard(Arc<AtomicUsize>);
 impl Drop for ConnGuard {
@@ -253,7 +268,8 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
 
     let state = Arc::new(Mutex::new(chain));
     let known_peers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(peers.clone()));
-    let ban_scores: Arc<Mutex<HashMap<String, u32>>> = Arc::new(Mutex::new(HashMap::new()));
+    let ban_scores: Arc<Mutex<HashMap<String, (u32, Instant)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let active_conns = Arc::new(AtomicUsize::new(0));
     let mut rate_limiter = IpRateLimiter::new(60, MAX_P2P_CONNS_PER_MIN);
     let storage = Arc::new(storage);
@@ -285,19 +301,28 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
         let Ok(mut stream) = incoming else {
             continue;
         };
-        let peer_ip = stream
-            .peer_addr()
-            .map(|a| a.ip().to_string())
-            .unwrap_or_else(|_| "unknown".into());
+        let peer_addr_ip = stream.peer_addr().ok().map(|a| a.ip());
+        let is_proxy = peer_addr_ip.map(is_proxy_or_internal_ip).unwrap_or(false);
+        let peer_ip = peer_addr_ip
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "unknown".into());
 
-        // Drop connections from banned peers immediately.
-        if *ban_scores.lock().unwrap().get(&peer_ip).unwrap_or(&0) >= BAN_THRESHOLD {
-            eprintln!("[P2P] Dropped connection from banned peer {peer_ip}");
-            continue;
-        }
-        if !rate_limiter.allow(&peer_ip) {
-            eprintln!("[P2P] Rate-limited peer {peer_ip}");
-            continue;
+        // Drop connections from actively banned non-proxy peers (auto-expires after BAN_DURATION_SECS).
+        if !is_proxy {
+            let mut scores = ban_scores.lock().unwrap();
+            if let Some(&(score, since)) = scores.get(&peer_ip) {
+                if since.elapsed().as_secs() >= BAN_DURATION_SECS {
+                    scores.remove(&peer_ip);
+                } else if score >= BAN_THRESHOLD {
+                    eprintln!("[P2P] Dropped connection from banned peer {peer_ip}");
+                    continue;
+                }
+            }
+            drop(scores);
+            if !rate_limiter.allow(&peer_ip) {
+                eprintln!("[P2P] Rate-limited peer {peer_ip}");
+                continue;
+            }
         }
         if active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_PEERS {
             eprintln!("[P2P] Connection cap ({MAX_CONCURRENT_PEERS}) reached; dropping {peer_ip}");
@@ -321,11 +346,20 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
             };
 
             let record_misbehavior = |points: u32| {
+                if is_proxy {
+                    return; // Never ban shared reverse-proxy/CGNAT IPs.
+                }
                 let mut scores = ban_scores.lock().unwrap();
-                let entry = scores.entry(peer_ip.clone()).or_insert(0);
-                *entry = entry.saturating_add(points);
-                if *entry >= BAN_THRESHOLD {
-                    eprintln!("[P2P] Peer {peer_ip} BANNED (score={})", *entry);
+                let now = Instant::now();
+                let entry = scores.entry(peer_ip.clone()).or_insert((0, now));
+                if now.duration_since(entry.1).as_secs() >= BAN_DURATION_SECS {
+                    *entry = (points, now);
+                } else {
+                    entry.0 = entry.0.saturating_add(points);
+                    entry.1 = now;
+                }
+                if entry.0 >= BAN_THRESHOLD {
+                    eprintln!("[P2P] Peer {peer_ip} BANNED for {BAN_DURATION_SECS}s (score={})", entry.0);
                 }
             };
 
@@ -385,7 +419,9 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                             let _ = send_message(&mut stream, &P2pMessage::Ack("chain ignored".into()), network);
                         }
                         Err(e) => {
-                            record_misbehavior(50);
+                            if !matches!(e, ChainError::InsufficientChainwork) {
+                                record_misbehavior(50);
+                            }
                             let _ = send_message(&mut stream, &P2pMessage::Ack(format!("rejected: {e}")), network);
                         }
                     }
@@ -451,7 +487,16 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                             }
                         }
                         Err(e) => {
-                            record_misbehavior(25);
+                            // Never penalize benign stale/competing PoW blocks (normal during mining races).
+                            if !matches!(
+                                e,
+                                ChainError::InvalidHeight { .. }
+                                    | ChainError::InvalidPrevHash(_)
+                                    | ChainError::InvalidBits { .. }
+                                    | ChainError::InsufficientChainwork
+                            ) {
+                                record_misbehavior(25);
+                            }
                             eprintln!("[P2P] Rejected block #{height} from {peer_ip}: {e}");
                             let _ = send_message(&mut stream, &P2pMessage::Ack(format!("rejected: {e}")), network);
                         }

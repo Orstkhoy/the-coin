@@ -38,21 +38,7 @@ pub fn run_explorer(listen_addr: &str, storage: Storage) -> Result<(), String> {
         let Ok(mut stream) = incoming else {
             continue;
         };
-        let ip = stream
-            .peer_addr()
-            .map(|a| a.ip().to_string())
-            .unwrap_or_else(|_| "unknown".into());
-
-        if !allow_ip(&mut rate_map, &ip) {
-            send_json(
-                &mut stream,
-                "429 Too Many Requests",
-                &json!({ "error": "Rate limit exceeded — slow down requests" }),
-            );
-            continue;
-        }
-
-        handle_request(&mut stream, &storage);
+        handle_request(&mut stream, &storage, &mut rate_map);
     }
     Ok(())
 }
@@ -72,7 +58,11 @@ fn allow_ip(map: &mut HashMap<String, (Instant, u32)>, ip: &str) -> bool {
     }
 }
 
-fn handle_request(stream: &mut TcpStream, storage: &Storage) {
+fn handle_request(
+    stream: &mut TcpStream,
+    storage: &Storage,
+    rate_map: &mut HashMap<String, (Instant, u32)>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut raw = Vec::new();
@@ -99,12 +89,30 @@ fn handle_request(stream: &mut TcpStream, storage: &Storage) {
     let path = raw_path.split('?').next().unwrap_or("/").to_string();
 
     let mut content_length: usize = 0;
+    let mut forwarded_ip: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().unwrap_or(0).min(524_288);
+            } else if k.trim().eq_ignore_ascii_case("x-forwarded-for") {
+                forwarded_ip = v.split(',').next().map(|s| s.trim().to_string());
             }
         }
+    }
+
+    let client_ip = forwarded_ip.unwrap_or_else(|| {
+        stream
+            .peer_addr()
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| "unknown".into())
+    });
+    if !allow_ip(rate_map, &client_ip) {
+        send_json(
+            stream,
+            "429 Too Many Requests",
+            &json!({ "error": "Rate limit exceeded — slow down requests" }),
+        );
+        return;
     }
 
     if method == "POST" && (path == "/api/tx" || path == "/transactions/send") {
