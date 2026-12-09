@@ -1,0 +1,46 @@
+services:
+  init:
+    build: .
+    volumes:
+      - coin_data:/data
+    command: ["--network", "mainnet", "init"]
+    restart: "no"
+
+  seed-node:
+    build: .
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    volumes:
+      - coin_data:/data
+    ports:
+      - "8333:8333"
+    command: ["--network", "mainnet", "node", "--listen", "0.0.0.0:8333"]
+    restart: unless-stopped
+
+  rpc:
+    build: .
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    volumes:
+      - coin_data:/data
+    ports:
+      - "127.0.0.1:8332:8332"
+    command: ["--network", "mainnet", "rpc", "--listen", "0.0.0.0:8332"]
+    restart: unless-stopped
+
+  explorer:
+    build: .
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    volumes:
+      - coin_data:/data
+    ports:
+      - "8080:8080"
+    command: ["--network", "mainnet", "explorer", "--listen", "0.0.0.0:8080"]
+    restart: unless-stopped
+
+volumes:
+  coin_data:

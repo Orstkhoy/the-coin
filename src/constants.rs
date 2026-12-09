@@ -86,8 +86,9 @@ impl Network {
                 target_block_time_secs: 600,
                 retarget_interval: 2016,
                 coinbase_maturity: 100,
-                initial_bits: 0x1e00ffff, // 24-bit leading zeros (~16M hashes; adjust for real mainnet)
-                pow_limit_bits: 0x1f00ffff,
+                initial_bits: 0x1f00ffff, // 16-bit leading zeros (~65k hashes; retargets automatically as miners join)
+                pow_limit_bits: 0x1f7fffff,
+                default_seeds: &[], // Add your public seed VPS host:port here before deploying mainnet seeds
             },
             Network::Testnet => NetworkParams {
                 network: self,
@@ -103,6 +104,7 @@ impl Network {
                 coinbase_maturity: 10,
                 initial_bits: 0x1f00ffff, // 16-bit leading zeros (~65k hashes)
                 pow_limit_bits: 0x1f7fffff,
+                default_seeds: &[],
             },
             Network::Regtest => NetworkParams {
                 network: self,
@@ -118,6 +120,7 @@ impl Network {
                 coinbase_maturity: 1, // Spendable immediately after 1 confirmation in regtest
                 initial_bits: 0x1f0fffff, // ~12 leading zero bits (~4k hashes -> instant local mining)
                 pow_limit_bits: 0x207fffff,
+                default_seeds: &[],
             },
         }
     }
@@ -138,6 +141,7 @@ pub struct NetworkParams {
     pub coinbase_maturity: u64,
     pub initial_bits: u32,
     pub pow_limit_bits: u32,
+    pub default_seeds: &'static [&'static str],
 }
 
 /// Format base units (satoshis) as a decimal COIN string (e.g., 50.00000000 COIN).

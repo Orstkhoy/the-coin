@@ -15,7 +15,8 @@ use crate::constants::{
     MEDIAN_TIME_SPAN,
 };
 use crate::crypto::Hash256;
-use crate::difficulty::{calculate_next_bits, U256};
+use crate::difficulty::{calculate_next_bits, hash_meets_target, U256};
+use crate::genesis::canonical_genesis_block;
 use crate::mempool::{Mempool, MempoolError};
 use crate::merkle::{build_merkle_proof, compute_witness_commitment, MerkleProof};
 use crate::transaction::{Transaction, TxError};
@@ -69,7 +70,22 @@ pub struct Blockchain {
 }
 
 impl Blockchain {
-    /// Initialize a brand new blockchain for `network` by mining the Genesis block.
+    /// Initialize a public fair-launch blockchain with the canonical hardcoded Genesis Block for `network`.
+    pub fn init_canonical_genesis(network: Network) -> Self {
+        let genesis = canonical_genesis_block(network);
+        let mut utxo_set = UtxoSet::new();
+        for tx in &genesis.transactions {
+            utxo_set.apply_transaction(tx, 0);
+        }
+        Self {
+            network,
+            blocks: vec![genesis],
+            utxo_set,
+            mempool: Mempool::new(),
+        }
+    }
+
+    /// Initialize a custom local blockchain by mining a Genesis block rewarding `miner_address`.
     pub fn init_genesis(miner_address: &str, network: Network) -> Result<(Self, u64), ChainError> {
         let params = network.params();
         let subsidy = block_subsidy(0, params.halving_interval);
@@ -268,6 +284,111 @@ impl Blockchain {
 
         self.append_block(block.clone())?;
         Ok((block, attempts))
+    }
+
+    /// Multi-threaded CPU mining across `threads` parallel workers using disjoint nonce stripes.
+    pub fn mine_block_parallel(
+        &mut self,
+        miner_address: &str,
+        threads: usize,
+    ) -> Result<(Block, u64), ChainError> {
+        let threads = threads.max(1);
+        if threads == 1 {
+            return self.mine_block(miner_address);
+        }
+        let tip = self.tip()?;
+        let height = tip.height + 1;
+        let prev_hash = tip.hash();
+        let bits = self.next_bits();
+        let min_ts = Self::median_time_past(&self.blocks).saturating_add(1);
+
+        let (included_txs, total_fees) =
+            self.mempool
+                .select_for_block(&self.utxo_set, height, self.network);
+
+        let subsidy = block_subsidy(height, self.network.params().halving_interval);
+        let coinbase_reward = subsidy.saturating_add(total_fees);
+        let has_segwit = included_txs.iter().any(Transaction::has_witness);
+
+        let witness_commitment = if has_segwit {
+            let mut tmp_txs = Vec::with_capacity(included_txs.len() + 1);
+            let dummy_cb = Transaction::new_coinbase(
+                miner_address,
+                coinbase_reward,
+                height,
+                &format!("The Coin block #{height}"),
+                Some([0u8; 32]),
+                self.network,
+            )?;
+            tmp_txs.push(dummy_cb);
+            tmp_txs.extend(included_txs.iter().cloned());
+            Some(compute_witness_commitment(&tmp_txs))
+        } else {
+            None
+        };
+
+        let coinbase = Transaction::new_coinbase(
+            miner_address,
+            coinbase_reward,
+            height,
+            &format!("The Coin block #{height}"),
+            witness_commitment,
+            self.network,
+        )?;
+
+        let mut all_txs = Vec::with_capacity(included_txs.len() + 1);
+        all_txs.push(coinbase);
+        all_txs.extend(included_txs);
+
+        let mut template = Block::new(height, prev_hash, all_txs, bits, min_ts);
+        let found = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let total_hashes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let winner = std::sync::Arc::new(std::sync::Mutex::new(None::<BlockHeader>));
+
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let mut hdr = template.header.clone();
+            hdr.nonce = tid as u64;
+            let stride = threads as u64;
+            let found = std::sync::Arc::clone(&found);
+            let total_hashes = std::sync::Arc::clone(&total_hashes);
+            let winner = std::sync::Arc::clone(&winner);
+
+            handles.push(std::thread::spawn(move || {
+                let mut local_attempts: u64 = 0;
+                while !found.load(std::sync::atomic::Ordering::Relaxed) {
+                    local_attempts += 1;
+                    let hash = hdr.hash();
+                    if hash_meets_target(&hash, hdr.bits) {
+                        if !found.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            *winner.lock().unwrap() = Some(hdr);
+                        }
+                        break;
+                    }
+                    hdr.nonce = hdr.nonce.wrapping_add(stride);
+                    if local_attempts % 4096 == 0 {
+                        total_hashes.fetch_add(4096, std::sync::atomic::Ordering::Relaxed);
+                        local_attempts = 0;
+                    }
+                }
+                if local_attempts > 0 {
+                    total_hashes.fetch_add(local_attempts, std::sync::atomic::Ordering::Relaxed);
+                }
+            }));
+        }
+
+        for h in handles {
+            let _ = h.join();
+        }
+
+        template.header = winner
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or(ChainError::InvalidPow(height))?;
+        let attempts = total_hashes.load(std::sync::atomic::Ordering::Relaxed);
+        self.append_block(template.clone())?;
+        Ok((template, attempts))
     }
 
     /// Validate and append a newly mined or received block onto the chain tip.

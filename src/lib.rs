@@ -5,6 +5,8 @@ pub mod blockchain;
 pub mod constants;
 pub mod crypto;
 pub mod difficulty;
+pub mod explorer;
+pub mod genesis;
 pub mod hd_wallet;
 pub mod mempool;
 pub mod merkle;
@@ -340,5 +342,22 @@ mod tests {
         assert_eq!(valid["isvalid"], json!(true));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn canonical_fair_launch_genesis_and_parallel_miner() {
+        let g1 = crate::genesis::canonical_genesis_block(Network::Mainnet);
+        let g2 = crate::genesis::canonical_genesis_block(Network::Mainnet);
+        assert_eq!(g1.hash(), g2.hash());
+        assert_eq!(g1.header.nonce, g2.header.nonce);
+        assert!(g1.transactions[0].outputs[0].script_pubkey.is_op_return());
+
+        let mut chain = Blockchain::init_canonical_genesis(Network::Regtest);
+        let miner = Wallet::generate(None, AddressType::Segwit, Network::Regtest);
+        let (b1, attempts) = chain.mine_block_parallel(&miner.address, 2).unwrap();
+        assert_eq!(b1.height, 1);
+        assert!(attempts > 0);
+        assert!(b1.header.has_valid_pow());
+        chain.verify_chain().unwrap();
     }
 }

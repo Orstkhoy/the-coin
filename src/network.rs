@@ -48,6 +48,10 @@ pub enum P2pMessage {
     Blocks(Vec<Block>),
     Inv(Vec<InvItem>),
     GetData(Vec<InvItem>),
+    /// Request known peer addresses for decentralized peer discovery.
+    GetAddr,
+    /// List of known peer `host:port` addresses.
+    Addr(Vec<String>),
     NewBlock(Block),
     NewTx(Transaction),
     Ack(String),
@@ -166,13 +170,46 @@ pub fn broadcast_tx(
     }
 }
 
-/// Run a persistent TCP P2P node with headers-first sync, inventory gossip, and misbehavior ban-scoring.
-pub fn run_node(listen_addr: &str, peers: Vec<String>, storage: Storage) -> Result<(), String> {
+/// Query a seed/peer node for its known peer list (`GetAddr` -> `Addr`).
+pub fn discover_peers(peer_addr: &str, network: Network) -> Result<Vec<String>, String> {
+    let mut stream = TcpStream::connect(peer_addr)
+        .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    send_message(&mut stream, &P2pMessage::GetAddr, network)
+        .map_err(|e| format!("failed to send GetAddr: {e}"))?;
+    match read_message(&mut stream, network) {
+        Ok(P2pMessage::Addr(addrs)) => Ok(addrs),
+        Ok(other) => Err(format!("unexpected GetAddr response: {other:?}")),
+        Err(e) => Err(format!("failed to read Addr: {e}")),
+    }
+}
+
+/// Run a persistent TCP P2P node with headers-first sync, peer discovery, gossip, and misbehavior ban-scoring.
+pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> Result<(), String> {
     let chain = storage
         .load_chain()
         .map_err(|e| format!("failed to load chain: {e}"))?;
     let network = chain.network;
+    for seed in network.params().default_seeds {
+        if !peers.iter().any(|p| p == seed) {
+            peers.push((*seed).to_string());
+        }
+    }
+
+    // Discover additional peers from bootstrap peers/seeds.
+    let initial_peers = peers.clone();
+    for peer in &initial_peers {
+        if let Ok(found) = discover_peers(peer, network) {
+            for addr in found {
+                if addr != listen_addr && !peers.iter().any(|p| p == &addr) {
+                    peers.push(addr);
+                }
+            }
+        }
+    }
+
     let state = Arc::new(Mutex::new(chain));
+    let known_peers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(peers.clone()));
     let ban_scores: Arc<Mutex<HashMap<String, u32>>> = Arc::new(Mutex::new(HashMap::new()));
     let storage = Arc::new(storage);
 
@@ -217,7 +254,7 @@ pub fn run_node(listen_addr: &str, peers: Vec<String>, storage: Storage) -> Resu
         let state = Arc::clone(&state);
         let storage = Arc::clone(&storage);
         let ban_scores = Arc::clone(&ban_scores);
-        let peer_list = peers.clone();
+        let known_peers = Arc::clone(&known_peers);
         let listen_copy = listen_addr.to_string();
 
         thread::spawn(move || {
@@ -235,7 +272,13 @@ pub fn run_node(listen_addr: &str, peers: Vec<String>, storage: Storage) -> Resu
             };
 
             match msg {
-                P2pMessage::Version { height, .. } => {
+                P2pMessage::Version { height, listen_addr: peer_listen, .. } => {
+                    if let Some(addr) = peer_listen {
+                        let mut kp = known_peers.lock().unwrap();
+                        if addr != listen_copy && !kp.contains(&addr) {
+                            kp.push(addr);
+                        }
+                    }
                     let guard = state.lock().unwrap();
                     let our_height = guard.height();
                     let work_hex = guard.total_chainwork().to_hex();
@@ -317,6 +360,18 @@ pub fn run_node(listen_addr: &str, peers: Vec<String>, storage: Storage) -> Resu
                         }
                     }
                 }
+                P2pMessage::GetAddr => {
+                    let addrs = known_peers.lock().unwrap().clone();
+                    let _ = send_message(&mut stream, &P2pMessage::Addr(addrs), network);
+                }
+                P2pMessage::Addr(addrs) => {
+                    let mut kp = known_peers.lock().unwrap();
+                    for a in addrs {
+                        if a != listen_copy && !kp.contains(&a) {
+                            kp.push(a);
+                        }
+                    }
+                }
                 P2pMessage::NewBlock(block) => {
                     let mut guard = state.lock().unwrap();
                     let height = block.height;
@@ -327,7 +382,8 @@ pub fn run_node(listen_addr: &str, peers: Vec<String>, storage: Storage) -> Resu
                             println!("[P2P] Accepted block #{height} ({}...) from {peer_ip}", &hash[..12]);
                             let _ = send_message(&mut stream, &P2pMessage::Ack("block accepted".into()), network);
                             drop(guard);
-                            for peer in &peer_list {
+                            let targets = known_peers.lock().unwrap().clone();
+                            for peer in &targets {
                                 let _ = broadcast_block(peer, &block, network);
                             }
                         }
@@ -351,7 +407,8 @@ pub fn run_node(listen_addr: &str, peers: Vec<String>, storage: Storage) -> Resu
                             );
                             let _ = send_message(&mut stream, &P2pMessage::Ack("tx accepted".into()), network);
                             drop(guard);
-                            for peer in &peer_list {
+                            let targets = known_peers.lock().unwrap().clone();
+                            for peer in &targets {
                                 let _ = broadcast_tx(peer, &tx, network);
                             }
                         }

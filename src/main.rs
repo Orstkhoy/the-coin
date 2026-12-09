@@ -7,6 +7,7 @@ use the_coin::blockchain::Blockchain;
 use the_coin::constants::{format_coins, parse_coins, Network, COIN_NAME, COIN_TICKER};
 use the_coin::crypto::{decode_address, hash_to_hex, is_valid_address, AddressType, DecodedAddress};
 use the_coin::difficulty::difficulty_ratio;
+use the_coin::explorer::run_explorer;
 use the_coin::merkle::verify_merkle_proof;
 use the_coin::network::{broadcast_block, broadcast_tx, run_node, sync_from_peer};
 use the_coin::rpc::run_rpc_server;
@@ -39,9 +40,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize a new blockchain and mine the Genesis block.
+    /// Initialize a new blockchain (uses deterministic fair-launch Genesis Block by default).
     Init {
-        /// Miner address or wallet label (auto-creates a SegWit 'miner' wallet if omitted).
+        /// Optional custom local miner address/label (omit for canonical public fair-launch Genesis Block).
         #[arg(long)]
         miner: Option<String>,
     },
@@ -81,8 +82,25 @@ enum Commands {
         to: String,
         #[arg(long, default_value_t = 1)]
         blocks: u32,
+        /// Number of parallel CPU mining threads.
+        #[arg(long, default_value_t = 1)]
+        threads: usize,
         #[arg(long)]
         peer: Option<String>,
+    },
+    /// Run a continuous multi-threaded CPU miner loop that broadcasts found blocks to peers.
+    Miner {
+        #[arg(long)]
+        to: String,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        #[arg(long)]
+        peer: Option<String>,
+    },
+    /// Launch the built-in Web Block Explorer UI.
+    Explorer {
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: String,
     },
     /// Inspect pending transactions in the smart mempool (ordered by sat/vB fee rate).
     Mempool,
@@ -169,34 +187,33 @@ fn run() -> Result<(), String> {
                     storage.data_dir().display()
                 ));
             }
-            let mut wallets = storage.load_wallets(pass).map_err(|e| e.to_string())?;
-            let miner_addr = match miner {
-                Some(target) => resolve_address(&wallets, &target, network)?,
+            let wallets = storage.load_wallets(pass).map_err(|e| e.to_string())?;
+            let started = Instant::now();
+            let (chain, attempts) = match miner {
+                Some(target) => {
+                    let miner_addr = resolve_address(&wallets, &target, network)?;
+                    println!(
+                        "Mining custom local {COIN_NAME} ({COIN_TICKER}) [{network:?}] Genesis Block..."
+                    );
+                    Blockchain::init_genesis(&miner_addr, network).map_err(|e| e.to_string())?
+                }
                 None => {
-                    let w = wallets.create_wallet(Some("miner".into()), AddressType::Segwit, network);
-                    storage.save_wallets(&wallets, pass).map_err(|e| e.to_string())?;
-                    println!("Created default SegWit wallet 'miner': {}", w.address);
-                    w.address
+                    println!(
+                        "Initializing canonical public fair-launch {COIN_NAME} ({COIN_TICKER}) [{network:?}] Genesis Block..."
+                    );
+                    let chain = Blockchain::init_canonical_genesis(network);
+                    let nonce = chain.blocks[0].header.nonce + 1;
+                    (chain, nonce)
                 }
             };
-
-            let params = network.params();
-            println!(
-                "Mining {COIN_NAME} ({COIN_TICKER}) [{network:?}] Genesis Block (nBits=0x{:08x})...",
-                params.initial_bits
-            );
-            let started = Instant::now();
-            let (chain, attempts) =
-                Blockchain::init_genesis(&miner_addr, network).map_err(|e| e.to_string())?;
             let elapsed = started.elapsed();
             storage.save_chain(&chain).map_err(|e| e.to_string())?;
 
             let genesis = chain.tip().map_err(|e| e.to_string())?;
-            println!("Genesis block mined in {:.2?} ({attempts} hashes)!", elapsed);
+            println!("Genesis block ready in {:.2?} ({attempts} hashes)!", elapsed);
             println!("  Hash:        {}", genesis.hash_hex());
             println!("  Merkle Root: {}", hash_to_hex(&genesis.header.merkle_root));
             println!("  Nonce:       {}", genesis.header.nonce);
-            println!("  Rewarded To: {miner_addr}");
             println!("  Data Dir:    {}", storage.data_dir().display());
         }
 
@@ -340,7 +357,12 @@ fn run() -> Result<(), String> {
             }
         }
 
-        Commands::Mine { to, blocks, peer } => {
+        Commands::Mine {
+            to,
+            blocks,
+            threads,
+            peer,
+        } => {
             let mut chain = storage.load_chain().map_err(|e| e.to_string())?;
             let wallets = storage.load_wallets(pass).map_err(|e| e.to_string())?;
             let miner_addr = resolve_address(&wallets, &to, chain.network)?;
@@ -348,15 +370,16 @@ fn run() -> Result<(), String> {
             for _ in 0..blocks {
                 let started = Instant::now();
                 let (block, attempts) = chain
-                    .mine_block(&miner_addr)
+                    .mine_block_parallel(&miner_addr, threads)
                     .map_err(|e| e.to_string())?;
                 let elapsed = started.elapsed();
                 storage.save_chain(&chain).map_err(|e| e.to_string())?;
 
+                let khs = attempts as f64 / elapsed.as_secs_f64().max(1e-6) / 1000.0;
                 let reward: u64 = block.transactions[0].outputs.iter().map(|o| o.value).sum();
                 println!(
-                    "Mined Block #{} in {:.2?} ({attempts} hashes, nBits=0x{:08x}, weight={} WU)",
-                    block.height, elapsed, block.header.bits, block.weight()
+                    "Mined Block #{} in {:.2?} ({attempts} hashes, {:.1} kH/s, {threads} thread(s), nBits=0x{:08x})",
+                    block.height, elapsed, khs, block.header.bits
                 );
                 println!("  Hash:    {}", block.hash_hex());
                 println!("  Txs:     {}", block.transactions.len());
@@ -369,6 +392,43 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
+        }
+
+        Commands::Miner { to, threads, peer } => {
+            let wallets = storage.load_wallets(pass).map_err(|e| e.to_string())?;
+            let mut chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let miner_addr = resolve_address(&wallets, &to, chain.network)?;
+            println!(
+                "Starting continuous {COIN_NAME} CPU miner ({threads} threads) -> {miner_addr} (Ctrl+C to stop)..."
+            );
+            loop {
+                if let Some(ref peer_addr) = peer {
+                    if let Ok(true) = sync_from_peer(peer_addr, &mut chain) {
+                        let _ = storage.save_chain(&chain);
+                    }
+                }
+                let started = Instant::now();
+                let (block, attempts) = chain
+                    .mine_block_parallel(&miner_addr, threads)
+                    .map_err(|e| e.to_string())?;
+                let elapsed = started.elapsed();
+                storage.save_chain(&chain).map_err(|e| e.to_string())?;
+                let khs = attempts as f64 / elapsed.as_secs_f64().max(1e-6) / 1000.0;
+                println!(
+                    "[Miner] Found Block #{} ({}...) in {:.2?} ({:.1} kH/s)",
+                    block.height,
+                    &block.hash_hex()[..16],
+                    elapsed,
+                    khs
+                );
+                if let Some(ref peer_addr) = peer {
+                    let _ = broadcast_block(peer_addr, &block, chain.network);
+                }
+            }
+        }
+
+        Commands::Explorer { listen } => {
+            run_explorer(&listen, storage)?;
         }
 
         Commands::Mempool => {
