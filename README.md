@@ -1,43 +1,110 @@
-# The Coin (`COIN`) v0.5
+# The Coin (`COIN`) v0.7.1
 
-A full-featured, fair-launch Bitcoin-architecture Layer-1 cryptocurrency built completely from scratch in pure Rust — including the **core full node (`the-coin`)**, **The Coin Studio (`the-coin-wallet`)**, and the standalone double-clickable **The Coin Miner & Wallet (`the-coin-miner`)** desktop app.
+A full-featured, ultra-scarce, fair-launch Bitcoin-architecture Layer-1 cryptocurrency built from scratch in Rust — with a **native Kotlin + Jetpack Compose Android App**, standalone **Desktop Miner & Wallet (`the-coin-miner`)**, **The Coin Studio (`the-coin-wallet`)**, and **Core Full Node & Zero-Knowledge Block Explorer (`the-coin`)**.
 
-- **Live Public Mainnet Explorer:** https://the-coin-mainnet-production.up.railway.app
-- **Public Mainnet P2P Seed Node:** `iriguchi.proxy.rlwy.net:57364`
+- **Live Public Mainnet v2 Explorer:** https://the-coin-mainnet-production.up.railway.app
+- **Public Mainnet v2 P2P Seed Node:** `iriguchi.proxy.rlwy.net:57364` (Protocol `70017`, Magic `CON2`)
+- **Latest Downloads (Android APK + Windows / macOS / Linux):** https://github.com/Orstkhoy/the-coin/releases/latest
 
-## Key Features
+---
 
-- **100% Fair Launch (`src/genesis.rs`)**: Deterministic hardcoded Mainnet Genesis Block (`000087c93bc5c6d326a66f43280e1bf799578a9f55756240c756337a79c66fe0`) with `0` premine (`OP_RETURN` genesis coinbase).
-- **Scalable ACID Storage (`src/storage.rs`)**: Embedded `redb` transactional B-tree database (`chain.redb`) designed for large blockchain growth, with automatic migration from legacy JSON.
-- **Zero-Server-Knowledge Security (`src/explorer.rs`, `src/explorer.html`)**: Public explorer is strictly read-only with per-IP rate limiting and strict CSP headers; browser wallet generation runs 100% client-side offline (`window.crypto.getRandomValues` + pure-JS `secp256k1` + Bech32/Bech32m/Base58Check).
-- **Bitcoin Core Protocol Parity**: `secp256k1` ECDSA + **BIP340 Schnorr** (Taproot), **Native SegWit v0** (`coin1q...`), **Taproot v1** (`coin1p...`), **Legacy P2PKH** (`C...`), stack-based **Bitcoin Script VM** (Multisig, HTLCs, `OP_RETURN`, CLTV, CSV), **BIP39/BIP32 HD wallets** with **ChaCha20-Poly1305** encryption, 256-bit compact `nBits` + cumulative chainwork, **BIP125 RBF**, **CPFP**, and **SPV Merkle proofs**.
-- **The Coin Studio (`src/bin/the-coin-wallet.rs`)**: Dedicated local non-custodial Desktop Wallet & Multi-Threaded Mainnet CPU Miner protected by a 256-bit per-session Bearer token and ChaCha20-Poly1305 vault encryption.
-- **The Coin Miner & Wallet (`src/bin/the-coin-miner/`)**: Standalone double-clickable desktop Wallet & zero-allocation SHA-256d midstate CPU Miner with live 500ms hashrate sparkline telemetry, automatic stale-tip switching, BIP39 HD recovery & ChaCha20-Poly1305 encryption, and auto-launching desktop app window.
+## Mainnet v2 Monetary Policy & Consensus (`v0.7.0+`)
 
-## Quickstart: Run The Coin Miner & Wallet (`the-coin-miner`)
+| Parameter | Mainnet v2 Value |
+| --- | --- |
+| **Genesis Block #0 Hash** | `0000516e37fb7ff90715e4fedc65dd6f70baa39223814114da00db56dfb6be23` (`nonce 48320`, `0` premine) |
+| **Block Reward (Subsidy)** | **`0.10000000 COIN`** per block (10 blocks = 1 COIN; halves every 210,000 blocks) |
+| **Maximum Total Supply** | **`42,000.00000000 COIN`** |
+| **Starting PoW Target (Block #1)** | `0x1d01ffff` (~2.15B expected hashes; difficulty floor `0x1d07ffff`) |
+| **Target Block Time & Retarget** | `600s` (10 min) · fast retarget every **`12` blocks** (~2 hours, clamped 4×) |
+| **Coinbase Maturity** | `6` confirmations |
+| **Dynamic 24h Global Ceiling** | `max(1.0 COIN, 15.0 * 500 / (500 + total_mined_all_time))` (`15 COIN/24h` at launch -> `1 COIN/24h` floor) |
+| **24h Ceiling Throttle** | **10× harder PoW difficulty** (consensus-enforced, non-compounding, auto-recovers after 24h cooldown) |
+| **Address Formats** | Native SegWit v0 (`coin1q...`), Taproot v1 (`coin1p...`), Legacy P2PKH (`C...`), P2SH (`P...`) |
+| **Network Magic** | `CON2` (cleanly isolated from legacy v1 nodes) |
 
-```powershell
-# Build all binaries (`the-coin`, `the-coin-wallet`, and `the-coin-miner`)
+---
+
+## Applications Included in This Repository
+
+### 1. Native Android App (`android/` -> `the-coin-android.apk`)
+A 100% native **Kotlin + Jetpack Compose Material 3** Android application (not a WebView wrapper) with Liner OLED Dark & Apple Light themes:
+- **On-Device Non-Custodial Wallet**: Full BIP-39 12/24-word mnemonic generation & checksum validation, BIP-32/BIP-84 (`coin1q...`) & BIP-44 (`C...`) HD key derivation, raw private key import with auto-format detection, and **AES-256-GCM + PBKDF2-HMAC-SHA256 (100k rounds)** encrypted local vault with Lock/Unlock.
+- **Native Multi-Threaded SHA-256d CPU Miner**: Connects over TCP (`CON2`) to `iriguchi.proxy.rlwy.net:57364`, auto-switches stale block templates, displays a real-time **500ms hashrate sparkline**, **24-Hour Global Emission Ceiling** meter (`1× NORMAL` vs `10× THROTTLE`), configurable thread slider (Eco / Balanced / Full), and broadcasts mined blocks directly to Mainnet.
+- **Full Balance Breakdown & Activity**: Hero **Available to Send** card, stacked allocation bar (`Available`, `Maturing`, `Pending In`, `Pending Out`), QR code Receive sheet, and filterable transaction history (`All`, `Payments`, `Mined`, `Pending`).
+- **Native On-Device Transaction Signing**: Builds & signs BIP-143 SegWit (`P2WPKH`) and Legacy (`P2PKH`) transactions locally with sat/vB fee speeds (Economy / Standard / Priority), **Send Max (Sweep)**, `OP_RETURN` memos (up to 80 bytes), BIP-125 RBF, dry-run Fee Preview, and live Mainnet broadcast.
+- **Built-in Block Explorer**: Live Mainnet telemetry, recent blocks feed, and universal search by block height/hash, TXID, or COIN address.
+
+### 2. The Coin Miner & Wallet Desktop App (`src/bin/the-coin-miner/`)
+Standalone double-clickable desktop Wallet & zero-allocation **SHA-256d midstate** CPU Miner for Windows, macOS, and Linux:
+- Shared desktop window launcher (`src/desktop.rs`) with Liner OLED Dark + Apple Light theme toggle and per-session 256-bit Bearer authentication.
+- **Vault Security & Login**: ChaCha20-Poly1305 + PBKDF2 vault encryption with Confirm Passphrase, instant in-memory unlocked wallet caching, `Lock Vault`, and **BIP39 HD auto-discovery** (scans BIP84/BIP86/BIP44 addresses on-chain & mempool when logging in with an existing seed).
+- **Balance & Activity Engine (`src/balance.rs`)**: Separates Available, Confirmed, Maturing Rewards (with exact block countdown), Pending In/Out, Projected, and available vs. pending UTXO counts, plus a dedicated **Activity** tab.
+- **Upgraded Send & Mempool Sync**: Live dry-run **Preview Fee & Size** (`POST /api/send/preview`), dynamic sat/vB fee speeds, **Send Max (Sweep)** with 546-unit dust folding, and automatic `GetMempool` + chunked `GetBlocksRange` P2P syncing.
+
+### 3. The Coin Studio (`src/bin/the-coin-wallet.rs`)
+Advanced desktop & CLI wallet powered by `ledger_bitcoin_client`:
+- Full **LedgerHQ APDU** protocol & hardware wallet support (`--features hardware-hid`), **BIP-388** Wallet Policies, **BIP-174 PSBTv0** & **BIP-370 PSBTv2** creation/signing/combining/finalizing, watch-only xpub accounts, WIF import/export, multisig co-signing, and built-in CPU miner + `Lock Vault`.
+
+### 4. Core Full Node, P2P Seed & Public Explorer (`src/main.rs`, `src/explorer.rs`)
+- **ACID Storage (`src/storage.rs`)**: Embedded `redb` B-tree database (`chain.redb`) with a process-wide shared `Arc<redb::Database>` MVCC handle for concurrent P2P + Explorer access and automatic v2 canonical genesis reset (`load_or_reset_canonical_chain`).
+- **Scalable P2P Networking (`src/network.rs`)**: Lightweight `GetTip`/`Tip`, 500-block incremental `GetBlocksRange` sync (with legacy fallback), `GetMempool`/`Mempool` transaction relay into miner templates, CGNAT/proxy-safe rate limiting (`100.64.0.0/10`), and auto-expiring peer bans.
+- **Zero-Server-Knowledge Explorer (`src/explorer.rs`)**: Read-only public portal with `POST /api/tx` signed broadcast, per-IP `X-Forwarded-For` rate limiting, strict CSP headers, upgraded `/api/balance/{addr}` & `/api/address/{addr}/txs` endpoints, and 100% client-side offline wallet generation.
+
+---
+
+## Quickstart
+
+### Download Prebuilt Releases (Recommended)
+Grab the latest binaries from **[GitHub Releases](https://github.com/Orstkhoy/the-coin/releases/latest)**:
+- **Android**: Download and install `the-coin-android.apk` (Android 8.0 / API 26+).
+- **Windows**: Double-click `the-coin-miner-windows-x86_64.exe` (or `the-coin-wallet-windows-x86_64.exe` for The Coin Studio).
+- **macOS (Apple Silicon)**: Run `./the-coin-miner-macos-arm64`.
+- **Linux (x86_64)**: Run `./the-coin-miner-linux-x86_64`.
+
+### Build Desktop & Node Binaries from Source (Rust)
+```bash
+# Run full unit & integration test suite
+cargo test
+
+# Build all 3 Rust binaries (`the-coin`, `the-coin-wallet`, `the-coin-miner`)
 cargo build --release --bins
 
-# Double-click or run `the-coin-miner.exe` — auto-opens the standalone desktop window connected to Mainnet
-.\target\release\the-coin-miner.exe
+# Launch standalone Miner & Wallet desktop app (Mainnet v2)
+./target/release/the-coin-miner
+
+# Launch The Coin Studio desktop app (Mainnet v2)
+./target/release/the-coin-wallet --network mainnet
+
+# Run all-in-one P2P seed + Zero-Knowledge Explorer node
+./target/release/the-coin --network mainnet serve
 ```
 
-## Quickstart: Run The Coin Studio (`the-coin-wallet`)
+### Build the Native Android App from Source (Kotlin / Gradle)
+Requires **JDK 17** and **Android SDK 36**:
+```bash
+cd android
 
-```powershell
-# Launch The Coin Studio connected to Public Mainnet (prints your personal tokenized localhost URL)
-.\target\release\the-coin-wallet.exe --network mainnet
+# Run JVM cryptography, BIP39/BIP32, SegWit TxBuilder & encrypted vault unit tests
+./gradlew testDebugUnitTest
+
+# Build installable APK (`app/build/outputs/apk/release/app-release.apk`)
+./gradlew assembleRelease
 ```
 
-## Quickstart: Run a Core Node & CLI
+---
 
-```powershell
-# Initialize with the canonical Mainnet Genesis Block & run a P2P node (auto-connects to seed)
-.\target\release\the-coin.exe --network mainnet init
-.\target\release\the-coin.exe --network mainnet node --listen 0.0.0.0:8333
+## Release History
 
-# Or run the all-in-one public server (P2P seed + Zero-Knowledge Explorer)
-.\target\release\the-coin.exe --network mainnet serve
-```
+- **`v0.7.1`** — Added the native **Kotlin + Jetpack Compose Material 3 Android App** (`android/`, `the-coin-android.apk`) with on-device BIP39/BIP32/BIP143 SegWit & Legacy wallet, AES-256-GCM encrypted vault, native TCP `CON2` multi-threaded SHA-256d CPU miner, QR receive, Balance Breakdown, Activity, Send Max sweep, and Mainnet Explorer; updated CI & `README.md`.
+- **`v0.7.0`** — **Mainnet v2 Hard Genesis Reset** (`magic = CON2`, everyone starts at `0.00000000 COIN`): lowered block subsidy to `0.10000000 COIN` (`42,000 COIN` max supply), raised starting PoW to `0x1d01ffff`, shortened retarget interval to `12` blocks, implemented consensus-enforced **dynamic 24h global emission ceiling (`15 -> 1 COIN/24h`) + 10× difficulty throttle**, live 24h emission meter in Miner UI/API, and automatic legacy chain reset.
+- **`v0.6.1`** — Fixed login/vault unlock performance (in-memory unlocked wallet cache) & UX (confirm passphrase, `Lock Vault`, inline errors, Enter-to-unlock, BIP39 HD address auto-discovery); added `GetMempool`/`Mempool` relay so miners confirm user transactions, scalable 500-block `GetBlocksRange` + `GetTip` P2P sync, unified `balance.rs` breakdown & Activity engine, Send Max sweep + dry-run Fee Preview, and fixed Light theme contrast.
+- **`v0.6.0`** — Consensus & security audit hardening (strict `parse_coins`, compact `nBits` overflow rejection, coinbase u64 overflow protection, locktime timestamp validation, RBF descendant eviction & CPFP prune preservation, verified header PoW checks, constant-time auth), shared desktop runtime (`src/desktop.rs`), Liner OLED Dark + Apple Light UI refresh, and Studio API fixes.
+- **`v0.5.5`** — Released standalone double-clickable **The Coin Miner & Wallet** (`the-coin-miner`) desktop app integrated directly into the repository and GitHub Releases CI.
+- **`v0.5.4`** — Lowered Mainnet coinbase maturity from `100` to `6` confirmations.
+- **`v0.5.3`** — Shared single process-wide `Arc<redb::Database>` handle for concurrent P2P + Explorer MVCC access.
+- **`v0.5.2`** — Exempted CGNAT/proxy IPs (`100.64.0.0/10`) from IP bans, stopped penalizing benign stale PoW blocks, added 10-minute ban expiry, and added proxy-aware `X-Forwarded-For` HTTP rate limiting.
+- **`v0.5.1`** — Added **The Coin Studio** (`the-coin-wallet`) with LedgerHQ APDU engine, BIP-388 Wallet Policies, PSBTv0/PSBTv2, watch-only xpubs, and unified multi-platform Release CI.
+- **`v0.5.0`** — Embedded `redb` ACID B-tree storage engine, P2P/HTTP rate limiting & CSP hardening, and 100% client-side zero-server-knowledge browser wallet generator.
+- **`v0.4.0`** — Web Wallet & Send UI, unified cloud `serve` mode, Railway & Render deployment configs.
+- **`v0.3.0`** — Canonical fair-launch Genesis block, P2P peer discovery, multi-threaded CPU miner, Web Block Explorer, Docker & Release CI.

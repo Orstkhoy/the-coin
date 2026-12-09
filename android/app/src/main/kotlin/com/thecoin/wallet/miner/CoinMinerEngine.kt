@@ -1,0 +1,410 @@
+package com.thecoin.wallet.miner
+
+import com.thecoin.wallet.crypto.CoinAddress
+import com.thecoin.wallet.crypto.CoinParams
+import com.thecoin.wallet.crypto.CryptoUtils
+import com.thecoin.wallet.crypto.formatCoins
+import com.thecoin.wallet.crypto.formatHashrate
+import com.thecoin.wallet.crypto.hexToBytes
+import com.thecoin.wallet.crypto.toHex
+import com.thecoin.wallet.network.ExplorerClient
+import com.thecoin.wallet.network.P2pClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
+
+data class MinerLogEntry(
+    val timestampMs: Long = System.currentTimeMillis(),
+    val level: String = "info", // info, mined, sync, warn, err
+    val message: String,
+)
+
+data class MinerTelemetry(
+    val running: Boolean = false,
+    val threads: Int = 2,
+    val maxThreads: Int = Runtime.getRuntime().availableProcessors().coerceIn(1, 16),
+    val hashrateHps: Long = 0,
+    val peakHashrateHps: Long = 0,
+    val totalHashes: Long = 0,
+    val blocksFound: Int = 0,
+    val earnedUnits: Long = 0,
+    val targetHeight: Long = 1,
+    val targetBitsHex: String = "0x1d01ffff",
+    val payoutAddress: String = "",
+    val hashrateHistory: List<Long> = emptyList(),
+    val logs: List<MinerLogEntry> = emptyList(),
+)
+
+/**
+ * Native multi-threaded Android SHA-256d Proof-of-Work CPU Miner.
+ * Builds canonical The Coin v2 blocks (coinbase + Merkle root + 80-byte Bitcoin header),
+ * auto-switches when a peer finds a newer tip, and submits mined blocks directly via TCP `CON2` P2P.
+ */
+class CoinMinerEngine(
+    private val explorer: ExplorerClient,
+    private val p2p: P2pClient,
+    private val scope: CoroutineScope,
+    private val onBlockAccepted: () -> Unit,
+) {
+    private val maxCores = Runtime.getRuntime().availableProcessors().coerceIn(1, 16)
+    private val defaultThreads = (maxCores / 2).coerceAtLeast(1)
+
+    private val _state = MutableStateFlow(MinerTelemetry(threads = defaultThreads, maxThreads = maxCores))
+    val state: StateFlow<MinerTelemetry> = _state.asStateFlow()
+
+    private val running = AtomicBoolean(false)
+    private val stale = AtomicBoolean(false)
+    private val hashesCounter = AtomicLong(0)
+    private val nonceCursor = AtomicLong(0)
+    private var supervisorJob: Job? = null
+    private var samplerJob: Job? = null
+
+    fun setThreads(count: Int) {
+        val clamped = count.coerceIn(1, maxCores)
+        _state.value = _state.value.copy(threads = clamped)
+        if (running.get()) {
+            log("info", "Worker thread count updated to $clamped (takes effect on next round)")
+            stale.set(true)
+        }
+    }
+
+    fun start(payoutAddress: String) {
+        val addr = payoutAddress.trim()
+        if (!CoinAddress.isValid(addr)) {
+            log("err", "Invalid payout address — create or select a wallet first")
+            return
+        }
+        if (!running.compareAndSet(false, true)) return
+
+        _state.value = _state.value.copy(running = true, payoutAddress = addr)
+        log("info", "Starting ${_state.value.threads}-thread SHA-256d CPU miner -> $addr")
+
+        // 500ms live hashrate sampler
+        samplerJob?.cancel()
+        samplerJob = scope.launch(Dispatchers.Default) {
+            var lastHashes = hashesCounter.get()
+            var lastTime = System.nanoTime()
+            while (isActive && running.get()) {
+                delay(500)
+                val now = System.nanoTime()
+                val cur = hashesCounter.get()
+                val dt = ((now - lastTime) / 1e9).coerceAtLeast(0.05)
+                val hps = ((cur - lastHashes) / dt).toLong().coerceAtLeast(0L)
+                lastHashes = cur
+                lastTime = now
+                val prev = _state.value
+                val hist = (prev.hashrateHistory + hps).takeLast(60)
+                _state.value = prev.copy(
+                    hashrateHps = hps,
+                    peakHashrateHps = maxOf(prev.peakHashrateHps, hps),
+                    totalHashes = cur,
+                    hashrateHistory = hist,
+                )
+            }
+            _state.value = _state.value.copy(hashrateHps = 0)
+        }
+
+        supervisorJob?.cancel()
+        supervisorJob = scope.launch(Dispatchers.IO) {
+            while (isActive && running.get()) {
+                try {
+                    val status = explorer.fetchStatus()
+                    val nextHeight = status.height + 1
+                    val prevHashHex = status.bestHash
+                    val bitsHex = status.emission.effectiveBits
+                    val bits = bitsHex.removePrefix("0x").removePrefix("0X").toLong(16)
+                    val target32 = CryptoUtils.bitsToTarget(bits)
+                    val subsidy = computeSubsidy(nextHeight)
+                    val tipTs = status.recentBlocks.firstOrNull()?.timestamp ?: 0L
+                    val blockTs = maxOf(System.currentTimeMillis() / 1000L, tipTs + 1L)
+
+                    _state.value = _state.value.copy(
+                        targetHeight = nextHeight,
+                        targetBitsHex = bitsHex,
+                    )
+
+                    val coinbase = buildCoinbase(addr, subsidy, nextHeight)
+                    val merkleRoot = coinbase.txid32
+                    val prevHash32 = prevHashHex.hexToBytes()
+
+                    stale.set(false)
+                    nonceCursor.set(0L)
+                    val foundNonce = AtomicLong(-1L)
+
+                    // Background tip watcher: aborts stale round if Mainnet advances
+                    val watcher = launch(Dispatchers.IO) {
+                        while (isActive && running.get() && !stale.get() && foundNonce.get() < 0L) {
+                            delay(4_000)
+                            val tip = runCatching { p2p.fetchTip() }.getOrNull()
+                            if (tip != null && (tip.height > status.height || tip.hashHex != prevHashHex)) {
+                                log("sync", "Network advanced to #${tip.height} — switching block template")
+                                stale.set(true)
+                            }
+                        }
+                    }
+
+                    val nThreads = _state.value.threads.coerceIn(1, maxCores)
+                    val workers = (0 until nThreads).map {
+                        thread(start = true, isDaemon = true, name = "coin-miner-$it") {
+                            mineWorker(
+                                version = 0x2000_0000,
+                                prevHash32 = prevHash32,
+                                merkleRoot32 = merkleRoot,
+                                timestamp = blockTs,
+                                bits = bits,
+                                target32 = target32,
+                                foundNonce = foundNonce,
+                            )
+                        }
+                    }
+                    workers.forEach { it.join() }
+                    watcher.cancel()
+
+                    val winning = foundNonce.get()
+                    if (winning >= 0L && running.get()) {
+                        val headerBytes = encodeHeader(0x2000_0000, prevHash32, merkleRoot, blockTs, bits, winning)
+                        val blockHashHex = CryptoUtils.sha256d(headerBytes).toHex()
+                        val blockJson = serializeBlockJson(
+                            height = nextHeight,
+                            version = 0x2000_0000,
+                            prevHash32 = prevHash32,
+                            merkleRoot32 = merkleRoot,
+                            timestamp = blockTs,
+                            bits = bits,
+                            nonce = winning,
+                            coinbase = coinbase,
+                        )
+                        val ack = runCatching { p2p.broadcastBlockJson(blockJson) }
+                            .getOrElse { "broadcast error: ${it.message}" }
+                        val accepted = ack.contains("accepted", ignoreCase = true)
+                        if (accepted) {
+                            val cur = _state.value
+                            _state.value = cur.copy(
+                                blocksFound = cur.blocksFound + 1,
+                                earnedUnits = cur.earnedUnits + subsidy,
+                            )
+                            log(
+                                "mined",
+                                "MINED Block #$nextHeight (${blockHashHex.take(14)}...) | +${formatCoins(subsidy)} | $ack",
+                            )
+                            onBlockAccepted()
+                        } else {
+                            log("warn", "Block #$nextHeight rejected by seed: $ack")
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (running.get()) {
+                        log("warn", "Miner sync retry: ${e.message}")
+                        delay(3_000)
+                    }
+                }
+            }
+        }
+    }
+
+    fun stop() {
+        if (!running.getAndSet(false)) return
+        stale.set(true)
+        supervisorJob?.cancel()
+        samplerJob?.cancel()
+        _state.value = _state.value.copy(running = false, hashrateHps = 0)
+        log("info", "Miner stopped (${formatHashrate(_state.value.peakHashrateHps)} peak)")
+    }
+
+    private fun mineWorker(
+        version: Int,
+        prevHash32: ByteArray,
+        merkleRoot32: ByteArray,
+        timestamp: Long,
+        bits: Long,
+        target32: ByteArray,
+        foundNonce: AtomicLong,
+    ) {
+        val md = MessageDigest.getInstance("SHA-256")
+        val header = encodeHeader(version, prevHash32, merkleRoot32, timestamp, bits, 0L)
+        val batchSize = 65_536L
+
+        while (running.get() && !stale.get() && foundNonce.get() < 0L) {
+            val start = nonceCursor.getAndAdd(batchSize)
+            if (start > 0xFFFF_FFFFL) {
+                stale.set(true)
+                break
+            }
+            val end = minOf(start + batchSize, 0x1_0000_0000L)
+            var localCount = 0L
+            var n = start
+            while (n < end) {
+                header[76] = (n and 0xFF).toByte()
+                header[77] = ((n ushr 8) and 0xFF).toByte()
+                header[78] = ((n ushr 16) and 0xFF).toByte()
+                header[79] = ((n ushr 24) and 0xFF).toByte()
+
+                md.reset()
+                val first = md.digest(header)
+                md.reset()
+                val hash = md.digest(first)
+                localCount++
+
+                if (CryptoUtils.hashMeetsTarget(hash, target32)) {
+                    foundNonce.compareAndSet(-1L, n)
+                    break
+                }
+                if ((localCount and 0x3FFF) == 0L && (!running.get() || stale.get() || foundNonce.get() >= 0L)) {
+                    break
+                }
+                n++
+            }
+            hashesCounter.addAndGet(localCount)
+        }
+    }
+
+    private data class CoinbaseBuilt(
+        val scriptSigPushBytes: ByteArray,
+        val payoutValue: Long,
+        val payoutOpsJson: String,
+        val payoutScriptBytes: ByteArray,
+        val txid32: ByteArray,
+    )
+
+    /** Construct a canonical The Coin coinbase transaction whose `txid` matches `src/transaction.rs` bit-for-bit. */
+    private fun buildCoinbase(payoutAddress: String, subsidy: Long, height: Long): CoinbaseBuilt {
+        val tag = "the-coin-android-v0.7.1".toByteArray(Charsets.UTF_8)
+        val pushData = ByteBuffer.allocate(8 + tag.size)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(height)
+            .put(tag)
+            .array()
+
+        val decoded = CoinAddress.decode(payoutAddress)
+        val (opsJson, scriptBytes) = when (decoded) {
+            is CoinAddress.DecodedAddress.P2wpkh -> {
+                val arr = decoded.hash20.joinToString(",") { (it.toInt() and 0xFF).toString() }
+                """["OpFalse",{"PushBytes":[$arr]}]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)
+            }
+            is CoinAddress.DecodedAddress.P2tr -> {
+                val arr = decoded.xOnly32.joinToString(",") { (it.toInt() and 0xFF).toString() }
+                """["Op1",{"PushBytes":[$arr]}]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)
+            }
+            is CoinAddress.DecodedAddress.P2pkh -> {
+                val arr = decoded.hash20.joinToString(",") { (it.toInt() and 0xFF).toString() }
+                """["OpDup","OpHash160",{"PushBytes":[$arr]},"OpEqualVerify","OpCheckSig"]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)
+            }
+            is CoinAddress.DecodedAddress.P2sh -> {
+                val arr = decoded.hash20.joinToString(",") { (it.toInt() and 0xFF).toString() }
+                """["OpHash160",{"PushBytes":[$arr]},"OpEqual"]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)
+            }
+        }
+
+        // Exact `Transaction::serialize_base()` layout from `src/transaction.rs`:
+        // version(u32 LE) | inputs_len(u32 LE) | [prev_txid(32) | prev_vout(u32 LE) | sig_len(u32 LE) | sig_bytes | seq(u32 LE)]
+        // outputs_len(u32 LE) | [value(u64 LE) | spk_len(u32 LE) | spk_bytes] | lock_time(u64 LE)
+        val sigScriptBytes = encodePushBytesScript(pushData)
+        val buf = ByteArrayOutputStream().apply {
+            write(le32(2)) // version = 2
+            write(le32(1)) // 1 input
+            write(ByteArray(32)) // prev_txid = 0x00*32
+            write(le32(0xFFFF_FFFFL)) // prev_vout = u32::MAX
+            write(le32(sigScriptBytes.size.toLong()))
+            write(sigScriptBytes)
+            write(le32(0xFFFF_FFFFL)) // SEQUENCE_FINAL
+            write(le32(1)) // 1 output
+            write(le64(subsidy))
+            write(le32(scriptBytes.size.toLong()))
+            write(scriptBytes)
+            write(le64(0L)) // lock_time = 0
+        }.toByteArray()
+
+        return CoinbaseBuilt(pushData, subsidy, opsJson, scriptBytes, CryptoUtils.sha256d(buf))
+    }
+
+    private fun encodePushBytesScript(data: ByteArray): ByteArray = when {
+        data.size < 0x4c -> byteArrayOf(data.size.toByte()) + data
+        data.size <= 0xff -> byteArrayOf(0x4c, data.size.toByte()) + data
+        else -> byteArrayOf(0x4d, (data.size and 0xff).toByte(), ((data.size ushr 8) and 0xff).toByte()) + data
+    }
+
+    private fun serializeBlockJson(
+        height: Long,
+        version: Int,
+        prevHash32: ByteArray,
+        merkleRoot32: ByteArray,
+        timestamp: Long,
+        bits: Long,
+        nonce: Long,
+        coinbase: CoinbaseBuilt,
+    ): String {
+        fun u8Array(bytes: ByteArray) = bytes.joinToString(",", "[", "]") { (it.toInt() and 0xFF).toString() }
+        return """{
+          "height": $height,
+          "header": {
+            "version": $version,
+            "prev_block_hash": ${u8Array(prevHash32)},
+            "merkle_root": ${u8Array(merkleRoot32)},
+            "timestamp": $timestamp,
+            "bits": $bits,
+            "nonce": $nonce
+          },
+          "transactions": [{
+            "version": 2,
+            "inputs": [{
+              "prev_txid": ${u8Array(ByteArray(32))},
+              "prev_vout": 4294967295,
+              "script_sig": {"ops": [{"PushBytes": ${u8Array(coinbase.scriptSigPushBytes)}}]},
+              "sequence": 4294967295,
+              "witness": []
+            }],
+            "outputs": [{
+              "value": ${coinbase.payoutValue},
+              "script_pubkey": {"ops": ${coinbase.payoutOpsJson}}
+            }],
+            "lock_time": 0
+          }]
+        }""".trimIndent()
+    }
+
+    private fun encodeHeader(
+        version: Int,
+        prevHash32: ByteArray,
+        merkleRoot32: ByteArray,
+        timestamp: Long,
+        bits: Long,
+        nonce: Long,
+    ): ByteArray = ByteBuffer.allocate(80).order(ByteOrder.LITTLE_ENDIAN).apply {
+        putInt(version)
+        put(prevHash32)
+        put(merkleRoot32)
+        putInt((timestamp and 0xFFFF_FFFFL).toInt())
+        putInt((bits and 0xFFFF_FFFFL).toInt())
+        putInt((nonce and 0xFFFF_FFFFL).toInt())
+    }.array()
+
+    private fun computeSubsidy(height: Long): Long {
+        val halvings = (height / 210_000L).toInt()
+        return if (halvings >= 64) 0L else CoinParams.INITIAL_SUBSIDY ushr halvings
+    }
+
+    private fun le32(v: Long): ByteArray =
+        ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt((v and 0xFFFF_FFFFL).toInt()).array()
+
+    private fun le64(v: Long): ByteArray =
+        ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array()
+
+    fun log(level: String, message: String) {
+        val prev = _state.value
+        val next = (prev.logs + MinerLogEntry(level = level, message = message)).takeLast(120)
+        _state.value = prev.copy(logs = next)
+    }
+}
