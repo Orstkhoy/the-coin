@@ -1201,7 +1201,7 @@ dependencies = [
 
 [[package]]
 name = "the-coin"
-version = "0.5.2"
+version = "0.5.5"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
