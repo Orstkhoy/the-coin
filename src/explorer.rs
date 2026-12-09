@@ -1,18 +1,35 @@
-//! Built-in zero-dependency Web Block Explorer for The Coin (`the-coin explorer --listen 0.0.0.0:8080`).
+//! Built-in Web Portal & Block Explorer for The Coin (`the-coin explorer --listen 0.0.0.0:8080`).
+//!
+//! Endpoints:
+//! - `GET /`                    — Full Web Portal & Live Block Explorer UI
+//! - `GET /api/status`          — Network metrics, supply, halving countdown, recent blocks & mempool
+//! - `GET /api/block/<id>`      — Detailed block & transaction inspector (by height or hash)
+//! - `GET /api/tx/<txid>`       — Detailed transaction inspector + live SPV Merkle inclusion proof
+//! - `GET /api/balance/<addr>`  — Address type validation, balance & UTXO list
+//! - `GET /api/search/<query>`  — Universal search across block heights, block hashes, txids & addresses
+//! - `POST /api/mine`           — Interactive Regtest-only block mining button (disabled on Mainnet/Testnet)
 
-use serde_json::json;
+use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 
-use crate::constants::format_coins;
-use crate::crypto::hash_to_hex;
+use crate::block::Block;
+use crate::blockchain::Blockchain;
+use crate::constants::{block_subsidy, format_coins, Network, MAX_BLOCK_WEIGHT, MAX_SUPPLY};
+use crate::crypto::{decode_address, hash_to_hex, AddressType, DecodedAddress};
 use crate::difficulty::difficulty_ratio;
+use crate::merkle::verify_merkle_proof;
+use crate::script::{Opcode, Script};
 use crate::storage::Storage;
+use crate::transaction::Transaction;
+
+const EXPLORER_HTML: &str = include_str!("explorer.html");
 
 pub fn run_explorer(listen_addr: &str, storage: Storage) -> Result<(), String> {
     let listener = TcpListener::bind(listen_addr)
         .map_err(|e| format!("failed to bind Block Explorer on {listen_addr}: {e}"))?;
-    println!("[Explorer] The Coin Web Block Explorer live at http://{listen_addr}");
+    println!("[Explorer] The Coin Web Portal & Block Explorer live at http://{listen_addr}");
 
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
@@ -24,7 +41,8 @@ pub fn run_explorer(listen_addr: &str, storage: Storage) -> Result<(), String> {
 }
 
 fn handle_request(stream: &mut TcpStream, storage: &Storage) {
-    let mut buf = [0u8; 4096];
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = [0u8; 8192];
     let Ok(n) = stream.read(&mut buf) else {
         return;
     };
@@ -32,185 +50,415 @@ fn handle_request(stream: &mut TcpStream, storage: &Storage) {
         return;
     }
     let req = String::from_utf8_lossy(&buf[..n]);
-    let path = req
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/");
+    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or("/");
 
-    match path {
-        "/" | "/index.html" => send_http(stream, "200 OK", "text/html; charset=utf-8", EXPLORER_HTML),
-        "/api/status" => match storage.load_chain() {
-            Ok(chain) => {
-                let tip = chain.tip().ok();
-                let params = chain.network.params();
-                let diff = tip
-                    .map(|b| difficulty_ratio(b.header.bits, params.pow_limit_bits))
-                    .unwrap_or(1.0);
-                let recent_blocks: Vec<_> = chain
-                    .blocks
-                    .iter()
-                    .rev()
-                    .take(25)
-                    .map(|b| {
-                        json!({
-                            "height": b.height,
-                            "hash": b.hash_hex(),
-                            "prev_hash": hash_to_hex(&b.header.prev_block_hash),
-                            "timestamp": b.header.timestamp,
-                            "txs": b.transactions.len(),
-                            "weight": b.weight(),
-                            "bits": format!("0x{:08x}", b.header.bits),
-                            "nonce": b.header.nonce,
-                        })
-                    })
-                    .collect();
-                let payload = json!({
-                    "network": format!("{:?}", chain.network),
-                    "height": chain.height(),
-                    "blocks_count": chain.blocks.len(),
-                    "utxos": chain.utxo_set.len(),
-                    "mempool": chain.mempool.len(),
-                    "difficulty": diff,
-                    "chainwork": chain.total_chainwork().to_hex(),
-                    "recent_blocks": recent_blocks,
-                });
-                send_http(stream, "200 OK", "application/json", &payload.to_string());
-            }
-            Err(e) => send_http(
-                stream,
-                "500 Internal Server Error",
-                "application/json",
-                &json!({ "error": e.to_string() }).to_string(),
-            ),
+    match (method, path) {
+        ("GET", "/" | "/index.html") => {
+            send_http(stream, "200 OK", "text/html; charset=utf-8", EXPLORER_HTML);
+        }
+        ("GET", "/api/status") => match storage.load_chain() {
+            Ok(chain) => send_json(stream, "200 OK", &build_status(&chain)),
+            Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
         },
-        p if p.starts_with("/api/balance/") => {
-            let addr = p.trim_start_matches("/api/balance/");
+        ("GET", p) if p.starts_with("/api/block/") => {
+            let id = percent_decode(p.trim_start_matches("/api/block/"));
             match storage.load_chain() {
-                Ok(chain) => match chain.utxo_set.balance_of(addr, chain.network) {
-                    Ok(total) => {
-                        let spendable = chain
-                            .utxo_set
-                            .spendable_balance_of(addr, chain.network, chain.height() + 1)
-                            .unwrap_or(0);
-                        let payload = json!({
-                            "address": addr,
-                            "total": format_coins(total),
-                            "spendable": format_coins(spendable),
-                        });
-                        send_http(stream, "200 OK", "application/json", &payload.to_string());
-                    }
-                    Err(e) => send_http(
-                        stream,
-                        "400 Bad Request",
-                        "application/json",
-                        &json!({ "error": e.to_string() }).to_string(),
-                    ),
+                Ok(chain) => match find_block(&chain, &id) {
+                    Some(b) => send_json(stream, "200 OK", &block_detail_json(b)),
+                    None => send_json(stream, "404 Not Found", &json!({ "error": format!("Block '{id}' not found") })),
                 },
-                Err(e) => send_http(
-                    stream,
-                    "500 Internal Server Error",
-                    "application/json",
-                    &json!({ "error": e.to_string() }).to_string(),
-                ),
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
             }
         }
-        _ => send_http(stream, "404 Not Found", "text/plain", "Not Found"),
+        ("GET", p) if p.starts_with("/api/tx/") => {
+            let txid = percent_decode(p.trim_start_matches("/api/tx/"));
+            match storage.load_chain() {
+                Ok(chain) => match find_tx_json(&chain, &txid) {
+                    Some(v) => send_json(stream, "200 OK", &v),
+                    None => send_json(stream, "404 Not Found", &json!({ "error": format!("Transaction '{txid}' not found") })),
+                },
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/balance/") => {
+            let addr = percent_decode(p.trim_start_matches("/api/balance/"));
+            match storage.load_chain() {
+                Ok(chain) => match address_detail_json(&chain, &addr) {
+                    Ok(v) => send_json(stream, "200 OK", &v),
+                    Err(msg) => send_json(stream, "400 Bad Request", &json!({ "error": msg })),
+                },
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/search/") => {
+            let q = percent_decode(p.trim_start_matches("/api/search/")).trim().to_string();
+            match storage.load_chain() {
+                Ok(chain) => {
+                    if let Some(b) = find_block(&chain, &q) {
+                        send_json(stream, "200 OK", &json!({ "kind": "block", "data": block_detail_json(b) }));
+                    } else if let Some(tx) = find_tx_json(&chain, &q) {
+                        send_json(stream, "200 OK", &json!({ "kind": "tx", "data": tx }));
+                    } else if let Ok(addr) = address_detail_json(&chain, &q) {
+                        send_json(stream, "200 OK", &json!({ "kind": "address", "data": addr }));
+                    } else {
+                        send_json(
+                            stream,
+                            "404 Not Found",
+                            &json!({ "error": format!("No block, transaction, or valid address matched '{q}'") }),
+                        );
+                    }
+                }
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/api/mine") => match storage.load_chain() {
+            Ok(mut chain) => {
+                if chain.network != Network::Regtest {
+                    send_json(
+                        stream,
+                        "403 Forbidden",
+                        &json!({ "error": "Interactive browser mining is only enabled on Regtest" }),
+                    );
+                    return;
+                }
+                let miner_addr = match storage.load_wallets(None) {
+                    Ok(mut store) => {
+                        if let Some(w) = store.wallets.values().next() {
+                            w.address.clone()
+                        } else {
+                            let w = store.create_wallet(Some("explorer-miner".into()), AddressType::Segwit, chain.network);
+                            let _ = storage.save_wallets(&store, None);
+                            w.address
+                        }
+                    }
+                    Err(_) => {
+                        send_json(stream, "400 Bad Request", &json!({ "error": "Encrypted wallet cannot auto-mine from browser" }));
+                        return;
+                    }
+                };
+                match chain.mine_block(&miner_addr) {
+                    Ok((block, attempts)) => {
+                        let _ = storage.save_chain(&chain);
+                        send_json(
+                            stream,
+                            "200 OK",
+                            &json!({
+                                "height": block.height,
+                                "hash": block.hash_hex(),
+                                "attempts": attempts,
+                                "reward_to": miner_addr,
+                            }),
+                        );
+                    }
+                    Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+                }
+            }
+            Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+        },
+        _ => send_http(stream, "404 Not Found", "text/plain; charset=utf-8", "Not Found"),
     }
+}
+
+fn build_status(chain: &Blockchain) -> Value {
+    let tip = chain.tip().ok();
+    let params = chain.network.params();
+    let height = chain.height();
+    let diff = tip
+        .map(|b| difficulty_ratio(b.header.bits, params.pow_limit_bits))
+        .unwrap_or(1.0);
+
+    let circulating_units: u64 = chain.utxo_set.utxos.values().map(|e| e.output.value).sum();
+    let circulating_pct = (circulating_units as f64 / MAX_SUPPLY as f64) * 100.0;
+    let current_subsidy = block_subsidy(height, params.halving_interval);
+    let next_halving_height = ((height / params.halving_interval) + 1) * params.halving_interval;
+    let blocks_until_halving = next_halving_height.saturating_sub(height);
+
+    let recent_blocks: Vec<Value> = chain
+        .blocks
+        .iter()
+        .rev()
+        .take(30)
+        .map(block_summary_json)
+        .collect();
+
+    let mempool_txs: Vec<Value> = chain
+        .mempool
+        .transactions()
+        .iter()
+        .map(|tx| {
+            let entry = &chain.mempool.entries[&tx.txid()];
+            json!({
+                "txid": tx.txid_hex(),
+                "fee_formatted": format_coins(entry.fee),
+                "fee_rate": (entry.fee_rate() * 100.0).round() / 100.0,
+                "vsize": entry.vsize,
+                "weight": entry.weight,
+                "rbf": tx.signals_rbf(),
+                "segwit": tx.has_witness(),
+                "outputs": tx.outputs.len(),
+            })
+        })
+        .collect();
+
+    json!({
+        "network": format!("{:?}", chain.network),
+        "is_regtest": chain.network == Network::Regtest,
+        "height": height,
+        "blocks_count": chain.blocks.len(),
+        "best_hash": tip.map(Block::hash_hex).unwrap_or_default(),
+        "utxos": chain.utxo_set.len(),
+        "mempool_count": chain.mempool.len(),
+        "mempool_vbytes": chain.mempool.total_bytes(),
+        "difficulty": diff,
+        "chainwork": chain.total_chainwork().to_hex(),
+        "circulating_units": circulating_units,
+        "circulating_formatted": format_coins(circulating_units),
+        "max_supply_formatted": format_coins(MAX_SUPPLY),
+        "circulating_pct": circulating_pct,
+        "subsidy_formatted": format_coins(current_subsidy),
+        "halving_interval": params.halving_interval,
+        "blocks_until_halving": blocks_until_halving,
+        "target_block_time_secs": params.target_block_time_secs,
+        "coinbase_maturity": params.coinbase_maturity,
+        "max_block_weight": MAX_BLOCK_WEIGHT,
+        "recent_blocks": recent_blocks,
+        "mempool_txs": mempool_txs,
+    })
+}
+
+fn block_summary_json(b: &Block) -> Value {
+    let reward_units: u64 = b
+        .transactions
+        .first()
+        .map(|cb| cb.outputs.iter().map(|o| o.value).sum())
+        .unwrap_or(0);
+    let total_out: u64 = b
+        .transactions
+        .iter()
+        .flat_map(|t| t.outputs.iter())
+        .map(|o| o.value)
+        .sum();
+    let weight = b.weight();
+    let weight_pct = ((weight as f64 / MAX_BLOCK_WEIGHT as f64) * 100.0).min(100.0);
+    let has_segwit = b.transactions.iter().skip(1).any(Transaction::has_witness);
+
+    json!({
+        "height": b.height,
+        "hash": b.hash_hex(),
+        "prev_hash": hash_to_hex(&b.header.prev_block_hash),
+        "merkle_root": hash_to_hex(&b.header.merkle_root),
+        "timestamp": b.header.timestamp,
+        "txs": b.transactions.len(),
+        "weight": weight,
+        "weight_pct": weight_pct,
+        "bits": format!("0x{:08x}", b.header.bits),
+        "nonce": b.header.nonce,
+        "reward_formatted": format_coins(reward_units),
+        "total_out_formatted": format_coins(total_out),
+        "has_segwit": has_segwit,
+    })
+}
+
+fn block_detail_json(b: &Block) -> Value {
+    let mut base = block_summary_json(b);
+    let txs: Vec<Value> = b.transactions.iter().map(tx_summary_json).collect();
+    if let Some(obj) = base.as_object_mut() {
+        obj.insert("version".into(), json!(format!("0x{:08x}", b.header.version)));
+        obj.insert("witness_commitment_valid".into(), json!(b.has_valid_witness_commitment()));
+        obj.insert("transactions".into(), json!(txs));
+    }
+    base
+}
+
+fn tx_summary_json(tx: &Transaction) -> Value {
+    let total_out: u64 = tx.outputs.iter().map(|o| o.value).sum();
+    let memos: Vec<String> = tx
+        .outputs
+        .iter()
+        .filter_map(|o| {
+            if o.script_pubkey.is_op_return() {
+                if let Some(Opcode::PushBytes(bytes)) = o.script_pubkey.ops.get(1) {
+                    if bytes.starts_with(&[0xaa, 0x21, 0xa9, 0xed]) {
+                        return Some(format!("BIP141 Witness Commitment ({}...)", &hex::encode(&bytes[4..])[..16]));
+                    }
+                    return Some(String::from_utf8_lossy(bytes).into_owned());
+                }
+            }
+            None
+        })
+        .collect();
+
+    let outputs: Vec<Value> = tx
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(vout, o)| {
+            let script_type = if o.script_pubkey.is_p2tr().is_some() {
+                "Taproot (P2TR)"
+            } else if o.script_pubkey.is_p2wpkh().is_some() {
+                "SegWit v0 (P2WPKH)"
+            } else if o.script_pubkey.is_p2pkh().is_some() {
+                "Legacy (P2PKH)"
+            } else if o.script_pubkey.is_p2sh().is_some() {
+                "Script Hash (P2SH)"
+            } else if o.script_pubkey.is_op_return() {
+                "OP_RETURN Data"
+            } else {
+                "Custom Script"
+            };
+            json!({
+                "vout": vout,
+                "value_formatted": format_coins(o.value),
+                "script_type": script_type,
+            })
+        })
+        .collect();
+
+    json!({
+        "txid": tx.txid_hex(),
+        "wtxid": hash_to_hex(&tx.wtxid()),
+        "is_coinbase": tx.is_coinbase(),
+        "segwit": tx.has_witness(),
+        "rbf": tx.signals_rbf(),
+        "vsize": tx.vsize(),
+        "weight": tx.weight(),
+        "lock_time": tx.lock_time,
+        "inputs_count": tx.inputs.len(),
+        "outputs_count": tx.outputs.len(),
+        "total_out_formatted": format_coins(total_out),
+        "memos": memos,
+        "outputs": outputs,
+    })
+}
+
+fn find_block<'a>(chain: &'a Blockchain, id: &str) -> Option<&'a Block> {
+    if let Ok(h) = id.parse::<u64>() {
+        return chain.blocks.get(h as usize);
+    }
+    let q = id.to_ascii_lowercase();
+    chain.blocks.iter().find(|b| b.hash_hex().starts_with(&q))
+}
+
+fn find_tx_json(chain: &Blockchain, query: &str) -> Option<Value> {
+    let q = query.to_ascii_lowercase();
+    if q.len() < 8 {
+        return None;
+    }
+
+    // Search confirmed blocks first.
+    for block in &chain.blocks {
+        if let Some(tx) = block.transactions.iter().find(|t| t.txid_hex().starts_with(&q)) {
+            let mut v = tx_summary_json(tx);
+            let proof = chain.merkle_proof_for_tx(&tx.txid()).map(|p| {
+                let valid = verify_merkle_proof(&p);
+                json!({
+                    "valid": valid,
+                    "merkle_root": hash_to_hex(&p.merkle_root),
+                    "steps": p.steps.iter().map(|s| json!({
+                        "side": if s.is_left { "LEFT" } else { "RIGHT" },
+                        "hash": hash_to_hex(&s.sibling_hash),
+                    })).collect::<Vec<_>>(),
+                })
+            });
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("status".into(), json!("Confirmed"));
+                obj.insert("block_height".into(), json!(block.height));
+                obj.insert("block_hash".into(), json!(block.hash_hex()));
+                obj.insert("confirmations".into(), json!(chain.height().saturating_sub(block.height) + 1));
+                obj.insert("spv_proof".into(), json!(proof));
+            }
+            return Some(v);
+        }
+    }
+
+    // Search pending mempool.
+    for entry in chain.mempool.entries.values() {
+        if entry.tx.txid_hex().starts_with(&q) {
+            let mut v = tx_summary_json(&entry.tx);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("status".into(), json!("Unconfirmed (Mempool)"));
+                obj.insert("fee_formatted".into(), json!(format_coins(entry.fee)));
+                obj.insert("fee_rate".into(), json!((entry.fee_rate() * 100.0).round() / 100.0));
+                obj.insert("confirmations".into(), json!(0));
+            }
+            return Some(v);
+        }
+    }
+
+    None
+}
+
+fn address_detail_json(chain: &Blockchain, addr: &str) -> Result<Value, String> {
+    let decoded = decode_address(addr, chain.network).map_err(|e| e.to_string())?;
+    let addr_type = match decoded {
+        DecodedAddress::P2pkh(_) => "Legacy P2PKH (Base58Check)",
+        DecodedAddress::P2sh(_) => "P2SH Script Hash (Base58Check)",
+        DecodedAddress::P2wpkh(_) => "Native SegWit v0 P2WPKH (Bech32)",
+        DecodedAddress::P2tr(_) => "Taproot v1 P2TR / BIP340 Schnorr (Bech32m)",
+    };
+    let script = Script::from_address(addr, chain.network).map_err(|e| e.to_string())?;
+    let utxos = chain.utxo_set.find_by_script(&script);
+    let total: u64 = utxos.iter().map(|(_, e)| e.output.value).sum();
+    let spendable = chain
+        .utxo_set
+        .spendable_balance_of(addr, chain.network, chain.height() + 1)
+        .unwrap_or(0);
+
+    let utxo_list: Vec<Value> = utxos
+        .iter()
+        .map(|(op, e)| {
+            json!({
+                "txid": hash_to_hex(&op.txid),
+                "vout": op.vout,
+                "value_formatted": format_coins(e.output.value),
+                "height": e.height,
+                "is_coinbase": e.is_coinbase,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "address": addr,
+        "type": addr_type,
+        "total_formatted": format_coins(total),
+        "spendable_formatted": format_coins(spendable),
+        "utxo_count": utxos.len(),
+        "utxos": utxo_list,
+    }))
+}
+
+fn percent_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn send_json(stream: &mut TcpStream, status: &str, value: &Value) {
+    send_http(stream, status, "application/json; charset=utf-8", &value.to_string());
 }
 
 fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
-
-const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>The Coin (COIN) Block Explorer</title>
-  <style>
-    :root { --bg: #0b0f19; --card: #131a2a; --border: #23304c; --text: #e6edf7; --muted: #8ea0c0; --accent: #f7931a; }
-    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
-    body { margin: 0; background: var(--bg); color: var(--text); padding: 24px; }
-    .wrap { max-width: 1100px; margin: 0 auto; }
-    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 12px; }
-    h1 { margin: 0; font-size: 1.6rem; display: flex; align-items: center; gap: 10px; }
-    .badge { background: rgba(247,147,26,0.16); color: var(--accent); padding: 4px 10px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; margin-bottom: 24px; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
-    .label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; }
-    .val { font-size: 1.4rem; font-weight: 700; margin-top: 6px; }
-    .search { display: flex; gap: 8px; margin-bottom: 24px; }
-    input { flex: 1; background: var(--card); border: 1px solid var(--border); color: var(--text); padding: 12px 14px; border-radius: 10px; font-size: 0.95rem; }
-    button { background: var(--accent); color: #111; border: none; padding: 12px 18px; border-radius: 10px; font-weight: 700; cursor: pointer; }
-    table { width: 100%; border-collapse: collapse; }
-    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 0.9rem; }
-    th { color: var(--muted); font-weight: 600; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.84rem; }
-    #bal-out { margin-bottom: 20px; display: none; }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <header>
-      <h1>🪙 The Coin <span class="badge" id="net">Loading...</span></h1>
-      <div class="label" id="updated">Auto-refreshing every 5s</div>
-    </header>
-    <div class="grid">
-      <div class="card"><div class="label">Block Height</div><div class="val" id="height">-</div></div>
-      <div class="card"><div class="label">Difficulty</div><div class="val" id="diff">-</div></div>
-      <div class="card"><div class="label">UTXO Set</div><div class="val" id="utxos">-</div></div>
-      <div class="card"><div class="label">Mempool Txs</div><div class="val" id="mempool">-</div></div>
-    </div>
-    <div class="search">
-      <input id="addr" placeholder="Check balance of any Legacy (C...), SegWit (coin1q...), or Taproot (coin1p...) address..." />
-      <button onclick="lookup()">Check Balance</button>
-    </div>
-    <div class="card" id="bal-out"></div>
-    <div class="card">
-      <div class="label" style="margin-bottom:12px;">Latest Blocks</div>
-      <div style="overflow-x:auto;">
-        <table>
-          <thead><tr><th>Height</th><th>Block Hash</th><th>Txs</th><th>Weight (WU)</th><th>nBits</th><th>Nonce</th></tr></thead>
-          <tbody id="blocks"></tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-  <script>
-    async function refresh() {
-      try {
-        const res = await fetch('/api/status');
-        const d = await res.json();
-        document.getElementById('net').textContent = d.network;
-        document.getElementById('height').textContent = d.height;
-        document.getElementById('diff').textContent = Number(d.difficulty).toFixed(2);
-        document.getElementById('utxos').textContent = d.utxos;
-        document.getElementById('mempool').textContent = d.mempool;
-        document.getElementById('blocks').innerHTML = d.recent_blocks.map(b =>
-          `<tr><td>#${b.height}</td><td class="mono">${b.hash.slice(0,24)}...</td><td>${b.txs}</td><td>${b.weight}</td><td class="mono">${b.bits}</td><td class="mono">${b.nonce}</td></tr>`
-        ).join('');
-      } catch (e) {}
-    }
-    async function lookup() {
-      const a = document.getElementById('addr').value.trim();
-      if (!a) return;
-      const box = document.getElementById('bal-out');
-      box.style.display = 'block';
-      const res = await fetch('/api/balance/' + encodeURIComponent(a));
-      const d = await res.json();
-      box.innerHTML = d.error ? `<span style="color:#ff6b6b">${d.error}</span>`
-        : `<strong>${d.address}</strong><br/>Total: <b>${d.total}</b> &nbsp;|&nbsp; Spendable: <b>${d.spendable}</b>`;
-    }
-    refresh();
-    setInterval(refresh, 5000);
-  </script>
-</body>
-</html>
-"#;

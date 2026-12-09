@@ -1,0 +1,1464 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>The Coin (COIN) — Network Portal &amp; Live Block Explorer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #060911;
+      --bg-elev: #0c1220;
+      --card: #11192b;
+      --card-hover: #162138;
+      --border: #1e2b45;
+      --border-strong: #2c3e63;
+      --text: #eef3fc;
+      --text-soft: #9bb0d1;
+      --muted: #6f84a8;
+      --accent: #f7931a;
+      --accent-bright: #ffb44c;
+      --accent-dim: rgba(247, 147, 26, 0.14);
+      --green: #22c55e;
+      --green-dim: rgba(34, 197, 94, 0.14);
+      --sky: #38bdf8;
+      --sky-dim: rgba(56, 189, 248, 0.14);
+      --violet: #a78bfa;
+      --violet-dim: rgba(167, 139, 250, 0.14);
+      --red: #f87171;
+      --radius: 14px;
+      --radius-sm: 9px;
+      --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "SF Mono", Consolas, monospace;
+      --sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      background:
+        radial-gradient(900px 420px at 50% -120px, rgba(247, 147, 26, 0.14), transparent 70%),
+        radial-gradient(600px 360px at 90% 10%, rgba(56, 189, 248, 0.06), transparent 65%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent-bright); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .mono {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .tabular { font-variant-numeric: tabular-nums; }
+
+    /* Top Nav */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(6, 9, 17, 0.82);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      color: var(--text);
+      font-weight: 800;
+      font-size: 1.12rem;
+      letter-spacing: -0.02em;
+    }
+    .brand:hover { text-decoration: none; }
+
+    .brand-logo {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #f7931a, #ffbd4a);
+      display: grid;
+      place-items: center;
+      box-shadow: 0 0 24px rgba(247, 147, 26, 0.35);
+      flex-shrink: 0;
+    }
+
+    .nav-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text-soft);
+    }
+
+    .pill-net {
+      background: var(--accent-dim);
+      border-color: rgba(247, 147, 26, 0.35);
+      color: var(--accent-bright);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.7);
+      animation: pulse 2.2s infinite;
+    }
+
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.65); }
+      70% { box-shadow: 0 0 0 7px rgba(34, 197, 94, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .pulse-dot { animation: none; }
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      font-size: 0.85rem;
+      font-weight: 600;
+      border: 1px solid var(--border-strong);
+      background: var(--card);
+      color: var(--text);
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, transform 0.12s;
+    }
+    .btn:hover { background: var(--card-hover); border-color: #3d5584; text-decoration: none; }
+    .btn:active { transform: translateY(1px); }
+
+    .btn-primary {
+      background: linear-gradient(135deg, var(--accent), #e67e00);
+      color: #0b0e16;
+      border-color: transparent;
+      font-weight: 700;
+    }
+    .btn-primary:hover {
+      background: linear-gradient(135deg, var(--accent-bright), var(--accent));
+      border-color: transparent;
+    }
+    .btn-primary:disabled { opacity: 0.6; cursor: wait; }
+
+    /* Main Container */
+    main {
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 32px 24px 72px;
+    }
+
+    /* Hero + Search */
+    .hero {
+      text-align: center;
+      margin-bottom: 30px;
+    }
+
+    .hero h1 {
+      margin: 0 0 8px;
+      font-size: clamp(1.75rem, 3.6vw, 2.65rem);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      background: linear-gradient(180deg, #ffffff 0%, #c8d6ee 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .hero p {
+      margin: 0 auto 22px;
+      max-width: 660px;
+      color: var(--text-soft);
+      font-size: 0.98rem;
+    }
+
+    .search-form {
+      max-width: 780px;
+      margin: 0 auto;
+      position: relative;
+      display: flex;
+      gap: 8px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      padding: 6px;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.38);
+      transition: border-color 0.2s, box-shadow 0.2s;
+    }
+    .search-form:focus-within {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(247, 147, 26, 0.16), 0 12px 36px rgba(0, 0, 0, 0.45);
+    }
+
+    .search-input {
+      flex: 1;
+      min-width: 0;
+      background: transparent;
+      border: none;
+      color: var(--text);
+      padding: 10px 12px;
+      font-size: 0.94rem;
+      outline: none;
+      font-family: var(--mono);
+    }
+    .search-input::placeholder { color: var(--muted); font-family: var(--sans); }
+
+    .kbd-hint {
+      align-self: center;
+      padding: 2px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      color: var(--muted);
+      font-size: 0.75rem;
+      font-family: var(--mono);
+    }
+    @media (max-width: 640px) { .kbd-hint { display: none; } }
+
+    .quick-chips {
+      margin-top: 12px;
+      display: flex;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 0.8rem;
+      color: var(--muted);
+      align-items: center;
+    }
+
+    .chip {
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--text-soft);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      cursor: pointer;
+      transition: border-color 0.15s, color 0.15s;
+    }
+    .chip:hover { border-color: var(--accent); color: var(--accent-bright); }
+
+    /* Visual Blockchain Strip (mempool.space inspired) */
+    .strip-section {
+      margin-bottom: 26px;
+    }
+
+    .section-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 12px;
+      gap: 12px;
+    }
+
+    .section-title {
+      font-size: 0.82rem;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      font-weight: 700;
+    }
+
+    .chain-strip {
+      display: flex;
+      align-items: stretch;
+      gap: 14px;
+      overflow-x: auto;
+      padding: 6px 2px 14px;
+      scroll-snap-type: x proximity;
+    }
+    .chain-strip::-webkit-scrollbar { height: 7px; }
+    .chain-strip::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+
+    .block-cube {
+      flex: 0 0 172px;
+      scroll-snap-align: start;
+      background: linear-gradient(160deg, #142038 0%, #0e1628 100%);
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      padding: 14px;
+      text-align: left;
+      color: var(--text);
+      cursor: pointer;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 10px;
+      transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+    .block-cube:hover {
+      transform: translateY(-3px);
+      border-color: var(--accent);
+      box-shadow: 0 10px 26px rgba(247, 147, 26, 0.15);
+    }
+
+    .block-cube.mempool-cube {
+      background: linear-gradient(160deg, rgba(247, 147, 26, 0.12) 0%, rgba(17, 25, 43, 0.9) 100%);
+      border: 1.5px dashed rgba(247, 147, 26, 0.6);
+    }
+
+    .strip-divider {
+      flex: 0 0 2px;
+      margin: 10px 2px;
+      background: repeating-linear-gradient(to bottom, var(--accent) 0 5px, transparent 5px 10px);
+      opacity: 0.55;
+    }
+
+    .cube-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.8rem;
+    }
+
+    .cube-height {
+      font-weight: 800;
+      font-size: 1.08rem;
+      color: var(--accent-bright);
+    }
+
+    .cube-meta {
+      font-size: 0.8rem;
+      color: var(--text-soft);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .weight-track {
+      height: 5px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+    .weight-fill {
+      height: 100%;
+      border-radius: 99px;
+      background: linear-gradient(90deg, var(--accent), #ffd166);
+      min-width: 4%;
+    }
+
+    /* Bento Telemetry Grid (balanced 3x2 on desktop, 2x3 tablet, 1-col mobile) */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 28px;
+    }
+    @media (max-width: 900px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 560px) {
+      .kpi-grid { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+    }
+
+    .kpi-label {
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      font-weight: 700;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .kpi-val {
+      margin-top: 8px;
+      font-size: 1.42rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+
+    .kpi-sub {
+      margin-top: 6px;
+      font-size: 0.8rem;
+      color: var(--text-soft);
+    }
+
+    /* Accessible Tabs (Modern Web Guidance pattern) */
+    .tabs-bar {
+      display: flex;
+      gap: 4px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 18px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .tabs-bar::-webkit-scrollbar { display: none; }
+
+    [role="tab"] {
+      position: relative;
+      flex: none;
+      background: transparent;
+      border: none;
+      color: var(--text-soft);
+      padding: 12px 18px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 0.15s;
+    }
+    [role="tab"]:hover { color: var(--text); }
+    [role="tab"][aria-selected="true"] {
+      color: var(--accent-bright);
+    }
+    [role="tab"][aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0;
+      border-block-end: 3px solid var(--accent);
+    }
+
+    .panel-inner {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+    }
+
+    /* Responsive Semantic Table (@container pattern) */
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(560px, 75vh);
+      container-type: inline-size;
+      border-radius: var(--radius-sm);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+    }
+
+    caption {
+      text-align: left;
+      font-size: 0.84rem;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 2;
+      background: var(--bg-elev);
+    }
+
+    th, td {
+      text-align: left;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.88rem;
+      white-space: nowrap;
+    }
+
+    thead th {
+      color: var(--muted);
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      font-weight: 700;
+    }
+
+    tbody tr {
+      transition: background 0.12s;
+    }
+    tbody tr.clickable { cursor: pointer; }
+    tbody tr.clickable:hover { background: var(--card-hover); }
+
+    tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      background: var(--card);
+      font-weight: 700;
+      color: var(--accent-bright);
+    }
+    tbody tr.clickable:hover th { background: var(--card-hover); }
+
+    @container (width < 680px) {
+      table, thead, tbody, tr, th, td { display: block; white-space: normal; }
+      thead { display: none; }
+      tbody tr {
+        margin-block-end: 12px;
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-sm);
+        overflow: hidden;
+      }
+      tbody th {
+        position: static;
+        background: var(--bg-elev);
+        border-bottom: 1px solid var(--border);
+      }
+      tbody td {
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 9px 14px;
+      }
+      tbody td::before {
+        content: attr(data-label);
+        color: var(--muted);
+        font-size: 0.78rem;
+        font-weight: 600;
+        text-transform: uppercase;
+      }
+    }
+
+    /* Badges */
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+    }
+    .tag-amber { background: var(--accent-dim); color: var(--accent-bright); }
+    .tag-green { background: var(--green-dim); color: var(--green); }
+    .tag-sky { background: var(--sky-dim); color: var(--sky); }
+    .tag-violet { background: var(--violet-dim); color: var(--violet); }
+
+    /* Protocol & Join Grids */
+    .feature-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 14px;
+    }
+
+    .feature-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+    }
+    .feature-card h3 {
+      margin: 0 0 8px;
+      font-size: 1rem;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .feature-card p {
+      margin: 0;
+      font-size: 0.88rem;
+      color: var(--text-soft);
+    }
+
+    .code-box {
+      position: relative;
+      background: #05080f;
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 14px 48px 14px 16px;
+      margin: 10px 0 18px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.83rem;
+      color: #d6e4ff;
+      line-height: 1.65;
+    }
+
+    .copy-btn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: var(--card);
+      border: 1px solid var(--border-strong);
+      color: var(--text-soft);
+      border-radius: 7px;
+      padding: 5px 9px;
+      font-size: 0.74rem;
+      cursor: pointer;
+    }
+    .copy-btn:hover { color: var(--text); border-color: var(--accent); }
+
+    .empty-state {
+      text-align: center;
+      padding: 36px 16px;
+      color: var(--muted);
+    }
+
+    /* Native Modal Dialog with Top-Layer Animations (Modern Web Guidance) */
+    dialog {
+      max-width: min(820px, calc(100vw - 28px));
+      width: 100%;
+      max-height: min(86dvh, 840px);
+      margin: auto;
+      padding: 0;
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      background: var(--bg-elev);
+      color: var(--text);
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.7);
+      overflow: hidden;
+      opacity: 0;
+      transition-property: opacity, transform, display, overlay;
+      transition-duration: 0.24s;
+      transition-timing-function: ease-out;
+      transition-behavior: allow-discrete;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      dialog { transform: translateY(10px) scale(0.97); }
+    }
+
+    dialog[open] {
+      display: flex;
+      flex-direction: column;
+    }
+
+    dialog[open]:where(:not([data-closing])) {
+      opacity: 1;
+    }
+    @starting-style {
+      dialog[open]:where(:not([data-closing])) { opacity: 0; }
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      dialog[open]:where(:not([data-closing])) {
+        transform: translateY(0) scale(1);
+      }
+      @starting-style {
+        dialog[open]:where(:not([data-closing])) {
+          transform: translateY(10px) scale(0.97);
+        }
+      }
+    }
+
+    dialog::backdrop {
+      background-color: rgba(2, 5, 12, 0);
+      backdrop-filter: blur(0px);
+      transition-property: background-color, backdrop-filter, display, overlay;
+      transition-duration: 0.24s;
+      transition-timing-function: ease-out;
+      transition-behavior: allow-discrete;
+    }
+
+    dialog[open]:where(:not([data-closing]))::backdrop {
+      background-color: rgba(2, 5, 12, 0.72);
+      backdrop-filter: blur(4px);
+    }
+    @starting-style {
+      dialog[open]:where(:not([data-closing]))::backdrop {
+        background-color: rgba(2, 5, 12, 0);
+        backdrop-filter: blur(0px);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      dialog, dialog::backdrop { transition-duration: 0.08s; }
+    }
+
+    .dialog-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      background: var(--card);
+    }
+    .dialog-head h2 { margin: 0; font-size: 1.08rem; }
+
+    .dialog-body {
+      padding: 20px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+    }
+    .kv {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 13px;
+    }
+    .kv .k { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .kv .v { margin-top: 4px; font-size: 0.86rem; word-break: break-all; }
+
+    .tx-row {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .tx-row-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .proof-box {
+      background: rgba(34, 197, 94, 0.07);
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      border-radius: 10px;
+      padding: 14px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      bottom: 22px;
+      right: 22px;
+      z-index: 90;
+      background: var(--card);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      box-shadow: 0 10px 32px rgba(0, 0, 0, 0.5);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 0.2s, transform 0.2s;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 22px 24px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.84rem;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/">
+        <span class="brand-logo" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#080b12" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"></circle>
+            <path d="M14.8 9.2a4 4 0 1 0 0 5.6"></path>
+            <path d="M12 5v2m0 10v2"></path>
+          </svg>
+        </span>
+        <span>The Coin <span style="color:var(--muted);font-weight:600;font-size:0.9rem;">COIN</span></span>
+      </a>
+      <div class="nav-right">
+        <span class="pill pill-net" id="net-pill">SYNCING</span>
+        <span class="pill"><span class="pulse-dot" aria-hidden="true"></span><span id="sync-status">Live Node</span></span>
+        <button type="button" class="btn btn-primary" id="mine-btn" hidden>⛏ Mine Block</button>
+        <a class="btn" href="https://github.com/Orstkhoy/the-coin" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <h1>The Coin Network Explorer</h1>
+      <p>Fair-launch Bitcoin-architecture Layer-1 built from scratch in Rust — SHA-256d Proof of Work, Bitcoin Script VM, Native SegWit &amp; Taproot (BIP340 Schnorr).</p>
+
+      <form class="search-form" id="search-form" role="search">
+        <input
+          id="search-input"
+          class="search-input"
+          type="search"
+          autocomplete="off"
+          spellcheck="false"
+          aria-label="Search block height, block hash, transaction ID, or wallet address"
+          placeholder="Search block height, block hash, txid, or address (C..., coin1q..., coin1p...)..."
+        />
+        <span class="kbd-hint" aria-hidden="true">/</span>
+        <button type="submit" class="btn btn-primary">Inspect</button>
+      </form>
+
+      <div class="quick-chips" id="quick-chips">
+        <span>Quick inspect:</span>
+        <button type="button" class="chip" data-query="0">Genesis #0</button>
+      </div>
+    </section>
+
+    <!-- Visual Mempool & Block Chain Strip -->
+    <section class="strip-section" aria-label="Live Blockchain Strip">
+      <div class="section-head">
+        <span class="section-title">Live Mempool &amp; Confirmed Blocks</span>
+        <span class="mono" style="font-size:0.78rem;color:var(--muted);" id="refresh-note">Auto-refresh 4s</span>
+      </div>
+      <div class="chain-strip" id="chain-strip"></div>
+    </section>
+
+    <!-- Telemetry KPI Grid -->
+    <section class="kpi-grid" aria-label="Network Metrics">
+      <div class="card">
+        <div class="kpi-label">Block Height <span class="tag tag-amber">PoW</span></div>
+        <div class="kpi-val tabular" id="kpi-height">—</div>
+        <div class="kpi-sub" id="kpi-blocks-sub">Loading chain...</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Mining Difficulty <span class="tag tag-sky">nBits</span></div>
+        <div class="kpi-val tabular" id="kpi-diff">—</div>
+        <div class="kpi-sub" id="kpi-target-sub">Target block time</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Circulating Supply <span class="tag tag-green">21M Cap</span></div>
+        <div class="kpi-val tabular" id="kpi-supply">—</div>
+        <div class="kpi-sub">
+          <div class="weight-track" style="margin:6px 0 4px;"><div class="weight-fill" id="supply-bar" style="width:0%"></div></div>
+          <span id="kpi-supply-pct">0.0000% of 21,000,000 COIN</span>
+        </div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Block Reward &amp; Halving</div>
+        <div class="kpi-val tabular" id="kpi-subsidy">—</div>
+        <div class="kpi-sub" id="kpi-halving">— blocks to next halving</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">UTXO Set &amp; Mempool</div>
+        <div class="kpi-val tabular" id="kpi-utxos">—</div>
+        <div class="kpi-sub" id="kpi-mempool">0 pending txs</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Cumulative Chainwork <span class="tag tag-violet">Nakamoto</span></div>
+        <div class="kpi-val mono" style="font-size:0.95rem;margin-top:12px;" id="kpi-work">—</div>
+        <div class="kpi-sub" id="kpi-maturity">Coinbase maturity</div>
+      </div>
+    </section>
+
+    <!-- Accessible Tabbed Explorer -->
+    <section aria-label="Explorer Views">
+      <div class="tabs-bar" role="tablist" aria-label="Explorer Sections" id="tablist">
+        <button type="button" role="tab" id="tab-blocks" aria-selected="true" tabindex="0">Recent Blocks</button>
+        <button type="button" role="tab" id="tab-mempool" aria-selected="false" tabindex="-1">Mempool (<span id="mempool-tab-count">0</span>)</button>
+        <button type="button" role="tab" id="tab-protocol" aria-selected="false" tabindex="-1">Protocol &amp; Specs</button>
+        <button type="button" role="tab" id="tab-join" aria-selected="false" tabindex="-1">Join &amp; Mine</button>
+      </div>
+
+      <!-- Tab 1: Blocks -->
+      <div role="tabpanel" id="panel-blocks" aria-labelledby="tab-blocks">
+        <div class="panel-inner">
+          <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="blocks-caption">
+            <table>
+              <caption id="blocks-caption">Click any block row to inspect transactions, OP_RETURN memos, and witness commitments.</caption>
+              <thead>
+                <tr>
+                  <th>Height</th>
+                  <th>Block Hash</th>
+                  <th>Txs</th>
+                  <th>Reward</th>
+                  <th>Weight (WU)</th>
+                  <th>nBits</th>
+                  <th>Age</th>
+                </tr>
+              </thead>
+              <tbody id="blocks-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Mempool -->
+      <div role="tabpanel" id="panel-mempool" aria-labelledby="tab-mempool" hidden="until-found">
+        <div class="panel-inner">
+          <div id="mempool-content"></div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Protocol Specs -->
+      <div role="tabpanel" id="panel-protocol" aria-labelledby="tab-protocol" hidden="until-found">
+        <div class="panel-inner">
+          <div class="feature-grid">
+            <div class="feature-card">
+              <h3><span class="tag tag-amber">Consensus</span> 256-Bit PoW &amp; Chainwork</h3>
+              <p>Double-SHA-256 block headers with Bitcoin-compatible compact <code>nBits</code> targets, 4x-clamped retargeting, cumulative chainwork fork choice, Median-Time-Past (BIP113), and 100-block mainnet coinbase maturity.</p>
+            </div>
+            <div class="feature-card">
+              <h3><span class="tag tag-sky">SegWit v0</span> &amp; <span class="tag tag-violet">Taproot v1</span></h3>
+              <p>Full BIP141 witness separation (<code>txid</code> vs <code>wtxid</code>), 4,000,000 WU block weight limit, Bech32 (<code>coin1q...</code>) &amp; Bech32m (<code>coin1p...</code>) addresses, and BIP340 Schnorr signatures.</p>
+            </div>
+            <div class="feature-card">
+              <h3><span class="tag tag-green">Script VM</span> Programmable UTXOs</h3>
+              <p>Stack-based Bitcoin Script Virtual Machine supporting P2PKH, P2SH, P2WPKH, P2TR, M-of-N Multisig (<code>OP_CHECKMULTISIG</code>), HTLCs (Lightning building blocks), <code>OP_RETURN</code>, CLTV, and CSV.</p>
+            </div>
+            <div class="feature-card">
+              <h3><span class="tag tag-amber">HD Wallets</span> BIP39 / BIP32 / ChaCha20</h3>
+              <p>Deterministic 12/24-word mnemonic recovery phrases, standard BIP44/84/86 derivation paths (<code>m/84'/0'/0'/0/i</code> &amp; <code>m/86'/0'/0'/0/i</code>), and ChaCha20-Poly1305 + PBKDF2 encryption at rest.</p>
+            </div>
+            <div class="feature-card">
+              <h3><span class="tag tag-sky">Mempool</span> Fee-Rate, RBF &amp; CPFP</h3>
+              <p>Transactions prioritized by <code>sat/vB</code> fee rate with BIP125 Replace-By-Fee fee bumping, Child-Pays-For-Parent ancestor selection, and SPV Merkle inclusion proofs.</p>
+            </div>
+            <div class="feature-card">
+              <h3><span class="tag tag-green">Fair Launch</span> Zero Premine</h3>
+              <p>Deterministic hardcoded Genesis Block with a provably unspendable <code>OP_RETURN</code> coinbase. Every spendable COIN is mined openly from Block #1 under a 21,000,000 COIN hard cap.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Join & Mine -->
+      <div role="tabpanel" id="panel-join" aria-labelledby="tab-join" hidden="until-found">
+        <div class="panel-inner">
+          <h3 style="margin-top:0;">Run a Full Node &amp; CPU Miner (Mainnet)</h3>
+          <p style="color:var(--text-soft);margin-top:4px;">Download a pre-built binary from <a href="https://github.com/Orstkhoy/the-coin/releases" target="_blank" rel="noopener">GitHub Releases</a> or build from source with Rust:</p>
+          <div class="code-box" id="code-join">
+            <button type="button" class="copy-btn" data-copy="code-join">Copy</button>git clone https://github.com/Orstkhoy/the-coin.git
+cd the-coin
+cargo build --release
+
+# 1. Create a 12-word HD wallet &amp; SegWit address
+./target/release/the-coin --network mainnet wallet init-hd
+./target/release/the-coin --network mainnet wallet new --name miner --type segwit
+
+# 2. Initialize the canonical fair-launch Mainnet Genesis Block
+./target/release/the-coin --network mainnet init
+
+# 3. Start your P2P node &amp; multi-threaded CPU miner
+./target/release/the-coin --network mainnet node --listen 0.0.0.0:8333
+./target/release/the-coin --network mainnet miner --to miner --threads 4 --peer 127.0.0.1:8333</div>
+
+          <h3>Deploy a Public Seed Node + Explorer with Docker</h3>
+          <div class="code-box" id="code-docker">
+            <button type="button" class="copy-btn" data-copy="code-docker">Copy</button>git clone https://github.com/Orstkhoy/the-coin.git &amp;&amp; cd the-coin
+docker compose up -d --build</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Native Inspector Modal Dialog (Modern Web Guidance: closedby="any" + fallback + top-layer animation) -->
+  <dialog id="inspector-dialog" closedby="any" aria-labelledby="dialog-title">
+    <div class="dialog-head">
+      <h2 id="dialog-title">Inspector</h2>
+      <button type="button" class="btn" id="dialog-close" aria-label="Close inspector">Close ✕</button>
+    </div>
+    <div class="dialog-body" id="dialog-body"></div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <footer>
+    <strong>The Coin (COIN)</strong> · Open-Source Layer-1 Cryptocurrency in Pure Rust ·
+    <a href="https://github.com/Orstkhoy/the-coin" target="_blank" rel="noopener">github.com/Orstkhoy/the-coin</a>
+  </footer>
+
+  <script>
+    // Strict HTML escaper to prevent XSS from on-chain memos or untrusted strings.
+    function esc(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function shortHash(h, n = 18) {
+      if (!h) return '—';
+      return h.length > n ? h.slice(0, n) + '…' : h;
+    }
+
+    function relTime(unixSecs) {
+      if (!unixSecs) return '—';
+      const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
+      if (diff < 60) return diff + 's ago';
+      if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
+      if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
+      return Math.floor(diff / 86400) + 'd ago';
+    }
+
+    let toastTimer;
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
+    }
+
+    async function copyText(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast('Copied to clipboard');
+      } catch {
+        showToast('Copy failed');
+      }
+    }
+
+    // --- Modern Web Guidance: Dialog light-dismiss fallback & smooth top-layer exit ---
+    const dialog = document.getElementById('inspector-dialog');
+    const dialogTitle = document.getElementById('dialog-title');
+    const dialogBody = document.getElementById('dialog-body');
+
+    let supportsDisplayTransition;
+    function canTransitionDisplay() {
+      if (supportsDisplayTransition !== undefined) return supportsDisplayTransition;
+      if (!window.CSS?.supports?.('transition-behavior', 'allow-discrete') || !document.body) return false;
+      const probe = document.createElement('div');
+      probe.style.cssText = 'transition: display 1s allow-discrete !important; display: block;';
+      document.body.appendChild(probe);
+      getComputedStyle(probe).display;
+      probe.style.display = 'none';
+      supportsDisplayTransition = getComputedStyle(probe).display === 'block';
+      probe.remove();
+      return supportsDisplayTransition;
+    }
+
+    function supportsTopLayerExit() {
+      return window.CSS?.supports?.('overlay', 'auto') && canTransitionDisplay();
+    }
+
+    async function closeInspector() {
+      if (!dialog.open) return;
+      if (!supportsTopLayerExit()) {
+        dialog.setAttribute('data-closing', '');
+        const anims = dialog.getAnimations({ subtree: true });
+        if (anims.length > 0) {
+          await Promise.race([
+            Promise.allSettled(anims.map((a) => a.finished)),
+            new Promise((r) => setTimeout(r, 400)),
+          ]);
+        }
+        if (!dialog.hasAttribute('data-closing')) return;
+        dialog.removeAttribute('data-closing');
+      }
+      dialog.close();
+    }
+
+    document.getElementById('dialog-close').addEventListener('click', closeInspector);
+    dialog.addEventListener('cancel', (e) => {
+      e.preventDefault();
+      closeInspector();
+    });
+
+    // Mandatory fallback for browsers without native closedBy support (e.g., Safari)
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      dialog.addEventListener('click', (event) => {
+        if (event.target !== dialog) return;
+        const rect = dialog.getBoundingClientRect();
+        const inside = rect.top <= event.clientY && event.clientY <= rect.top + rect.height
+          && rect.left <= event.clientX && event.clientX <= rect.left + rect.width;
+        if (!inside) closeInspector();
+      });
+    }
+
+    // --- Accessible Tabs (arrow keys + beforematch for hidden="until-found") ---
+    const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+    const panels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
+
+    function selectTab(tab) {
+      tabs.forEach((t) => {
+        const active = t === tab;
+        t.setAttribute('aria-selected', String(active));
+        t.tabIndex = active ? 0 : -1;
+      });
+      panels.forEach((p) => {
+        const active = p.getAttribute('aria-labelledby') === tab.id;
+        if (active) p.removeAttribute('hidden');
+        else p.setAttribute('hidden', 'until-found');
+      });
+    }
+
+    tabs.forEach((tab, idx) => {
+      tab.addEventListener('click', () => selectTab(tab));
+      tab.addEventListener('keydown', (e) => {
+        let next = null;
+        if (e.key === 'ArrowRight') next = tabs[(idx + 1) % tabs.length];
+        else if (e.key === 'ArrowLeft') next = tabs[(idx - 1 + tabs.length) % tabs.length];
+        else if (e.key === 'Home') next = tabs[0];
+        else if (e.key === 'End') next = tabs[tabs.length - 1];
+        if (next) {
+          e.preventDefault();
+          next.focus();
+          selectTab(next);
+        }
+      });
+    });
+
+    panels.forEach((p) => {
+      p.addEventListener('beforematch', () => {
+        const tab = document.getElementById(p.getAttribute('aria-labelledby'));
+        if (tab) selectTab(tab);
+      });
+    });
+
+    // Copy buttons in Join & Mine tab
+    document.querySelectorAll('[data-copy]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const box = document.getElementById(btn.dataset.copy);
+        const text = box.textContent.replace(/^Copy/, '').trim();
+        copyText(text);
+      });
+    });
+
+    // Keyboard shortcut '/' to focus search
+    document.addEventListener('keydown', (e) => {
+      if (e.key === '/' && document.activeElement?.tagName !== 'INPUT' && !dialog.open) {
+        e.preventDefault();
+        document.getElementById('search-input').focus();
+      }
+    });
+
+    // --- Inspector Views ---
+    function openModal(title, html) {
+      dialogTitle.textContent = title;
+      dialogBody.innerHTML = html;
+      dialogBody.querySelectorAll('[data-copy-val]').forEach((el) => {
+        el.addEventListener('click', () => copyText(el.dataset.copyVal));
+      });
+      dialogBody.querySelectorAll('[data-inspect-tx]').forEach((el) => {
+        el.addEventListener('click', () => inspectTx(el.dataset.inspectTx));
+      });
+      dialogBody.querySelectorAll('[data-inspect-block]').forEach((el) => {
+        el.addEventListener('click', () => inspectBlock(el.dataset.inspectBlock));
+      });
+      if (!dialog.open) dialog.showModal();
+    }
+
+    async function inspectBlock(id) {
+      try {
+        const res = await fetch('/api/block/' + encodeURIComponent(id));
+        const b = await res.json();
+        if (b.error) return showToast(b.error);
+
+        const txsHtml = (b.transactions || []).map((tx) => `
+          <div class="tx-row">
+            <div class="tx-row-top">
+              <button type="button" class="chip mono" data-inspect-tx="${esc(tx.txid)}">${esc(shortHash(tx.txid, 26))}</button>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                ${tx.is_coinbase ? '<span class="tag tag-amber">COINBASE</span>' : ''}
+                ${tx.segwit ? '<span class="tag tag-sky">SEGWIT</span>' : ''}
+                ${tx.rbf ? '<span class="tag tag-violet">RBF</span>' : ''}
+                <span class="tag tag-green">${esc(tx.total_out_formatted)}</span>
+              </div>
+            </div>
+            <div style="font-size:0.8rem;color:var(--text-soft);">
+              ${tx.inputs_count} input(s) → ${tx.outputs_count} output(s) · ${tx.vsize} vB (${tx.weight} WU)
+            </div>
+            ${tx.memos && tx.memos.length ? tx.memos.map((m) => `<div class="mono" style="font-size:0.78rem;color:var(--accent-bright);">OP_RETURN: ${esc(m)}</div>`).join('') : ''}
+          </div>
+        `).join('');
+
+        openModal(`Block #${b.height}`, `
+          <div class="kv-grid">
+            <div class="kv"><div class="k">Block Hash</div><div class="v mono">${esc(b.hash)}</div></div>
+            <div class="kv"><div class="k">Previous Hash</div><div class="v mono">${b.height > 0 ? `<button type="button" class="chip mono" data-inspect-block="${b.height - 1}">${esc(shortHash(b.prev_hash, 22))}</button>` : esc(shortHash(b.prev_hash, 22))}</div></div>
+            <div class="kv"><div class="k">Merkle Root</div><div class="v mono">${esc(b.merkle_root)}</div></div>
+            <div class="kv"><div class="k">Reward &amp; Fees</div><div class="v">${esc(b.reward_formatted)}</div></div>
+            <div class="kv"><div class="k">Compact nBits / Nonce</div><div class="v mono">${esc(b.bits)} · nonce ${esc(b.nonce)}</div></div>
+            <div class="kv"><div class="k">Weight / BIP141 Witness</div><div class="v">${esc(b.weight)} WU · ${b.witness_commitment_valid ? '<span class="tag tag-green">VALID</span>' : '<span class="tag tag-amber">N/A</span>'}</div></div>
+          </div>
+          <div class="section-title" style="margin-top:4px;">Transactions (${b.transactions.length})</div>
+          ${txsHtml}
+        `);
+      } catch {
+        showToast('Failed to load block');
+      }
+    }
+
+    async function inspectTx(txid) {
+      try {
+        const res = await fetch('/api/tx/' + encodeURIComponent(txid));
+        const tx = await res.json();
+        if (tx.error) return showToast(tx.error);
+
+        const outputsHtml = (tx.outputs || []).map((o) => `
+          <div class="kv" style="display:flex;justify-content:space-between;align-items:center;">
+            <span><span class="mono" style="color:var(--muted);">#${o.vout}</span> · <span class="tag tag-sky">${esc(o.script_type)}</span></span>
+            <strong class="mono">${esc(o.value_formatted)}</strong>
+          </div>
+        `).join('');
+
+        const proofHtml = tx.spv_proof ? `
+          <div class="proof-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+              <strong>Cryptographic SPV Merkle Inclusion Proof</strong>
+              <span class="tag tag-green">${tx.spv_proof.valid ? '✓ VERIFIED' : 'INVALID'}</span>
+            </div>
+            <div class="mono" style="font-size:0.78rem;color:var(--text-soft);word-break:break-all;">
+              Merkle Root: ${esc(tx.spv_proof.merkle_root)}
+            </div>
+            ${tx.spv_proof.steps.length ? tx.spv_proof.steps.map((s, i) => `
+              <div class="mono" style="font-size:0.76rem;margin-top:4px;color:var(--text-soft);">
+                [${i}] <span class="tag tag-amber">${esc(s.side)}</span> ${esc(s.hash)}
+              </div>
+            `).join('') : '<div style="font-size:0.78rem;color:var(--text-soft);margin-top:4px;">Single-transaction block (txid equals Merkle root).</div>'}
+          </div>
+        ` : '';
+
+        openModal(`Transaction ${shortHash(tx.txid, 16)}`, `
+          <div class="kv-grid">
+            <div class="kv"><div class="k">Status</div><div class="v"><span class="tag ${tx.confirmations > 0 ? 'tag-green' : 'tag-amber'}">${esc(tx.status)} (${tx.confirmations} conf)</span></div></div>
+            <div class="kv"><div class="k">Block</div><div class="v">${tx.block_height !== undefined ? `<button type="button" class="chip" data-inspect-block="${tx.block_height}">Block #${tx.block_height}</button>` : 'Pending in Mempool'}</div></div>
+            <div class="kv"><div class="k">TXID (Non-Witness)</div><div class="v mono">${esc(tx.txid)}</div></div>
+            <div class="kv"><div class="k">WTXID (BIP141 Witness)</div><div class="v mono">${esc(tx.wtxid)}</div></div>
+            <div class="kv"><div class="k">Size / Weight</div><div class="v" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><span>${tx.vsize} vB · ${tx.weight} WU</span>${tx.segwit ? '<span class="tag tag-sky">SegWit</span>' : ''}${tx.rbf ? '<span class="tag tag-violet">RBF</span>' : ''}</div></div>
+            <div class="kv"><div class="k">Total Output Value</div><div class="v"><strong>${esc(tx.total_out_formatted)}</strong></div></div>
+          </div>
+          ${tx.memos && tx.memos.length ? `<div class="kv"><div class="k">OP_RETURN Memo</div><div class="v mono" style="color:var(--accent-bright);">${tx.memos.map(esc).join('<br/>')}</div></div>` : ''}
+          <div class="section-title">Outputs (${tx.outputs.length})</div>
+          <div style="display:flex;flex-direction:column;gap:8px;">${outputsHtml}</div>
+          ${proofHtml}
+        `);
+      } catch {
+        showToast('Failed to load transaction');
+      }
+    }
+
+    function renderAddressModal(a) {
+      const utxosHtml = (a.utxos || []).length
+        ? a.utxos.map((u) => `
+            <div class="kv" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+              <div>
+                <button type="button" class="chip mono" data-inspect-tx="${esc(u.txid)}">${esc(shortHash(u.txid, 18))}:${u.vout}</button>
+                <span style="font-size:0.78rem;color:var(--muted);margin-left:6px;">Block #${u.height} ${u.is_coinbase ? '(coinbase)' : ''}</span>
+              </div>
+              <strong class="mono">${esc(u.value_formatted)}</strong>
+            </div>
+          `).join('')
+        : '<div class="empty-state">No unspent outputs (0 COIN balance).</div>';
+
+      openModal('Address Inspector', `
+        <div class="kv-grid">
+          <div class="kv"><div class="k">Address</div><div class="v mono">${esc(a.address)}</div></div>
+          <div class="kv"><div class="k">Script Format</div><div class="v"><span class="tag tag-violet">${esc(a.type)}</span></div></div>
+          <div class="kv"><div class="k">Total Balance</div><div class="v"><strong>${esc(a.total_formatted)}</strong></div></div>
+          <div class="kv"><div class="k">Spendable (Mature)</div><div class="v" style="color:var(--green);"><strong>${esc(a.spendable_formatted)}</strong></div></div>
+        </div>
+        <div class="section-title">Unspent Outputs / UTXOs (${a.utxo_count})</div>
+        <div style="display:flex;flex-direction:column;gap:8px;">${utxosHtml}</div>
+      `);
+    }
+
+    async function runSearch(query) {
+      const q = query.trim();
+      if (!q) return;
+      try {
+        const res = await fetch('/api/search/' + encodeURIComponent(q));
+        const d = await res.json();
+        if (d.error) return showToast(d.error);
+        if (d.kind === 'block') return inspectBlock(d.data.height);
+        if (d.kind === 'tx') return inspectTx(d.data.txid);
+        if (d.kind === 'address') return renderAddressModal(d.data);
+      } catch {
+        showToast('Search failed');
+      }
+    }
+
+    document.getElementById('search-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      runSearch(document.getElementById('search-input').value);
+    });
+
+    // Interactive Regtest Mining Button
+    const mineBtn = document.getElementById('mine-btn');
+    mineBtn.addEventListener('click', async () => {
+      mineBtn.disabled = true;
+      mineBtn.textContent = 'Mining…';
+      try {
+        const res = await fetch('/api/mine', { method: 'POST' });
+        const d = await res.json();
+        if (d.error) showToast(d.error);
+        else {
+          showToast(`Mined Block #${d.height} (${d.attempts} hashes)`);
+          await refresh();
+        }
+      } catch {
+        showToast('Mining request failed');
+      } finally {
+        mineBtn.disabled = false;
+        mineBtn.textContent = '⛏ Mine Block';
+      }
+    });
+
+    // --- Live Refresh Loop ---
+    async function refresh() {
+      try {
+        const res = await fetch('/api/status');
+        const d = await res.json();
+        if (d.error) return;
+
+        document.getElementById('net-pill').textContent = d.network;
+        document.getElementById('sync-status').textContent = `Height #${d.height}`;
+        mineBtn.hidden = !d.is_regtest;
+
+        document.getElementById('kpi-height').textContent = `#${d.height}`;
+        document.getElementById('kpi-blocks-sub').textContent = `${d.blocks_count} verified block(s)`;
+        document.getElementById('kpi-diff').textContent = Number(d.difficulty).toLocaleString(undefined, { maximumFractionDigits: 2 });
+        document.getElementById('kpi-target-sub').textContent = `Target: ${d.target_block_time_secs}s / block`;
+        document.getElementById('kpi-supply').textContent = d.circulating_formatted;
+        document.getElementById('supply-bar').style.width = Math.min(100, Math.max(1.5, d.circulating_pct)).toFixed(4) + '%';
+        document.getElementById('kpi-supply-pct').textContent = `${Number(d.circulating_pct).toFixed(5)}% of 21,000,000 COIN`;
+        document.getElementById('kpi-subsidy').textContent = d.subsidy_formatted;
+        document.getElementById('kpi-halving').textContent = `${Number(d.blocks_until_halving).toLocaleString()} blocks to next halving`;
+        document.getElementById('kpi-utxos').textContent = `${d.utxos} UTXOs`;
+        document.getElementById('kpi-mempool').textContent = `${d.mempool_count} pending (${d.mempool_vbytes} vB)`;
+        document.getElementById('kpi-work').textContent = '0x' + d.chainwork.replace(/^0+/, '') || '0x0';
+        document.getElementById('kpi-maturity').textContent = `Coinbase maturity: ${d.coinbase_maturity} block(s)`;
+        document.getElementById('mempool-tab-count').textContent = d.mempool_count;
+
+        // Quick inspect chips
+        const chips = document.getElementById('quick-chips');
+        chips.innerHTML = `
+          <span>Quick inspect:</span>
+          <button type="button" class="chip" data-q="${d.height}">Latest Block #${d.height}</button>
+          <button type="button" class="chip" data-q="0">Genesis #0</button>
+          ${d.best_hash ? `<button type="button" class="chip mono" data-q="${esc(d.best_hash)}">${esc(shortHash(d.best_hash, 14))}</button>` : ''}
+        `;
+        chips.querySelectorAll('[data-q]').forEach((c) => {
+          c.addEventListener('click', () => runSearch(c.dataset.q));
+        });
+
+        // Visual Chain Strip
+        const strip = document.getElementById('chain-strip');
+        const mempoolCube = `
+          <button type="button" class="block-cube mempool-cube" id="cube-mempool">
+            <div class="cube-top">
+              <span class="cube-height">Next Block</span>
+              <span class="tag tag-amber">MEMPOOL</span>
+            </div>
+            <div class="cube-meta">
+              <span>${d.mempool_count} pending tx(s)</span>
+              <span>${d.mempool_vbytes} vBytes</span>
+            </div>
+            <div class="weight-track"><div class="weight-fill" style="width:${Math.min(100, (d.mempool_vbytes / 10000) * 100)}%"></div></div>
+          </button>
+          <div class="strip-divider" aria-hidden="true"></div>
+        `;
+
+        const blockCubes = d.recent_blocks.slice(0, 12).map((b) => `
+          <button type="button" class="block-cube" data-block="${b.height}">
+            <div class="cube-top">
+              <span class="cube-height">#${b.height}</span>
+              ${b.has_segwit ? '<span class="tag tag-sky">SegWit</span>' : '<span style="color:var(--muted);font-size:0.74rem;">' + esc(relTime(b.timestamp)) + '</span>'}
+            </div>
+            <div class="cube-meta">
+              <strong style="color:var(--text);">${esc(b.reward_formatted)}</strong>
+              <span>${b.txs} tx(s) · ${b.weight} WU</span>
+              <span class="mono" style="color:var(--muted);font-size:0.72rem;">${esc(shortHash(b.hash, 12))}</span>
+            </div>
+            <div class="weight-track"><div class="weight-fill" style="width:${Math.max(5, b.weight_pct).toFixed(1)}%"></div></div>
+          </button>
+        `).join('');
+
+        strip.innerHTML = mempoolCube + blockCubes;
+        document.getElementById('cube-mempool').addEventListener('click', () => {
+          selectTab(document.getElementById('tab-mempool'));
+        });
+        strip.querySelectorAll('[data-block]').forEach((el) => {
+          el.addEventListener('click', () => inspectBlock(el.dataset.block));
+        });
+
+        // Blocks Table
+        const tbody = document.getElementById('blocks-tbody');
+        tbody.innerHTML = d.recent_blocks.map((b) => `
+          <tr class="clickable" data-block-row="${b.height}">
+            <th scope="row">#${b.height}</th>
+            <td data-label="Hash" class="mono">${esc(shortHash(b.hash, 24))}</td>
+            <td data-label="Txs">${b.txs} ${b.has_segwit ? '<span class="tag tag-sky">SegWit</span>' : ''}</td>
+            <td data-label="Reward" class="mono">${esc(b.reward_formatted)}</td>
+            <td data-label="Weight" class="mono">${b.weight} WU</td>
+            <td data-label="nBits" class="mono">${esc(b.bits)}</td>
+            <td data-label="Age" style="color:var(--text-soft);">${esc(relTime(b.timestamp))}</td>
+          </tr>
+        `).join('');
+        tbody.querySelectorAll('[data-block-row]').forEach((tr) => {
+          tr.addEventListener('click', () => inspectBlock(tr.dataset.blockRow));
+        });
+
+        // Mempool Tab
+        const mpEl = document.getElementById('mempool-content');
+        if (!d.mempool_txs.length) {
+          mpEl.innerHTML = '<div class="empty-state">Mempool is currently empty — all transactions have been mined and confirmed.</div>';
+        } else {
+          mpEl.innerHTML = `
+            <div class="table-wrapper" tabindex="0" role="region" aria-label="Pending mempool transactions">
+              <table>
+                <thead><tr><th>TXID</th><th>Fee</th><th>Fee Rate</th><th>Size</th><th>Flags</th></tr></thead>
+                <tbody>
+                  ${d.mempool_txs.map((t) => `
+                    <tr class="clickable" data-tx-row="${esc(t.txid)}">
+                      <th scope="row" class="mono">${esc(shortHash(t.txid, 22))}</th>
+                      <td data-label="Fee" class="mono">${esc(t.fee_formatted)}</td>
+                      <td data-label="Rate" class="mono">${esc(t.fee_rate)} sat/vB</td>
+                      <td data-label="Size" class="mono">${t.vsize} vB</td>
+                      <td data-label="Flags">
+                        ${t.segwit ? '<span class="tag tag-sky">SegWit</span>' : ''}
+                        ${t.rbf ? '<span class="tag tag-violet">RBF</span>' : ''}
+                      </td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          `;
+          mpEl.querySelectorAll('[data-tx-row]').forEach((tr) => {
+            tr.addEventListener('click', () => inspectTx(tr.dataset.txRow));
+          });
+        }
+      } catch {
+        document.getElementById('sync-status').textContent = 'Reconnecting…';
+      }
+    }
+
+    refresh();
+    setInterval(refresh, 4000);
+  </script>
+</body>
+</html>
