@@ -3,6 +3,10 @@
 
 # Local blockchain data & wallet private keys (never commit!)
 .the-coin/
+.the-coin*/
+.mainnet/
 .node-*/
 .demo-*/
+*.redb
+wallets.json
 *.json.tmp
