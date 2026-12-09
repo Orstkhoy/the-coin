@@ -1,0 +1,472 @@
+//! Full Bitcoin Core-style Consensus Engine:
+//! - 256-bit compact `nBits` difficulty retargeting (clamped 4x)
+//! - Cumulative Proof-of-Work chainwork fork selection
+//! - Median-Time-Past (BIP113) & future drift validation
+//! - BIP141 block weight limit & witness commitment
+//! - Coinbase maturity enforcement
+//! - SPV Merkle inclusion proofs & clean chain reorg handling
+
+use std::collections::HashSet;
+use thiserror::Error;
+
+use crate::block::{current_unix_timestamp, Block, BlockHeader};
+use crate::constants::{
+    block_subsidy, Network, GENESIS_MESSAGE, MAX_BLOCK_WEIGHT, MAX_FUTURE_BLOCK_TIME_SECS,
+    MEDIAN_TIME_SPAN,
+};
+use crate::crypto::Hash256;
+use crate::difficulty::{calculate_next_bits, U256};
+use crate::mempool::{Mempool, MempoolError};
+use crate::merkle::{build_merkle_proof, compute_witness_commitment, MerkleProof};
+use crate::transaction::{Transaction, TxError};
+use crate::utxo::UtxoSet;
+use crate::wallet::Wallet;
+
+#[derive(Debug, Error)]
+pub enum ChainError {
+    #[error("transaction error: {0}")]
+    Tx(#[from] TxError),
+    #[error("mempool error: {0}")]
+    Mempool(#[from] MempoolError),
+    #[error("blockchain is empty")]
+    EmptyChain,
+    #[error("invalid block height {got}, expected {expected}")]
+    InvalidHeight { got: u64, expected: u64 },
+    #[error("invalid previous block hash at height {0}")]
+    InvalidPrevHash(u64),
+    #[error("invalid proof of work at height {0}")]
+    InvalidPow(u64),
+    #[error("invalid compact target nBits 0x{got:08x} at height {height}, expected 0x{expected:08x}")]
+    InvalidBits { height: u64, got: u32, expected: u32 },
+    #[error("block timestamp {got} at height {height} is not greater than Median-Time-Past {mtp}")]
+    TimestampBelowMtp { height: u64, got: u64, mtp: u64 },
+    #[error("block timestamp {got} at height {height} is too far in the future")]
+    TimestampTooFarFuture { height: u64, got: u64 },
+    #[error("block at height {0} exceeds MAX_BLOCK_WEIGHT ({MAX_BLOCK_WEIGHT})")]
+    BlockTooHeavy(u64),
+    #[error("invalid Merkle root at height {0}")]
+    InvalidMerkleRoot(u64),
+    #[error("invalid BIP141 SegWit witness commitment at height {0}")]
+    InvalidWitnessCommitment(u64),
+    #[error("block at height {0} has no transactions")]
+    EmptyBlock(u64),
+    #[error("first transaction in block {0} must be coinbase")]
+    MissingCoinbase(u64),
+    #[error("unexpected extra coinbase transaction in block {0}")]
+    ExtraCoinbase(u64),
+    #[error("coinbase reward {got} exceeds maximum allowed {max} at height {height}")]
+    ExcessiveCoinbase { height: u64, got: u64, max: u64 },
+    #[error("candidate chain does not have more cumulative Proof-of-Work")]
+    InsufficientChainwork,
+}
+
+#[derive(Debug, Clone)]
+pub struct Blockchain {
+    pub network: Network,
+    pub blocks: Vec<Block>,
+    pub utxo_set: UtxoSet,
+    pub mempool: Mempool,
+}
+
+impl Blockchain {
+    /// Initialize a brand new blockchain for `network` by mining the Genesis block.
+    pub fn init_genesis(miner_address: &str, network: Network) -> Result<(Self, u64), ChainError> {
+        let params = network.params();
+        let subsidy = block_subsidy(0, params.halving_interval);
+        let coinbase =
+            Transaction::new_coinbase(miner_address, subsidy, 0, GENESIS_MESSAGE, None, network)?;
+        let mut genesis = Block::new(0, [0u8; 32], vec![coinbase], params.initial_bits, 0);
+        let (_, attempts) = genesis.mine();
+
+        let mut utxo_set = UtxoSet::new();
+        for tx in &genesis.transactions {
+            utxo_set.apply_transaction(tx, 0);
+        }
+
+        Ok((
+            Self {
+                network,
+                blocks: vec![genesis],
+                utxo_set,
+                mempool: Mempool::new(),
+            },
+            attempts,
+        ))
+    }
+
+    /// Reconstruct and verify a `Blockchain` from stored blocks and pending mempool transactions.
+    pub fn from_parts(
+        network: Network,
+        blocks: Vec<Block>,
+        pending_txs: Vec<Transaction>,
+    ) -> Result<Self, ChainError> {
+        let utxo_set = Self::verify_blocks(&blocks, network)?;
+        let mut chain = Self {
+            network,
+            blocks,
+            utxo_set,
+            mempool: Mempool::new(),
+        };
+        for tx in pending_txs {
+            let _ = chain.add_to_mempool(tx);
+        }
+        Ok(chain)
+    }
+
+    pub fn tip(&self) -> Result<&Block, ChainError> {
+        self.blocks.last().ok_or(ChainError::EmptyChain)
+    }
+
+    pub fn height(&self) -> u64 {
+        self.blocks.last().map(|b| b.height).unwrap_or(0)
+    }
+
+    pub fn headers(&self) -> Vec<BlockHeader> {
+        self.blocks.iter().map(|b| b.header.clone()).collect()
+    }
+
+    /// Total cumulative Proof-of-Work (`sum(GetBlockProof)`) across the active chain.
+    pub fn total_chainwork(&self) -> U256 {
+        Self::chainwork_of(&self.blocks)
+    }
+
+    pub fn chainwork_of(blocks: &[Block]) -> U256 {
+        blocks
+            .iter()
+            .fold(U256::ZERO, |acc, b| acc.saturating_add(b.header.work()))
+    }
+
+    /// Compute Median-Time-Past (BIP113): median timestamp of the last up to 11 blocks.
+    pub fn median_time_past(blocks: &[Block]) -> u64 {
+        if blocks.is_empty() {
+            return 0;
+        }
+        let start = blocks.len().saturating_sub(MEDIAN_TIME_SPAN);
+        let mut times: Vec<u64> = blocks[start..].iter().map(|b| b.header.timestamp).collect();
+        times.sort_unstable();
+        times[times.len() / 2]
+    }
+
+    /// Calculate the required compact target `nBits` for the next block.
+    pub fn next_bits(&self) -> u32 {
+        Self::expected_bits_for_slice(&self.blocks, self.network)
+    }
+
+    fn expected_bits_for_slice(blocks: &[Block], network: Network) -> u32 {
+        let params = network.params();
+        let Some(last) = blocks.last() else {
+            return params.initial_bits;
+        };
+        let next_height = last.height + 1;
+        if next_height % params.retarget_interval != 0
+            || blocks.len() < params.retarget_interval as usize
+        {
+            return last.header.bits;
+        }
+
+        let window_start = &blocks[blocks.len() - params.retarget_interval as usize];
+        let actual_secs = last
+            .header
+            .timestamp
+            .saturating_sub(window_start.header.timestamp);
+        let expected_secs = params.target_block_time_secs * params.retarget_interval;
+        calculate_next_bits(
+            last.header.bits,
+            actual_secs,
+            expected_secs,
+            params.pow_limit_bits,
+        )
+    }
+
+    /// Validate and insert a transaction into the smart mempool (with RBF + CPFP support).
+    pub fn add_to_mempool(&mut self, tx: Transaction) -> Result<(u64, Vec<Hash256>), ChainError> {
+        let next_height = self.height() + 1;
+        Ok(self
+            .mempool
+            .add_transaction(tx, &self.utxo_set, next_height, self.network)?)
+    }
+
+    /// Create, sign, validate, and queue a payment transaction in the mempool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_and_queue_tx(
+        &mut self,
+        sender: &Wallet,
+        recipient_address: &str,
+        amount: u64,
+        fee: u64,
+        rbf: bool,
+        lock_time: u64,
+        op_return_memo: Option<Vec<u8>>,
+    ) -> Result<Transaction, ChainError> {
+        let spent = self.mempool.spent_outpoints();
+        let next_height = self.height() + 1;
+        let tx = self.utxo_set.create_signed_transaction(
+            sender,
+            recipient_address,
+            amount,
+            fee,
+            rbf,
+            lock_time,
+            op_return_memo,
+            &spent,
+            next_height,
+            self.network,
+        )?;
+        self.add_to_mempool(tx.clone())?;
+        Ok(tx)
+    }
+
+    /// Mine a new block containing fee-rate-prioritized mempool transactions, BIP141 witness commitment,
+    /// and coinbase reward (subsidy + fees).
+    pub fn mine_block(&mut self, miner_address: &str) -> Result<(Block, u64), ChainError> {
+        let tip = self.tip()?;
+        let height = tip.height + 1;
+        let prev_hash = tip.hash();
+        let bits = self.next_bits();
+        let min_ts = Self::median_time_past(&self.blocks).saturating_add(1);
+
+        let (included_txs, total_fees) =
+            self.mempool
+                .select_for_block(&self.utxo_set, height, self.network);
+
+        let subsidy = block_subsidy(height, self.network.params().halving_interval);
+        let coinbase_reward = subsidy.saturating_add(total_fees);
+        let has_segwit = included_txs.iter().any(Transaction::has_witness);
+
+        let witness_commitment = if has_segwit {
+            let mut tmp_txs = Vec::with_capacity(included_txs.len() + 1);
+            let dummy_cb = Transaction::new_coinbase(
+                miner_address,
+                coinbase_reward,
+                height,
+                &format!("The Coin block #{height}"),
+                Some([0u8; 32]),
+                self.network,
+            )?;
+            tmp_txs.push(dummy_cb);
+            tmp_txs.extend(included_txs.iter().cloned());
+            Some(compute_witness_commitment(&tmp_txs))
+        } else {
+            None
+        };
+
+        let coinbase = Transaction::new_coinbase(
+            miner_address,
+            coinbase_reward,
+            height,
+            &format!("The Coin block #{height}"),
+            witness_commitment,
+            self.network,
+        )?;
+
+        let mut all_txs = Vec::with_capacity(included_txs.len() + 1);
+        all_txs.push(coinbase);
+        all_txs.extend(included_txs);
+
+        let mut block = Block::new(height, prev_hash, all_txs, bits, min_ts);
+        let (_, attempts) = block.mine();
+
+        self.append_block(block.clone())?;
+        Ok((block, attempts))
+    }
+
+    /// Validate and append a newly mined or received block onto the chain tip.
+    pub fn append_block(&mut self, block: Block) -> Result<(), ChainError> {
+        let expected_height = if self.blocks.is_empty() {
+            0
+        } else {
+            self.blocks.last().unwrap().height + 1
+        };
+        let expected_prev = self.blocks.last().map(Block::hash).unwrap_or([0u8; 32]);
+        let expected_bits = Self::expected_bits_for_slice(&self.blocks, self.network);
+        let mtp = Self::median_time_past(&self.blocks);
+
+        let mut next_utxos = self.utxo_set.clone();
+        Self::validate_and_apply_block(
+            &block,
+            expected_height,
+            expected_prev,
+            expected_bits,
+            mtp,
+            self.network,
+            &mut next_utxos,
+        )?;
+
+        let confirmed_ids: HashSet<Hash256> =
+            block.transactions.iter().map(Transaction::txid).collect();
+        self.utxo_set = next_utxos;
+        self.blocks.push(block);
+        self.mempool.prune_after_block(
+            &confirmed_ids,
+            &self.utxo_set,
+            self.height() + 1,
+            self.network,
+        );
+        Ok(())
+    }
+
+    /// Perform full cryptographic verification of the entire blockchain from genesis to tip.
+    pub fn verify_chain(&self) -> Result<(), ChainError> {
+        Self::verify_blocks(&self.blocks, self.network).map(|_| ())
+    }
+
+    /// Nakamoto consensus reorg: adopt `candidate_blocks` iff it is completely valid AND has
+    /// strictly greater cumulative Proof-of-Work (`total_chainwork`). Re-queues displaced txs into mempool.
+    pub fn replace_chain(&mut self, candidate_blocks: Vec<Block>) -> Result<bool, ChainError> {
+        let candidate_work = Self::chainwork_of(&candidate_blocks);
+        if candidate_work <= self.total_chainwork() {
+            return Err(ChainError::InsufficientChainwork);
+        }
+        let new_utxos = Self::verify_blocks(&candidate_blocks, self.network)?;
+
+        // Collect non-coinbase transactions from disconnected blocks so they can be re-queued.
+        let new_txids: HashSet<Hash256> = candidate_blocks
+            .iter()
+            .flat_map(|b| b.transactions.iter().map(Transaction::txid))
+            .collect();
+        let mut displaced_txs: Vec<Transaction> = self
+            .blocks
+            .iter()
+            .flat_map(|b| b.transactions.iter().skip(1))
+            .filter(|tx| !new_txids.contains(&tx.txid()))
+            .cloned()
+            .collect();
+        displaced_txs.extend(self.mempool.transactions());
+
+        self.blocks = candidate_blocks;
+        self.utxo_set = new_utxos;
+        self.mempool = Mempool::new();
+        for tx in displaced_txs {
+            let _ = self.add_to_mempool(tx);
+        }
+        Ok(true)
+    }
+
+    /// Generate an SPV Merkle inclusion proof for a confirmed transaction by `txid`.
+    pub fn merkle_proof_for_tx(&self, txid: &Hash256) -> Option<MerkleProof> {
+        for block in &self.blocks {
+            if let Some(pos) = block.transactions.iter().position(|t| &t.txid() == txid) {
+                let txids: Vec<Hash256> = block.transactions.iter().map(Transaction::txid).collect();
+                return build_merkle_proof(&txids, pos, block.hash());
+            }
+        }
+        None
+    }
+
+    /// Verify a full sequence of blocks from genesis and return the resulting UTXO set.
+    pub fn verify_blocks(blocks: &[Block], network: Network) -> Result<UtxoSet, ChainError> {
+        if blocks.is_empty() {
+            return Err(ChainError::EmptyChain);
+        }
+        let mut utxo_set = UtxoSet::new();
+        let mut prev_hash = [0u8; 32];
+
+        for (idx, block) in blocks.iter().enumerate() {
+            let expected_bits = if idx == 0 {
+                network.params().initial_bits
+            } else {
+                Self::expected_bits_for_slice(&blocks[..idx], network)
+            };
+            let mtp = if idx == 0 {
+                0
+            } else {
+                Self::median_time_past(&blocks[..idx])
+            };
+            Self::validate_and_apply_block(
+                block,
+                idx as u64,
+                prev_hash,
+                expected_bits,
+                mtp,
+                network,
+                &mut utxo_set,
+            )?;
+            prev_hash = block.hash();
+        }
+        Ok(utxo_set)
+    }
+
+    fn validate_and_apply_block(
+        block: &Block,
+        expected_height: u64,
+        expected_prev_hash: Hash256,
+        expected_bits: u32,
+        mtp: u64,
+        network: Network,
+        utxo_set: &mut UtxoSet,
+    ) -> Result<(), ChainError> {
+        if block.height != expected_height {
+            return Err(ChainError::InvalidHeight {
+                got: block.height,
+                expected: expected_height,
+            });
+        }
+        if block.header.prev_block_hash != expected_prev_hash {
+            return Err(ChainError::InvalidPrevHash(block.height));
+        }
+        if block.header.bits != expected_bits {
+            return Err(ChainError::InvalidBits {
+                height: block.height,
+                got: block.header.bits,
+                expected: expected_bits,
+            });
+        }
+        if block.height > 0 && block.header.timestamp <= mtp {
+            return Err(ChainError::TimestampBelowMtp {
+                height: block.height,
+                got: block.header.timestamp,
+                mtp,
+            });
+        }
+        let max_future = current_unix_timestamp().saturating_add(MAX_FUTURE_BLOCK_TIME_SECS);
+        if block.header.timestamp > max_future {
+            return Err(ChainError::TimestampTooFarFuture {
+                height: block.height,
+                got: block.header.timestamp,
+            });
+        }
+        if !block.header.has_valid_pow() {
+            return Err(ChainError::InvalidPow(block.height));
+        }
+        if block.weight() > MAX_BLOCK_WEIGHT {
+            return Err(ChainError::BlockTooHeavy(block.height));
+        }
+        if !block.has_valid_merkle_root() {
+            return Err(ChainError::InvalidMerkleRoot(block.height));
+        }
+        if !block.has_valid_witness_commitment() {
+            return Err(ChainError::InvalidWitnessCommitment(block.height));
+        }
+        if block.transactions.is_empty() {
+            return Err(ChainError::EmptyBlock(block.height));
+        }
+        if !block.transactions[0].is_coinbase() {
+            return Err(ChainError::MissingCoinbase(block.height));
+        }
+
+        let mut total_fees: u64 = 0;
+        for tx in &block.transactions[1..] {
+            if tx.is_coinbase() {
+                return Err(ChainError::ExtraCoinbase(block.height));
+            }
+            let fee = utxo_set.validate_transaction(tx, block.height, network)?;
+            total_fees = total_fees.saturating_add(fee);
+            utxo_set.apply_transaction(tx, block.height);
+        }
+
+        let coinbase = &block.transactions[0];
+        let coinbase_out: u64 = coinbase.outputs.iter().map(|o| o.value).sum();
+        let max_allowed =
+            block_subsidy(block.height, network.params().halving_interval).saturating_add(total_fees);
+        if coinbase_out > max_allowed {
+            return Err(ChainError::ExcessiveCoinbase {
+                height: block.height,
+                got: coinbase_out,
+                max: max_allowed,
+            });
+        }
+
+        utxo_set.apply_transaction(coinbase, block.height);
+        Ok(())
+    }
+}

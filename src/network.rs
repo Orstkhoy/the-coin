@@ -1,0 +1,371 @@
+//! Production-style TCP P2P networking for The Coin:
+//! - Network-specific magic framing (`COIN` / `TCON` / `RCON`)
+//! - `Version` / `VerAck` handshake, `Ping` / `Pong`
+//! - Headers-first sync (`GetHeaders` / `Headers`) + cumulative-chainwork fork adoption
+//! - Inventory gossip (`Inv` / `GetData`) + block & transaction relay
+//! - Peer misbehavior ban-scoring (banning peers at `BAN_THRESHOLD`)
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use crate::block::{Block, BlockHeader};
+use crate::blockchain::Blockchain;
+use crate::constants::{Network, BAN_THRESHOLD, PROTOCOL_VERSION};
+use crate::crypto::Hash256;
+use crate::difficulty::U256;
+use crate::storage::Storage;
+use crate::transaction::Transaction;
+
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvItem {
+    Block(Hash256),
+    Tx(Hash256),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum P2pMessage {
+    Version {
+        protocol_version: u32,
+        height: u64,
+        chainwork_hex: String,
+        listen_addr: Option<String>,
+    },
+    VerAck,
+    Ping(u64),
+    Pong(u64),
+    GetHeaders {
+        from_height: u64,
+    },
+    Headers(Vec<BlockHeader>),
+    GetBlocks,
+    Blocks(Vec<Block>),
+    Inv(Vec<InvItem>),
+    GetData(Vec<InvItem>),
+    NewBlock(Block),
+    NewTx(Transaction),
+    Ack(String),
+}
+
+pub fn send_message(stream: &mut TcpStream, msg: &P2pMessage, network: Network) -> io::Result<()> {
+    let magic = network.params().magic;
+    let payload = serde_json::to_vec(msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let len = payload.len() as u32;
+    stream.write_all(&magic)?;
+    stream.write_all(&len.to_le_bytes())?;
+    stream.write_all(&payload)?;
+    stream.flush()
+}
+
+pub fn read_message(stream: &mut TcpStream, network: Network) -> io::Result<P2pMessage> {
+    let expected_magic = network.params().magic;
+    let mut magic = [0u8; 4];
+    stream.read_exact(&mut magic)?;
+    if magic != expected_magic {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid network magic bytes",
+        ));
+    }
+    let mut len_bytes = [0u8; 4];
+    stream.read_exact(&mut len_bytes)?;
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    if len > MAX_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "message exceeds max size",
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload)?;
+    serde_json::from_slice(&payload)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Headers-first sync: query peer headers first to check cumulative PoW before downloading full blocks.
+pub fn sync_from_peer(peer_addr: &str, chain: &mut Blockchain) -> Result<bool, String> {
+    let net = chain.network;
+    let mut stream = TcpStream::connect(peer_addr)
+        .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    // Step 1: Request headers first to verify peer actually has more cumulative PoW.
+    send_message(&mut stream, &P2pMessage::GetHeaders { from_height: 0 }, net)
+        .map_err(|e| format!("failed to send GetHeaders: {e}"))?;
+
+    let peer_work = match read_message(&mut stream, net)
+        .map_err(|e| format!("failed to read Headers: {e}"))?
+    {
+        P2pMessage::Headers(headers) => {
+            headers
+                .iter()
+                .fold(U256::ZERO, |acc, h| acc.saturating_add(h.work()))
+        }
+        other => return Err(format!("unexpected response to GetHeaders: {other:?}")),
+    };
+
+    if peer_work <= chain.total_chainwork() {
+        return Ok(false);
+    }
+
+    // Step 2: Download full blocks over a fresh connection and verify/adopt via Nakamoto consensus.
+    let mut block_stream = TcpStream::connect(peer_addr)
+        .map_err(|e| format!("failed to reconnect to peer {peer_addr}: {e}"))?;
+    let _ = block_stream.set_read_timeout(Some(Duration::from_secs(15)));
+    send_message(&mut block_stream, &P2pMessage::GetBlocks, net)
+        .map_err(|e| format!("failed to send GetBlocks: {e}"))?;
+
+    match read_message(&mut block_stream, net)
+        .map_err(|e| format!("failed to read Blocks: {e}"))?
+    {
+        P2pMessage::Blocks(blocks) => {
+            chain
+                .replace_chain(blocks)
+                .map_err(|e| format!("peer chain rejected: {e}"))?;
+            Ok(true)
+        }
+        other => Err(format!("unexpected response to GetBlocks: {other:?}")),
+    }
+}
+
+pub fn broadcast_block(peer_addr: &str, block: &Block, network: Network) -> Result<String, String> {
+    let mut stream = TcpStream::connect(peer_addr)
+        .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    send_message(&mut stream, &P2pMessage::NewBlock(block.clone()), network)
+        .map_err(|e| format!("send failed: {e}"))?;
+    match read_message(&mut stream, network) {
+        Ok(P2pMessage::Ack(msg)) => Ok(msg),
+        Ok(other) => Ok(format!("{other:?}")),
+        Err(e) => Err(format!("no ack: {e}")),
+    }
+}
+
+pub fn broadcast_tx(
+    peer_addr: &str,
+    tx: &Transaction,
+    network: Network,
+) -> Result<String, String> {
+    let mut stream = TcpStream::connect(peer_addr)
+        .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    send_message(&mut stream, &P2pMessage::NewTx(tx.clone()), network)
+        .map_err(|e| format!("send failed: {e}"))?;
+    match read_message(&mut stream, network) {
+        Ok(P2pMessage::Ack(msg)) => Ok(msg),
+        Ok(other) => Ok(format!("{other:?}")),
+        Err(e) => Err(format!("no ack: {e}")),
+    }
+}
+
+/// Run a persistent TCP P2P node with headers-first sync, inventory gossip, and misbehavior ban-scoring.
+pub fn run_node(listen_addr: &str, peers: Vec<String>, storage: Storage) -> Result<(), String> {
+    let chain = storage
+        .load_chain()
+        .map_err(|e| format!("failed to load chain: {e}"))?;
+    let network = chain.network;
+    let state = Arc::new(Mutex::new(chain));
+    let ban_scores: Arc<Mutex<HashMap<String, u32>>> = Arc::new(Mutex::new(HashMap::new()));
+    let storage = Arc::new(storage);
+
+    for peer in &peers {
+        let mut guard = state.lock().unwrap();
+        match sync_from_peer(peer, &mut guard) {
+            Ok(true) => {
+                let _ = storage.save_chain(&guard);
+                println!(
+                    "[P2P] Synced heavier chain from {peer} (height={})",
+                    guard.height()
+                );
+            }
+            Ok(false) => println!("[P2P] Already up to date with {peer}"),
+            Err(e) => eprintln!("[P2P] Could not sync with {peer}: {e}"),
+        }
+    }
+
+    let listener = TcpListener::bind(listen_addr)
+        .map_err(|e| format!("failed to bind {listen_addr}: {e}"))?;
+    println!(
+        "[P2P] The Coin ({network:?}) node listening on {listen_addr} (height={}, peers={})",
+        state.lock().unwrap().height(),
+        peers.len()
+    );
+
+    for incoming in listener.incoming() {
+        let Ok(mut stream) = incoming else {
+            continue;
+        };
+        let peer_ip = stream
+            .peer_addr()
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| "unknown".into());
+
+        // Drop connections from banned peers immediately.
+        if *ban_scores.lock().unwrap().get(&peer_ip).unwrap_or(&0) >= BAN_THRESHOLD {
+            eprintln!("[P2P] Dropped connection from banned peer {peer_ip}");
+            continue;
+        }
+
+        let state = Arc::clone(&state);
+        let storage = Arc::clone(&storage);
+        let ban_scores = Arc::clone(&ban_scores);
+        let peer_list = peers.clone();
+        let listen_copy = listen_addr.to_string();
+
+        thread::spawn(move || {
+            let Ok(msg) = read_message(&mut stream, network) else {
+                return;
+            };
+
+            let record_misbehavior = |points: u32| {
+                let mut scores = ban_scores.lock().unwrap();
+                let entry = scores.entry(peer_ip.clone()).or_insert(0);
+                *entry = entry.saturating_add(points);
+                if *entry >= BAN_THRESHOLD {
+                    eprintln!("[P2P] Peer {peer_ip} BANNED (score={})", *entry);
+                }
+            };
+
+            match msg {
+                P2pMessage::Version { height, .. } => {
+                    let guard = state.lock().unwrap();
+                    let our_height = guard.height();
+                    let work_hex = guard.total_chainwork().to_hex();
+                    println!("[P2P] Version from {peer_ip} (peer_height={height}, ours={our_height})");
+                    let _ = send_message(
+                        &mut stream,
+                        &P2pMessage::Version {
+                            protocol_version: PROTOCOL_VERSION,
+                            height: our_height,
+                            chainwork_hex: work_hex,
+                            listen_addr: Some(listen_copy),
+                        },
+                        network,
+                    );
+                }
+                P2pMessage::VerAck => {}
+                P2pMessage::Ping(nonce) => {
+                    let _ = send_message(&mut stream, &P2pMessage::Pong(nonce), network);
+                }
+                P2pMessage::Pong(_) => {}
+                P2pMessage::GetHeaders { from_height } => {
+                    let headers: Vec<BlockHeader> = state
+                        .lock()
+                        .unwrap()
+                        .blocks
+                        .iter()
+                        .filter(|b| b.height >= from_height)
+                        .map(|b| b.header.clone())
+                        .collect();
+                    let _ = send_message(&mut stream, &P2pMessage::Headers(headers), network);
+                }
+                P2pMessage::Headers(_) => {}
+                P2pMessage::GetBlocks => {
+                    let blocks = state.lock().unwrap().blocks.clone();
+                    let _ = send_message(&mut stream, &P2pMessage::Blocks(blocks), network);
+                }
+                P2pMessage::Blocks(blocks) => {
+                    let mut guard = state.lock().unwrap();
+                    match guard.replace_chain(blocks) {
+                        Ok(true) => {
+                            let _ = storage.save_chain(&guard);
+                            println!("[P2P] Reorg/adopted heavier chain from {peer_ip} (height={})", guard.height());
+                            let _ = send_message(&mut stream, &P2pMessage::Ack("chain adopted".into()), network);
+                        }
+                        Ok(false) => {
+                            let _ = send_message(&mut stream, &P2pMessage::Ack("chain ignored".into()), network);
+                        }
+                        Err(e) => {
+                            record_misbehavior(50);
+                            let _ = send_message(&mut stream, &P2pMessage::Ack(format!("rejected: {e}")), network);
+                        }
+                    }
+                }
+                P2pMessage::Inv(items) => {
+                    let guard = state.lock().unwrap();
+                    let missing: Vec<InvItem> = items
+                        .into_iter()
+                        .filter(|item| match item {
+                            InvItem::Block(h) => !guard.blocks.iter().any(|b| &b.hash() == h),
+                            InvItem::Tx(id) => !guard.mempool.entries.contains_key(id),
+                        })
+                        .collect();
+                    let _ = send_message(&mut stream, &P2pMessage::GetData(missing), network);
+                }
+                P2pMessage::GetData(items) => {
+                    let guard = state.lock().unwrap();
+                    for item in items {
+                        match item {
+                            InvItem::Block(h) => {
+                                if let Some(b) = guard.blocks.iter().find(|b| b.hash() == h) {
+                                    let _ = send_message(&mut stream, &P2pMessage::NewBlock(b.clone()), network);
+                                }
+                            }
+                            InvItem::Tx(id) => {
+                                if let Some(e) = guard.mempool.entries.get(&id) {
+                                    let _ = send_message(&mut stream, &P2pMessage::NewTx(e.tx.clone()), network);
+                                }
+                            }
+                        }
+                    }
+                }
+                P2pMessage::NewBlock(block) => {
+                    let mut guard = state.lock().unwrap();
+                    let height = block.height;
+                    let hash = block.hash_hex();
+                    match guard.append_block(block.clone()) {
+                        Ok(()) => {
+                            let _ = storage.save_chain(&guard);
+                            println!("[P2P] Accepted block #{height} ({}...) from {peer_ip}", &hash[..12]);
+                            let _ = send_message(&mut stream, &P2pMessage::Ack("block accepted".into()), network);
+                            drop(guard);
+                            for peer in &peer_list {
+                                let _ = broadcast_block(peer, &block, network);
+                            }
+                        }
+                        Err(e) => {
+                            record_misbehavior(25);
+                            eprintln!("[P2P] Rejected block #{height} from {peer_ip}: {e}");
+                            let _ = send_message(&mut stream, &P2pMessage::Ack(format!("rejected: {e}")), network);
+                        }
+                    }
+                }
+                P2pMessage::NewTx(tx) => {
+                    let mut guard = state.lock().unwrap();
+                    let txid = tx.txid_hex();
+                    match guard.add_to_mempool(tx.clone()) {
+                        Ok((fee, replaced)) => {
+                            let _ = storage.save_chain(&guard);
+                            println!(
+                                "[P2P] Accepted tx {}... (fee={fee}, rbf_replaced={}) from {peer_ip}",
+                                &txid[..12],
+                                replaced.len()
+                            );
+                            let _ = send_message(&mut stream, &P2pMessage::Ack("tx accepted".into()), network);
+                            drop(guard);
+                            for peer in &peer_list {
+                                let _ = broadcast_tx(peer, &tx, network);
+                            }
+                        }
+                        Err(e) => {
+                            record_misbehavior(10);
+                            eprintln!("[P2P] Rejected tx from {peer_ip}: {e}");
+                            let _ = send_message(&mut stream, &P2pMessage::Ack(format!("rejected: {e}")), network);
+                        }
+                    }
+                }
+                P2pMessage::Ack(_) => {}
+            }
+        });
+    }
+
+    Ok(())
+}

@@ -1,0 +1,207 @@
+//! Wallet & HD WalletStore supporting Legacy P2PKH, Native SegWit P2WPKH, Taproot P2TR,
+//! BIP39 mnemonics, BIP32 derivation paths, and optional passphrase encryption.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use crate::constants::Network;
+use crate::crypto::{
+    encode_p2pkh, encode_p2tr, encode_p2wpkh, generate_private_key, hash160,
+    public_key_from_private, sign_ecdsa, sign_schnorr, xonly_pubkey_from_private, AddressType,
+    CryptoError, Hash160, Hash256,
+};
+use crate::hd_wallet::{generate_mnemonic, mnemonic_to_seed, ExtendedPrivateKey, HdError};
+use crate::script::Script;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Wallet {
+    pub label: Option<String>,
+    pub address: String,
+    pub address_type: AddressType,
+    pub network: Network,
+    /// Optional BIP32 derivation path if derived from the HD master seed (e.g. `m/84'/0'/0'/0/0`).
+    pub derivation_path: Option<String>,
+    /// Hex-encoded 32-byte secp256k1 private key.
+    pub private_key_hex: String,
+    /// Hex-encoded 33-byte compressed SEC1 public key.
+    pub public_key_hex: String,
+    /// Hex-encoded 32-byte BIP340 x-only public key (for Taproot).
+    pub xonly_pubkey_hex: String,
+}
+
+impl Wallet {
+    /// Construct a wallet from a raw 32-byte private key, address type, and network.
+    pub fn from_private_key(
+        privkey: [u8; 32],
+        label: Option<String>,
+        address_type: AddressType,
+        network: Network,
+        derivation_path: Option<String>,
+    ) -> Result<Self, CryptoError> {
+        let pubkey = public_key_from_private(&privkey)?;
+        let pkh = hash160(&pubkey);
+        let xonly = xonly_pubkey_from_private(&privkey)?;
+
+        let address = match address_type {
+            AddressType::Legacy => encode_p2pkh(&pkh, network),
+            AddressType::Segwit => encode_p2wpkh(&pkh, network)?,
+            AddressType::Taproot => encode_p2tr(&xonly, network)?,
+        };
+
+        Ok(Self {
+            label,
+            address,
+            address_type,
+            network,
+            derivation_path,
+            private_key_hex: hex::encode(privkey),
+            public_key_hex: hex::encode(pubkey),
+            xonly_pubkey_hex: hex::encode(xonly),
+        })
+    }
+
+    /// Generate a brand new random wallet.
+    pub fn generate(label: Option<String>, address_type: AddressType, network: Network) -> Self {
+        let privkey = generate_private_key();
+        Self::from_private_key(privkey, label, address_type, network, None)
+            .expect("generated key is valid")
+    }
+
+    pub fn private_key_bytes(&self) -> Result<[u8; 32], CryptoError> {
+        let raw =
+            hex::decode(&self.private_key_hex).map_err(|_| CryptoError::InvalidPrivateKey)?;
+        raw.try_into().map_err(|_| CryptoError::InvalidPrivateKey)
+    }
+
+    pub fn public_key_bytes(&self) -> Result<Vec<u8>, CryptoError> {
+        hex::decode(&self.public_key_hex).map_err(|_| CryptoError::InvalidPublicKey)
+    }
+
+    pub fn pubkey_hash(&self) -> Result<Hash160, CryptoError> {
+        Ok(hash160(&self.public_key_bytes()?))
+    }
+
+    pub fn xonly_pubkey_bytes(&self) -> Result<Hash256, CryptoError> {
+        let raw =
+            hex::decode(&self.xonly_pubkey_hex).map_err(|_| CryptoError::InvalidPublicKey)?;
+        raw.try_into().map_err(|_| CryptoError::InvalidPublicKey)
+    }
+
+    pub fn script_pubkey(&self) -> Result<Script, CryptoError> {
+        match self.address_type {
+            AddressType::Legacy => Ok(Script::p2pkh(self.pubkey_hash()?)),
+            AddressType::Segwit => Ok(Script::p2wpkh(self.pubkey_hash()?)),
+            AddressType::Taproot => Ok(Script::p2tr(self.xonly_pubkey_bytes()?)),
+        }
+    }
+
+    pub fn sign_ecdsa(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let privkey = self.private_key_bytes()?;
+        sign_ecdsa(&privkey, message)
+    }
+
+    pub fn sign_schnorr(&self, msg_hash: &Hash256) -> Result<Vec<u8>, CryptoError> {
+        let privkey = self.private_key_bytes()?;
+        sign_schnorr(&privkey, msg_hash)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WalletStore {
+    /// Optional BIP39 master mnemonic phrase for HD key derivation.
+    pub hd_mnemonic: Option<String>,
+    /// Next BIP32 address index to derive.
+    pub next_hd_index: u32,
+    /// Map of Address -> Wallet.
+    pub wallets: BTreeMap<String, Wallet>,
+}
+
+impl WalletStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Initialize (or restore) the HD wallet master seed from a 12/24-word BIP39 mnemonic.
+    pub fn init_hd_seed(&mut self, mnemonic: Option<String>, word_count: usize) -> Result<String, HdError> {
+        let phrase = match mnemonic {
+            Some(p) => {
+                // Validate phrase via mnemonic_to_seed.
+                let _ = mnemonic_to_seed(&p, "")?;
+                p
+            }
+            None => generate_mnemonic(word_count)?,
+        };
+        self.hd_mnemonic = Some(phrase.clone());
+        Ok(phrase)
+    }
+
+    /// Derive the next HD wallet from the BIP39 master seed using BIP44/84/86 standard paths.
+    pub fn derive_next_hd_wallet(
+        &mut self,
+        label: Option<String>,
+        address_type: AddressType,
+        network: Network,
+    ) -> Result<Wallet, HdError> {
+        let phrase = self
+            .hd_mnemonic
+            .as_deref()
+            .ok_or_else(|| HdError::Mnemonic("no HD mnemonic initialized — run `wallet init-hd` first".into()))?;
+        let seed = mnemonic_to_seed(phrase, "")?;
+        let master = ExtendedPrivateKey::from_seed(&seed)?;
+
+        let purpose = match address_type {
+            AddressType::Legacy => 44,
+            AddressType::Segwit => 84,
+            AddressType::Taproot => 86,
+        };
+        let coin_type = match network {
+            Network::Mainnet => 0,
+            Network::Testnet | Network::Regtest => 1,
+        };
+        let index = self.next_hd_index;
+        let path = format!("m/{purpose}'/{coin_type}'/0'/0/{index}");
+        let child = master.derive_path(&path)?;
+
+        let wallet = Wallet::from_private_key(
+            child.key,
+            label,
+            address_type,
+            network,
+            Some(path),
+        )?;
+        self.next_hd_index += 1;
+        self.wallets.insert(wallet.address.clone(), wallet.clone());
+        Ok(wallet)
+    }
+
+    /// Create a new wallet (derives from HD seed if initialized, otherwise generates a random key).
+    pub fn create_wallet(
+        &mut self,
+        label: Option<String>,
+        address_type: AddressType,
+        network: Network,
+    ) -> Wallet {
+        if self.hd_mnemonic.is_some() {
+            if let Ok(w) = self.derive_next_hd_wallet(label.clone(), address_type, network) {
+                return w;
+            }
+        }
+        let wallet = Wallet::generate(label, address_type, network);
+        self.wallets.insert(wallet.address.clone(), wallet.clone());
+        wallet
+    }
+
+    pub fn get(&self, address: &str) -> Option<&Wallet> {
+        self.wallets.get(address)
+    }
+
+    /// Look up a wallet by either its exact address or its human-friendly label.
+    pub fn resolve(&self, address_or_label: &str) -> Option<&Wallet> {
+        if let Some(w) = self.wallets.get(address_or_label) {
+            return Some(w);
+        }
+        self.wallets
+            .values()
+            .find(|w| w.label.as_deref() == Some(address_or_label))
+    }
+}
