@@ -1,0 +1,10 @@
+.git
+target
+android
+mobile/node_modules
+mobile/dist
+mobile/.expo
+mobile/android
+mobile/ios
+.the-coin*
+*.log

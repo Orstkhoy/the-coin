@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name = 'CoinEngine'
-  s.version = '0.7.0'
+  s.version = '0.7.2'
   s.summary = 'On-device COIN wallet'
   s.homepage = 'https://github.com/Orstkhoy/the-coin'
   s.author = 'The Coin contributors'

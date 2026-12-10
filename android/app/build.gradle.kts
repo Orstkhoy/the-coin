@@ -11,8 +11,8 @@ android {
     applicationId = "com.thecoin.wallet"
     minSdk = 26
     targetSdk = 36
-    versionCode = 71
-    versionName = "0.7.1"
+    versionCode = 72
+    versionName = "0.7.2"
   }
 
   buildTypes {

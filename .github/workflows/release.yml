@@ -34,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test
+      - run: cargo test --workspace
       - run: cargo build --release --bins
       - name: Package binaries
         shell: bash
@@ -74,3 +74,48 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: the-coin-android.apk
+
+  mobile-wallet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: taiki-e/install-action@cargo-ndk
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Mobile Dependencies, Typecheck & Bundle
+        working-directory: mobile
+        run: |
+          npm ci
+          npm run typecheck
+          npm run bundle
+      - name: Run Rust Mobile Core Tests
+        run: cargo test --locked --manifest-path mobile/core/Cargo.toml
+      - name: Install Android SDK 36 & NDK 27
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" > /dev/null
+      - name: Prebuild & Assemble LedgerHQ Mobile Android APK
+        working-directory: mobile
+        run: |
+          npx expo prebuild --platform android --no-install
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+      - name: Package LedgerHQ Mobile Android APK
+        run: |
+          APK=$(ls mobile/android/app/build/outputs/apk/release/*.apk | head -n 1)
+          cp "$APK" the-coin-mobile-ledger-android-unsigned.apk
+      - name: Publish LedgerHQ Mobile Android APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: the-coin-mobile-ledger-android-unsigned.apk

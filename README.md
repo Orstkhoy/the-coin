@@ -1,6 +1,6 @@
-# The Coin (`COIN`) v0.7.1
+# The Coin (`COIN`) v0.7.2
 
-A full-featured, ultra-scarce, fair-launch Bitcoin-architecture Layer-1 cryptocurrency built from scratch in Rust — with a **native Kotlin + Jetpack Compose Android App**, standalone **Desktop Miner & Wallet (`the-coin-miner`)**, **The Coin Studio (`the-coin-wallet`)**, and **Core Full Node & Zero-Knowledge Block Explorer (`the-coin`)**.
+A full-featured, ultra-scarce, fair-launch Bitcoin-architecture Layer-1 cryptocurrency built from scratch in Rust — with a **non-custodial iOS & Android LedgerHQ Mobile Wallet (`mobile/`)**, a **native Kotlin + Jetpack Compose Android Miner & Wallet App (`android/`)**, standalone **Desktop Miner & Wallet (`the-coin-miner`)**, **The Coin Studio (`the-coin-wallet`)**, and **Core Full Node & Zero-Knowledge Block Explorer (`the-coin`)**.
 
 - **Live Public Mainnet v2 Explorer:** https://the-coin-mainnet-production.up.railway.app
 - **Public Mainnet v2 P2P Seed Node:** `iriguchi.proxy.rlwy.net:57364` (Protocol `70017`, Magic `CON2`)
@@ -27,7 +27,13 @@ A full-featured, ultra-scarce, fair-launch Bitcoin-architecture Layer-1 cryptocu
 
 ## Applications Included in This Repository
 
-### 1. Native Android App (`android/` -> `the-coin-android.apk`)
+### 1. LedgerHQ Mobile Wallet — iOS & Android (`mobile/` -> `the-coin-mobile-ledger-android-unsigned.apk`)
+A 100% non-custodial **Expo / React Native + Native Rust FFI (`mobile/core`, `coin-mobile`)** wallet for iOS and Android sharing the core Rust consensus & LedgerHQ stack directly (with Liner OLED Dark & Apple Light themes):
+- **Shared Native Rust Core (`mobile/core/`)**: Reuses `the-coin`'s BIP-388 WalletPolicy, BIP-174 PSBTv0 / BIP-370 PSBTv2, BIP-143 SegWit / BIP-341 Taproot / Legacy signing & chain verification, Ledger `CoinSelect` (BnB) / `DeepFirst` / `Merge` UTXO picker, and SPV Merkle inclusion proof verifier over JNI (Android) and C FFI XCFramework (iOS).
+- **Hardware & Air-Gapped Signing**: Pairs over Bluetooth BLE (`@ledgerhq/react-native-hw-transport-ble`) with Ledger Nano X / Stax / Flex using `ledger_bitcoin_client` + `paranoid_client` address checks, supports M-of-N `sortedmulti` multisig combine, and encodes/scans multi-part **BBQr** QR codes for air-gapped PSBTs.
+- **OS-Level Security**: Stores secrets only in iOS Keychain / Android Keystore (`AES_GCM`, device-only, biometric + passcode unlock), prevents screenshots/app-switcher previews, auto-locks on background, and never sends private keys over the network.
+
+### 2. Native Android Miner & Wallet App (`android/` -> `the-coin-android.apk`)
 A 100% native **Kotlin + Jetpack Compose Material 3** Android application (not a WebView wrapper) with Liner OLED Dark & Apple Light themes:
 - **On-Device Non-Custodial Wallet**: Full BIP-39 12/24-word mnemonic generation & checksum validation, BIP-32/BIP-84 (`coin1q...`) & BIP-44 (`C...`) HD key derivation, raw private key import with auto-format detection, and **AES-256-GCM + PBKDF2-HMAC-SHA256 (100k rounds)** encrypted local vault with Lock/Unlock.
 - **Native Multi-Threaded SHA-256d CPU Miner**: Connects over TCP (`CON2`) to `iriguchi.proxy.rlwy.net:57364`, auto-switches stale block templates, displays a real-time **500ms hashrate sparkline**, **24-Hour Global Emission Ceiling** meter (`1× NORMAL` vs `10× THROTTLE`), configurable thread slider (Eco / Balanced / Full), and broadcasts mined blocks directly to Mainnet.
@@ -35,18 +41,18 @@ A 100% native **Kotlin + Jetpack Compose Material 3** Android application (not a
 - **Native On-Device Transaction Signing**: Builds & signs BIP-143 SegWit (`P2WPKH`) and Legacy (`P2PKH`) transactions locally with sat/vB fee speeds (Economy / Standard / Priority), **Send Max (Sweep)**, `OP_RETURN` memos (up to 80 bytes), BIP-125 RBF, dry-run Fee Preview, and live Mainnet broadcast.
 - **Built-in Block Explorer**: Live Mainnet telemetry, recent blocks feed, and universal search by block height/hash, TXID, or COIN address.
 
-### 2. The Coin Miner & Wallet Desktop App (`src/bin/the-coin-miner/`)
+### 3. The Coin Miner & Wallet Desktop App (`src/bin/the-coin-miner/`)
 Standalone double-clickable desktop Wallet & zero-allocation **SHA-256d midstate** CPU Miner for Windows, macOS, and Linux:
 - Shared desktop window launcher (`src/desktop.rs`) with Liner OLED Dark + Apple Light theme toggle and per-session 256-bit Bearer authentication.
 - **Vault Security & Login**: ChaCha20-Poly1305 + PBKDF2 vault encryption with Confirm Passphrase, instant in-memory unlocked wallet caching, `Lock Vault`, and **BIP39 HD auto-discovery** (scans BIP84/BIP86/BIP44 addresses on-chain & mempool when logging in with an existing seed).
 - **Balance & Activity Engine (`src/balance.rs`)**: Separates Available, Confirmed, Maturing Rewards (with exact block countdown), Pending In/Out, Projected, and available vs. pending UTXO counts, plus a dedicated **Activity** tab.
 - **Upgraded Send & Mempool Sync**: Live dry-run **Preview Fee & Size** (`POST /api/send/preview`), dynamic sat/vB fee speeds, **Send Max (Sweep)** with 546-unit dust folding, and automatic `GetMempool` + chunked `GetBlocksRange` P2P syncing.
 
-### 3. The Coin Studio (`src/bin/the-coin-wallet.rs`)
+### 4. The Coin Studio (`src/bin/the-coin-wallet.rs`)
 Advanced desktop & CLI wallet powered by `ledger_bitcoin_client`:
 - Full **LedgerHQ APDU** protocol & hardware wallet support (`--features hardware-hid`), **BIP-388** Wallet Policies, **BIP-174 PSBTv0** & **BIP-370 PSBTv2** creation/signing/combining/finalizing, watch-only xpub accounts, WIF import/export, multisig co-signing, and built-in CPU miner + `Lock Vault`.
 
-### 4. Core Full Node, P2P Seed & Public Explorer (`src/main.rs`, `src/explorer.rs`)
+### 5. Core Full Node, P2P Seed & Public Explorer (`src/main.rs`, `src/explorer.rs`)
 - **ACID Storage (`src/storage.rs`)**: Embedded `redb` B-tree database (`chain.redb`) with a process-wide shared `Arc<redb::Database>` MVCC handle for concurrent P2P + Explorer access and automatic v2 canonical genesis reset (`load_or_reset_canonical_chain`).
 - **Scalable P2P Networking (`src/network.rs`)**: Lightweight `GetTip`/`Tip`, 500-block incremental `GetBlocksRange` sync (with legacy fallback), `GetMempool`/`Mempool` transaction relay into miner templates, CGNAT/proxy-safe rate limiting (`100.64.0.0/10`), and auto-expiring peer bans.
 - **Zero-Server-Knowledge Explorer (`src/explorer.rs`)**: Read-only public portal with `POST /api/tx` signed broadcast, per-IP `X-Forwarded-For` rate limiting, strict CSP headers, upgraded `/api/balance/{addr}` & `/api/address/{addr}/txs` endpoints, and 100% client-side offline wallet generation.
@@ -57,7 +63,8 @@ Advanced desktop & CLI wallet powered by `ledger_bitcoin_client`:
 
 ### Download Prebuilt Releases (Recommended)
 Grab the latest binaries from **[GitHub Releases](https://github.com/Orstkhoy/the-coin/releases/latest)**:
-- **Android**: Download and install `the-coin-android.apk` (Android 8.0 / API 26+).
+- **Android (Native Miner & Wallet)**: Download and sideload `the-coin-android.apk` (Android 8.0 / API 26+).
+- **Android (LedgerHQ Mobile Wallet)**: Download `the-coin-mobile-ledger-android-unsigned.apk` (Android 11 / API 30+, sign with your keystore via `apksigner` before installing) or build locally via `mobile/`.
 - **Windows**: Double-click `the-coin-miner-windows-x86_64.exe` (or `the-coin-wallet-windows-x86_64.exe` for The Coin Studio).
 - **macOS (Apple Silicon)**: Run `./the-coin-miner-macos-arm64`.
 - **Linux (x86_64)**: Run `./the-coin-miner-linux-x86_64`.
@@ -80,6 +87,17 @@ cargo build --release --bins
 ./target/release/the-coin --network mainnet serve
 ```
 
+### Build the LedgerHQ Mobile Wallet from Source (iOS & Android, `mobile/`)
+Requires **Node 22**, **Rust**, `cargo-ndk` (Android), and Xcode (iOS):
+```bash
+cd mobile
+npm ci
+npm run test       # Rust FFI core tests (BIP39/32/84/86, PSBTv0/v2, sortedmulti, Ledger APDU, SPV)
+npm run typecheck  # TypeScript strict check
+npm run android    # Build & run on Android device/emulator
+npm run ios        # Build CoinCore.xcframework & run on iOS (macOS + Xcode)
+```
+
 ### Build the Native Android App from Source (Kotlin / Gradle)
 Requires **JDK 17** and **Android SDK 36**:
 ```bash
@@ -96,6 +114,7 @@ cd android
 
 ## Release History
 
+- **`v0.7.2`** — Added the non-custodial **iOS & Android LedgerHQ Mobile Wallet (`mobile/`)** backed by a native Rust FFI/JNI core (`mobile/core`), Ledger BLE hardware signing (`@ledgerhq/react-native-hw-transport-ble`), BIP-388 Wallet Policies, PSBTv0/v2 workbench, BBQr air-gapped QR transfers, SPV Merkle proof verification, and OS Keychain/Keystore biometric security; added workspace CI & Android mobile APK packaging + `.dockerignore`.
 - **`v0.7.1`** — Added the native **Kotlin + Jetpack Compose Material 3 Android App** (`android/`, `the-coin-android.apk`) with on-device BIP39/BIP32/BIP143 SegWit & Legacy wallet, AES-256-GCM encrypted vault, native TCP `CON2` multi-threaded SHA-256d CPU miner, QR receive, Balance Breakdown, Activity, Send Max sweep, and Mainnet Explorer; updated CI & `README.md`.
 - **`v0.7.0`** — **Mainnet v2 Hard Genesis Reset** (`magic = CON2`, everyone starts at `0.00000000 COIN`): lowered block subsidy to `0.10000000 COIN` (`42,000 COIN` max supply), raised starting PoW to `0x1d01ffff`, shortened retarget interval to `12` blocks, implemented consensus-enforced **dynamic 24h global emission ceiling (`15 -> 1 COIN/24h`) + 10× difficulty throttle**, live 24h emission meter in Miner UI/API, and automatic legacy chain reset.
 - **`v0.6.1`** — Fixed login/vault unlock performance (in-memory unlocked wallet cache) & UX (confirm passphrase, `Lock Vault`, inline errors, Enter-to-unlock, BIP39 HD address auto-discovery); added `GetMempool`/`Mempool` relay so miners confirm user transactions, scalable 500-block `GetBlocksRange` + `GetTip` P2P sync, unified `balance.rs` breakdown & Activity engine, Send Max sweep + dry-run Fee Preview, and fixed Light theme contrast.
