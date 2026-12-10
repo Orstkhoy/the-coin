@@ -1,4 +1,4 @@
-# The Coin (`COIN`) v0.7.2
+# The Coin (`COIN`) v0.7.3
 
 A full-featured, ultra-scarce, fair-launch Bitcoin-architecture Layer-1 cryptocurrency built from scratch in Rust — with a **non-custodial iOS & Android LedgerHQ Mobile Wallet (`mobile/`)**, a **native Kotlin + Jetpack Compose Android Miner & Wallet App (`android/`)**, standalone **Desktop Miner & Wallet (`the-coin-miner`)**, **The Coin Studio (`the-coin-wallet`)**, and **Core Full Node & Zero-Knowledge Block Explorer (`the-coin`)**.
 
@@ -114,6 +114,7 @@ cd android
 
 ## Release History
 
+- **`v0.7.3`** — Fixed the `mobile-wallet` GitHub Actions release job (`cargo-ndk` + Android SDK/NDK/CMake installation) so `the-coin-mobile-ledger-android-unsigned.apk` builds and publishes cleanly alongside all desktop and Kotlin Android binaries.
 - **`v0.7.2`** — Added the non-custodial **iOS & Android LedgerHQ Mobile Wallet (`mobile/`)** backed by a native Rust FFI/JNI core (`mobile/core`), Ledger BLE hardware signing (`@ledgerhq/react-native-hw-transport-ble`), BIP-388 Wallet Policies, PSBTv0/v2 workbench, BBQr air-gapped QR transfers, SPV Merkle proof verification, and OS Keychain/Keystore biometric security; added workspace CI & Android mobile APK packaging + `.dockerignore`.
 - **`v0.7.1`** — Added the native **Kotlin + Jetpack Compose Material 3 Android App** (`android/`, `the-coin-android.apk`) with on-device BIP39/BIP32/BIP143 SegWit & Legacy wallet, AES-256-GCM encrypted vault, native TCP `CON2` multi-threaded SHA-256d CPU miner, QR receive, Balance Breakdown, Activity, Send Max sweep, and Mainnet Explorer; updated CI & `README.md`.
 - **`v0.7.0`** — **Mainnet v2 Hard Genesis Reset** (`magic = CON2`, everyone starts at `0.00000000 COIN`): lowered block subsidy to `0.10000000 COIN` (`42,000 COIN` max supply), raised starting PoW to `0x1d01ffff`, shortened retarget interval to `12` blocks, implemented consensus-enforced **dynamic 24h global emission ceiling (`15 -> 1 COIN/24h`) + 10× difficulty throttle**, live 24h emission meter in Miner UI/API, and automatic legacy chain reset.

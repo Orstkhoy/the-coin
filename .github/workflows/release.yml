@@ -87,7 +87,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
-      - uses: taiki-e/install-action@cargo-ndk
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -100,9 +101,9 @@ jobs:
           npm run bundle
       - name: Run Rust Mobile Core Tests
         run: cargo test --locked --manifest-path mobile/core/Cargo.toml
-      - name: Install Android SDK 36 & NDK 27
+      - name: Install Android SDK 36, CMake & NDK 27
         run: |
-          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" > /dev/null
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1" "ndk;27.1.12297006" > /dev/null
       - name: Prebuild & Assemble LedgerHQ Mobile Android APK
         working-directory: mobile
         run: |

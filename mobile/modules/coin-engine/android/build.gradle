@@ -4,14 +4,14 @@ plugins {
 }
 
 group = 'org.thecoin.engine'
-version = '0.7.2'
+version = '0.7.3'
 
 android {
   namespace 'org.thecoin.engine'
   sourceSets.main.jniLibs.srcDir(layout.buildDirectory.dir('rustJni'))
   defaultConfig {
-    versionCode 2
-    versionName '0.7.2'
+    versionCode 3
+    versionName '0.7.3'
     consumerProguardFiles 'consumer-rules.pro'
   }
 }
