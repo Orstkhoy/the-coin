@@ -1,0 +1,67 @@
+name: Bug Report
+description: Report a bug in the Core Node, Explorer, Desktop Miner, Studio Wallet, Android App, or Mobile Wallet
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        **Security notice:** If you found a consensus, cryptography, wallet-vault, or P2P security vulnerability,
+        please report it privately per `SECURITY.md` instead of opening a public issue. Never paste seed phrases or private keys.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Core Full Node / Consensus (the-coin)
+        - Block Explorer / RPC
+        - Desktop Miner & Wallet (the-coin-miner)
+        - The Coin Studio (the-coin-wallet)
+        - Native Android App (android/)
+        - Cross-Platform Mobile Wallet (mobile/)
+        - Documentation / CI
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version / Commit
+      placeholder: "e.g. v0.7.3"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS / Device
+      placeholder: "e.g. Windows 11 x64, Android 15 (Pixel 8), Ubuntu 24.04"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Launch ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Screenshots
+      description: Paste any non-sensitive error output (remove keys/passwords/mnemonics first).
+      render: shell

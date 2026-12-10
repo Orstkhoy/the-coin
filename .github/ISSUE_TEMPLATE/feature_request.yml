@@ -1,0 +1,42 @@
+name: Feature Request / Protocol Proposal
+description: Suggest an improvement, new wallet feature, or protocol change
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Target Component
+      options:
+        - Core Node / Consensus
+        - Block Explorer / API
+        - Desktop Miner & Wallet
+        - The Coin Studio
+        - Native Android App
+        - Cross-Platform Mobile Wallet
+        - Documentation / Tooling
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What problem does this solve or what capability does it unlock?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the design, UX, or technical behavior you have in mind.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: consensus
+    attributes:
+      label: Consensus Impact
+      options:
+        - label: This proposal modifies consensus rules (requires Mainnet coordination / hard-fork review)
