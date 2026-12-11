@@ -256,6 +256,25 @@ impl Storage {
         Ok((fresh, true))
     }
 
+    /// One MVCC snapshot per public header page. Skip transaction bodies during decoding.
+    pub(crate) fn header_page(&self, start: u64, count: usize) -> Result<Vec<String>, StorageError> {
+        #[derive(Deserialize)]
+        struct StoredHeader { header: crate::block::BlockHeader }
+        if !self.db_path().exists() {
+            if self.legacy_chain_path().exists() { self.migrate_legacy_json()?; }
+            else { return Err(StorageError::NotInitialized(self.data_dir.display().to_string())); }
+        }
+        let db = self.open_db()?;
+        let read = db.begin_read().map_err(|e| StorageError::Db(e.to_string()))?;
+        let blocks = read.open_table(BLOCKS_TABLE).map_err(|e| StorageError::Db(e.to_string()))?;
+        blocks.range(start..).map_err(|e| StorageError::Db(e.to_string()))?.take(count)
+            .map(|entry| {
+                let (_, bytes) = entry.map_err(|e| StorageError::Db(e.to_string()))?;
+                let row: StoredHeader = serde_json::from_slice(bytes.value())?;
+                Ok(hex::encode(row.header.serialize_bytes()))
+            }).collect()
+    }
+
     /// Load and verify the blockchain from `chain.redb` (automatically migrating legacy `chain.json` if present).
     pub fn load_chain(&self) -> Result<Blockchain, StorageError> {
         if !self.db_path().exists() && self.legacy_chain_path().exists() {

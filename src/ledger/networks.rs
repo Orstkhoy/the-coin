@@ -11,8 +11,6 @@
 use bitcoin::{
     bip32::{ChildNumber, DerivationPath, Xpriv, Xpub},
     hashes::{hash160, Hash},
-    opcodes::all::{OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160},
-    script::PushBytesBuf,
     Network as BtcNetwork, ScriptBuf,
 };
 use serde::{Deserialize, Serialize};
@@ -20,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::constants::Network;
 use crate::crypto::{
-    decode_address, encode_p2pkh, encode_p2sh, encode_p2tr, encode_p2wpkh, DecodedAddress, Hash160,
+    encode_p2pkh, encode_p2sh, encode_p2tr, encode_p2wpkh, Hash160,
     Hash256,
 };
 
@@ -99,46 +97,7 @@ pub fn address_from_bitcoin_script(
 /// Convert any valid The Coin address (`C...`, `P...`, `coin1q...`, `coin1p...`, or P2WSH `coin1q...`)
 /// into a standard `bitcoin::ScriptBuf`.
 pub fn bitcoin_script_from_address(address: &str, network: Network) -> Result<ScriptBuf, String> {
-    // Handle P2WSH (witness v0 32-byte program) in addition to P2PKH/P2SH/P2WPKH/P2TR.
-    let params = network.params();
-    let prefix = format!("{}1", params.bech32_hrp);
-    if address.to_ascii_lowercase().starts_with(&prefix) {
-        if let Ok((hrp, ver, prog)) = bech32::segwit::decode(address) {
-            if hrp.as_str() == params.bech32_hrp && ver.to_u8() == 0 && prog.len() == 32 {
-                let push = PushBytesBuf::try_from(prog).map_err(|e| e.to_string())?;
-                return Ok(ScriptBuf::builder().push_int(0).push_slice(push).into_script());
-            }
-        }
-    }
-
-    match decode_address(address, network).map_err(|e| e.to_string())? {
-        DecodedAddress::P2pkh(h) => {
-            let push = PushBytesBuf::try_from(h.to_vec()).map_err(|e| e.to_string())?;
-            Ok(ScriptBuf::builder()
-                .push_opcode(OP_DUP)
-                .push_opcode(OP_HASH160)
-                .push_slice(push)
-                .push_opcode(OP_EQUALVERIFY)
-                .push_opcode(OP_CHECKSIG)
-                .into_script())
-        }
-        DecodedAddress::P2sh(h) => {
-            let push = PushBytesBuf::try_from(h.to_vec()).map_err(|e| e.to_string())?;
-            Ok(ScriptBuf::builder()
-                .push_opcode(OP_HASH160)
-                .push_slice(push)
-                .push_opcode(OP_EQUAL)
-                .into_script())
-        }
-        DecodedAddress::P2wpkh(h) => {
-            let push = PushBytesBuf::try_from(h.to_vec()).map_err(|e| e.to_string())?;
-            Ok(ScriptBuf::builder().push_int(0).push_slice(push).into_script())
-        }
-        DecodedAddress::P2tr(pk) => {
-            let push = PushBytesBuf::try_from(pk.to_vec()).map_err(|e| e.to_string())?;
-            Ok(ScriptBuf::builder().push_int(1).push_slice(push).into_script())
-        }
-    }
+    crate::script::Script::from_address(address, network).map(|s| s.to_bitcoin_script()).map_err(|e| e.to_string())
 }
 
 /// Convert a `bitcoin::Address<NetworkUnchecked>` (for example, returned by `ledger_bitcoin_client`)

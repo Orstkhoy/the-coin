@@ -2,6 +2,7 @@
 mod accounts;
 mod hardware;
 mod spend;
+mod proof;
 
 use bitcoin::hashes::Hash;
 use serde::de::DeserializeOwned;
@@ -35,22 +36,6 @@ fn account(v: &Value) -> Result<WalletAccount> {
     }
     Ok(a)
 }
-fn verify_proof(v: &Value) -> Result<Value> {
-    let txid = hash(string(v,"txid")?)?;
-    let b = &v["block"];
-    let hex_u32 = |k| u32::from_str_radix(string(b,k)?.trim_start_matches("0x"),16).map_err(|_|"Invalid header field".to_string());
-    let header = BlockHeader { version: hex_u32("version")?, bits: hex_u32("bits")?, prev_block_hash:hash(string(b,"prev_hash")?)?,
-        merkle_root: hash(string(b,"merkle_root")?)?, nonce: arg(b,"nonce")?, timestamp:arg(b,"timestamp")? };
-    let p=&v["proof"];
-    let mut steps=Vec::new();
-    for step in p["steps"].as_array().ok_or("Missing proof steps")? {
-        let is_left=match string(step,"side")? { "LEFT"=>true, "RIGHT"=>false, _=>return Err("Invalid proof direction".into()) };
-        steps.push(MerkleProofStep{is_left,sibling_hash:hash(string(step,"hash")?)?});
-    }
-    let proof=MerkleProof{ txid,block_hash:hash(string(v,"blockHash")?)?,merkle_root:hash(string(p,"merkle_root")?)?,steps };
-    Ok(json!(header.hash()==proof.block_hash && header.hash_hex()==string(b,"hash")? && header.has_valid_pow()
-        && header.merkle_root==proof.merkle_root && verify_merkle_proof(&proof)))
-}
 pub fn dispatch(v: &Value) -> Result<Value> {
     match string(v,"op")? {
         "mnemonic" => Ok(json!(the_coin::hd_wallet::generate_mnemonic(arg(v,"words")?).map_err(|e|e.to_string())?)),
@@ -76,7 +61,7 @@ pub fn dispatch(v: &Value) -> Result<Value> {
             let tx=the_coin::transaction::Transaction::from_bitcoin_hex(string(v,"hex")?).map_err(|e|e.to_string())?;
             Ok(json!({"txid":tx.txid_hex(),"spent":tx.inputs.iter().map(|i|format!("{}:{}",hex::encode(i.prev_txid),i.prev_vout)).collect::<Vec<_>>()}))
         }
-        "proof" => verify_proof(v),
+        "proof" | "proofStart" | "proofPage" | "proofCancel" => proof::run(v),
         "build"|"inspect"|"sign"|"combine"|"finalize"|"bump" => spend::run(v),
         "ledgerStart"|"ledgerStep"|"ledgerCancel" => hardware::run(v),
         _=>Err("Unknown wallet operation".into()),

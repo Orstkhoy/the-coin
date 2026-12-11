@@ -1148,6 +1148,7 @@ pub fn create_psbt_for_account(
     op_return_memo: Option<Vec<u8>>,
     strategy: PickingStrategy,
 ) -> Result<(BitcoinPsbt, u64), String> {
+    if amount_units < crate::utxo::DUST_LIMIT_UNITS { return Err("Wallet payment is below dust".into()); }
     let spendable_utxos: Vec<&DiscoveredUtxo> =
         account.utxo_cache.iter().filter(|u| u.spendable).collect();
     if spendable_utxos.is_empty() {
@@ -1187,14 +1188,13 @@ pub fn create_psbt_for_account(
                                     }
                                 }
                                 Descriptor::Sh(sh) => {
-                                    if let Ok(rs) = at_idx.explicit_script() {
-                                        redeem_script = Some(rs);
-                                    }
-                                    if let miniscript::descriptor::ShInner::Wsh(wsh) = sh.as_inner()
-                                    {
-                                        if let Ok(ws) = Descriptor::Wsh(wsh.clone()).explicit_script() {
-                                            witness_script = Some(ws);
+                                    match sh.as_inner() {
+                                        miniscript::descriptor::ShInner::Wsh(wsh) => {
+                                            let script = wsh.inner_script();
+                                            redeem_script = Some(script.to_p2wsh());
+                                            witness_script = Some(script);
                                         }
+                                        _ => redeem_script = Some(sh.inner_script()),
                                     }
                                 }
                                 _ => {}

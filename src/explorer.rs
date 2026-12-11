@@ -242,6 +242,23 @@ fn handle_request(
         "/" | "/index.html" => {
             send_http(stream, "200 OK", "text/html; charset=utf-8", EXPLORER_HTML);
         }
+        "/api/headers" => {
+            let query = raw_path.split_once('?').map_or("", |(_, query)| query);
+            let mut start = 0usize;
+            let mut count = 512usize;
+            for field in query.split('&').filter(|f| !f.is_empty()) {
+                let parsed = field.split_once('=').and_then(|(k, v)| Some((k, v.parse::<usize>().ok()?)));
+                match parsed {
+                    Some(("from", n)) => start = n,
+                    Some(("count", n @ 1..=512)) => count = n,
+                    _ => { send_json(stream, "400 Bad Request", &json!({"error":"invalid header range"})); return; }
+                }
+            }
+            match storage.header_page(start as u64, count) {
+                Ok(headers) => send_json(stream, "200 OK", &json!({"from": start, "headers": headers})),
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({"error":e.to_string()})),
+            }
+        }
         "/api/status" => match storage.load_chain() {
             Ok(chain) => send_json(stream, "200 OK", &build_status(&chain)),
             Err(e) => send_json(
@@ -592,6 +609,8 @@ fn tx_summary_json(tx: &Transaction, network: Network) -> Value {
         .map(|(vout, o)| {
             let script_type = if o.script_pubkey.is_p2tr().is_some() {
                 "Taproot (P2TR)"
+            } else if o.script_pubkey.is_p2wsh().is_some() {
+                "SegWit v0 (P2WSH)"
             } else if o.script_pubkey.is_p2wpkh().is_some() {
                 "SegWit v0 (P2WPKH)"
             } else if o.script_pubkey.is_p2pkh().is_some() {
@@ -699,6 +718,7 @@ fn address_detail_json(chain: &Blockchain, addr: &str) -> Result<Value, String> 
     let addr_type = match decoded {
         DecodedAddress::P2pkh(_) => "Legacy P2PKH (Base58Check)",
         DecodedAddress::P2sh(_) => "P2SH Script Hash (Base58Check)",
+        DecodedAddress::P2wsh(_) => "Native SegWit v0 P2WSH (Bech32)",
         DecodedAddress::P2wpkh(_) => "Native SegWit v0 P2WPKH (Bech32)",
         DecodedAddress::P2tr(_) => "Taproot v1 P2TR / BIP340 Schnorr (Bech32m)",
     };
@@ -872,4 +892,33 @@ fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &st
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod header_endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn header_page_serves_the_exact_persisted_header_and_limits_the_range() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("coin-headers-{}-{}", std::process::id(), addr.port()));
+        let storage = Storage::new(dir);
+        let chain = Blockchain::init_canonical_genesis(Network::Regtest);
+        storage.save_chain(&chain).unwrap();
+        let server = thread::spawn(move || {
+            let limits = Mutex::new(HashMap::new());
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                handle_request(&mut stream, &storage, &limits);
+            }
+        });
+        let page = |from, count| ureq::get(&format!("http://{addr}/api/headers?from={from}&count={count}")).call();
+        let first: Value = page(0, 1).unwrap().into_json().unwrap();
+        assert_eq!(first, json!({"from":0,"headers":[hex::encode(chain.blocks[0].header.serialize_bytes())]}));
+        let end: Value = page(1, 512).unwrap().into_json().unwrap();
+        assert_eq!(end,json!({"from":1,"headers":[]}));
+        assert!(matches!(page(0, 513), Err(ureq::Error::Status(400, _))));
+        server.join().unwrap();
+    }
 }

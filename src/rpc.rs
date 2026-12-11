@@ -391,6 +391,7 @@ pub fn dispatch_rpc(
                     let kind = match decoded {
                         DecodedAddress::P2pkh(_) => "p2pkh",
                         DecodedAddress::P2sh(_) => "p2sh",
+                        DecodedAddress::P2wsh(_) => "p2wsh (segwit v0)",
                         DecodedAddress::P2wpkh(_) => "p2wpkh (segwit v0)",
                         DecodedAddress::P2tr(_) => "p2tr (taproot v1)",
                     };

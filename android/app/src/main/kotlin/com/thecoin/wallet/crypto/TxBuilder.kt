@@ -53,6 +53,9 @@ object TxBuilder {
         val matureUtxos = utxos.filter { it.mature && it.valueUnits > 0 }.sortedByDescending { it.valueUnits }
         require(matureUtxos.isNotEmpty()) { "No mature spendable UTXOs available" }
 
+        require(matureUtxos.all { it.vout >= 0 && it.txidHex.matches(Regex("[0-9a-fA-F]{64}")) })
+        require(matureUtxos.distinctBy { it.txidHex.lowercase() to it.vout }.size == matureUtxos.size) { "Duplicate input" }
+        require(matureUtxos.fold(0L) { total, u -> Math.addExact(total, u.valueUnits) } <= CoinParams.MAX_SUPPLY)
         val memoBytes = memoUtf8?.trim()?.takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
         if (memoBytes != null) {
             require(memoBytes.size <= CoinParams.MAX_MEMO_BYTES) {
@@ -64,14 +67,13 @@ object TxBuilder {
         val senderHash20 = CryptoUtils.hash160(pubKey33)
         val recipientScript = CoinAddress.scriptPubKeyForAddress(recipientAddress)
         val changeScript = CoinAddress.scriptPubKeyForAddress(senderAddress)
-        val rate = feeRateSatPerVb.coerceAtLeast(1L)
+        require(changeScript.contentEquals(CoinAddress.scriptPubKeyForAddress(CoinAddress.addressFromPubKey(pubKey33, senderType)))) { "Sender key and address differ" }
+        val rate = feeRateSatPerVb
+        require(rate in 1L..1_000_000L) { "Invalid fee rate" }
         val seq = if (rbf) SEQUENCE_RBF else SEQUENCE_FINAL
 
-        // Converge fee over 3 passes (input count & exact serialized vsize stabilize immediately).
-        var fee = 250L * rate
-        lateinit var finalTx: BuiltTransaction
-
-        repeat(4) {
+        var fee = 0L
+        while (true) {
             val selected: List<SpendableUtxo>
             val sendValue: Long
             val changeValue: Long
@@ -79,7 +81,7 @@ object TxBuilder {
             if (sweep) {
                 selected = matureUtxos
                 val totalIn = selected.sumOf { it.valueUnits }
-                require(totalIn > fee + CoinParams.DUST_LIMIT_UNITS) {
+                require(totalIn >= fee + CoinParams.DUST_LIMIT_UNITS) {
                     "Balance (${formatCoins(totalIn)}) too low to cover miner fee (${formatCoins(fee)})"
                 }
                 sendValue = totalIn - fee
@@ -139,7 +141,7 @@ object TxBuilder {
             val actualFee = totalIn - sendValue - changeValue
             val requiredFee = signed.vsize.toLong() * rate
 
-            finalTx = BuiltTransaction(
+            val finalTx = BuiltTransaction(
                 rawHex = signed.fullBytes.toHex(),
                 txidHex = CryptoUtils.sha256d(signed.baseBytes).toHex(),
                 sentUnits = sendValue,
@@ -151,13 +153,12 @@ object TxBuilder {
                 effectiveFeeRate = actualFee.toDouble() / signed.vsize.coerceAtLeast(1),
             )
 
-            if (actualFee >= requiredFee && (sweep || actualFee <= requiredFee + CoinParams.DUST_LIMIT_UNITS)) {
+            if (actualFee >= requiredFee) {
                 return finalTx
             }
             fee = requiredFee
         }
 
-        return finalTx
     }
 
     private data class TxIn(
@@ -264,31 +265,35 @@ object TxBuilder {
         }
 
         val hasWitness = inputs.any { it.witness.isNotEmpty() }
-        val baseBytes = serializeBase(version, inputs, outputs, lockTime)
-        val fullBytes = if (hasWitness) serializeWitness(version, inputs, outputs, lockTime) else baseBytes
-        val weight = baseBytes.size * 3 + fullBytes.size
-        val vsize = (weight + 3) / 4
+        val baseBytes = serializeBase(version, inputs, outputs, lockTime, native = true)
+        val fullBytes = if (hasWitness) serializeWitness(version, inputs, outputs, lockTime) else serializeBase(version, inputs, outputs, lockTime, native = false)
+        val witnessBytes = if (hasWitness) 2 + inputs.sumOf { inp -> 4 + inp.witness.sumOf { 4 + it.size } } else 0
+        val vsize = baseBytes.size + (witnessBytes + 3) / 4
         return SerializedTx(baseBytes, fullBytes, vsize)
     }
 
-    private fun serializeBase(version: Int, inputs: List<TxIn>, outputs: List<TxOut>, lockTime: Int): ByteArray =
+    private fun serializeBase(version: Int, inputs: List<TxIn>, outputs: List<TxOut>, lockTime: Int, native: Boolean): ByteArray =
         ByteArrayOutputStream().apply {
+            fun length(n: Int) = if (native) le32(n.toLong()) else encodeCompactSize(n.toLong())
+            fun script(bytes: ByteArray) {
+                val encoded = if (native) CoinWire.script(bytes) else bytes
+                write(length(encoded.size))
+                write(encoded)
+            }
             write(le32(version.toLong()))
-            write(encodeCompactSize(inputs.size.toLong()))
+            write(length(inputs.size))
             for (inp in inputs) {
                 write(inp.prevTxid32)
                 write(le32(inp.prevVout.toLong()))
-                write(encodeCompactSize(inp.scriptSig.size.toLong()))
-                write(inp.scriptSig)
+                script(inp.scriptSig)
                 write(le32(inp.sequence))
             }
-            write(encodeCompactSize(outputs.size.toLong()))
+            write(length(outputs.size))
             for (out in outputs) {
                 write(le64(out.value))
-                write(encodeCompactSize(out.scriptPubKey.size.toLong()))
-                write(out.scriptPubKey)
+                script(out.scriptPubKey)
             }
-            write(le32(lockTime.toLong()))
+            write(if (native) le64(lockTime.toLong()) else le32(lockTime.toLong()))
         }.toByteArray()
 
     private fun serializeWitness(version: Int, inputs: List<TxIn>, outputs: List<TxOut>, lockTime: Int): ByteArray =

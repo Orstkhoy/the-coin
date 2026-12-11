@@ -1,0 +1,5 @@
+# bitcoinconsensus 26 statically links secp256k1. Its pubkey.cpp also references
+# EllSwift, even though no EllSwift operation is needed to validate a transaction.
+[env]
+CXXFLAGS = "-DSECP256K1_STATIC"
+CFLAGS = "-DENABLE_MODULE_ELLSWIFT=1"

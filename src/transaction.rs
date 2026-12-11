@@ -35,12 +35,16 @@ pub enum TxError {
         confirmations: u64,
         required: u64,
     },
+    #[error("input sequence lock has not matured")]
+    SequenceLock,
     #[error("duplicate input spending the same UTXO: {0}:{1}")]
     DuplicateInput(String, u32),
     #[error("transaction lock_time {lock_time} not yet reached at height {current_height}")]
     LockTimeInFuture { lock_time: u64, current_height: u64 },
     #[error("insufficient funds: inputs={inputs}, required={required}")]
     InsufficientFunds { inputs: u64, required: u64 },
+    #[error("wallet payment below the 546-unit dust limit")]
+    DustPayment,
     #[error("output sum overflow")]
     Overflow,
 }
@@ -314,30 +318,66 @@ impl Transaction {
 
     /// Verify a single input via the Bitcoin Script VM (covering Legacy, P2SH, SegWit, Taproot, Multisig, HTLC, CLTV, CSV).
     pub fn verify_input(&self, input_idx: usize, prev_output: &TxOutput) -> Result<(), TxError> {
+        if self.inputs.len() != 1 && prev_output.script_pubkey.is_p2tr().is_some() {
+            return Err(TxError::Script(ScriptError::WitnessError("Taproot requires all spent outputs".into())));
+        }
         let prevouts = vec![prev_output.clone(); self.inputs.len()];
         self.verify_input_with_prevouts(input_idx, &prevouts)
     }
 
     /// Verify a single input with the full slice of spent prevouts (`Prevouts::All` for BIP-341 Taproot).
     ///
-    /// First validates against canonical Bitcoin consensus rules (BIP-143 SegWit v0, BIP-341 Taproot,
-    /// BIP-16 P2SH-P2WPKH / P2SH-P2WSH, and Legacy P2PKH/P2SH via `bitcoin::sighash::SighashCache`).
-    /// For backward compatibility with pre-v0.6 `the-coin` transactions (`version == 2`), falls back
-    /// to the original `the-coin` v2 sighash if canonical Bitcoin verification does not match.
+    /// Bitcoin Core verifies the wire transaction with all spent outputs. COIN v2 wallets
+    /// can additionally use their historical digest for the three single-key templates.
     pub fn verify_input_with_prevouts(
         &self,
         input_idx: usize,
         prevouts: &[TxOutput],
     ) -> Result<(), TxError> {
-        if input_idx >= self.inputs.len() || prevouts.len() != self.inputs.len() {
-            return Err(TxError::Script(ScriptError::EvalFalse));
+        let fail = || TxError::Script(ScriptError::EvalFalse);
+        if input_idx >= self.inputs.len() || prevouts.len() != self.inputs.len() || self.lock_time > u32::MAX as u64 {
+            return Err(fail());
         }
-        if self.verify_bitcoin_input(input_idx, prevouts).is_ok() {
-            return Ok(());
+        let tx = bitcoin::consensus::serialize(&self.to_bitcoin_tx());
+        // Keep all ScriptBuf allocations alive throughout Core's synchronous FFI call.
+        let scripts: Vec<_> = prevouts.iter().map(|p| p.script_pubkey.to_bitcoin_script()).collect();
+        let coins: Vec<_> = scripts.iter().zip(prevouts).map(|(script, out)| {
+            Ok(bitcoinconsensus::Utxo { script_pubkey: script.as_bytes().as_ptr(),
+                script_pubkey_len: u32::try_from(script.len()).map_err(|_| fail())?,
+                value: i64::try_from(out.value).map_err(|_| fail())? })
+        }).collect::<Result<_, TxError>>()?;
+        if bitcoinconsensus::verify(scripts[input_idx].as_bytes(), prevouts[input_idx].value,
+            &tx, Some(&coins), input_idx).is_ok() { return Ok(()); }
+
+        // Compatibility with the three private-digest templates actually emitted by sign_input.
+        let spk = &prevouts[input_idx].script_pubkey;
+        let input = &self.inputs[input_idx];
+        let legacy_key_spend = spk.is_p2wpkh().is_some() || spk.is_p2tr().is_some()
+            || (spk.is_p2pkh().is_some() && input.witness.is_empty()
+                && matches!(input.script_sig.ops.as_slice(), [Opcode::PushBytes(_), Opcode::PushBytes(_)]));
+        if self.version == 2 && legacy_key_spend {
+            self.verify_private_digest(input_idx, &prevouts[input_idx])
+        } else { Err(fail()) }
+    }
+
+    /// Offline wallets can require both their own verification and the network's deployed rules.
+    pub fn verify_wallet_input(&self, idx: usize, prevouts: &[TxOutput], network: Network) -> Result<(), TxError> {
+        self.verify_input_with_prevouts(idx, prevouts)?;
+        if network.audit_rules_height() != Some(1) {
+            self.verify_historical_input(idx, prevouts)?;
         }
-        if self.version == 2 {
+        Ok(())
+    }
+
+    /// The original verifier is retained only for block history before the consensus upgrade.
+    pub(crate) fn verify_historical_input(&self, input_idx: usize, prevouts: &[TxOutput]) -> Result<(), TxError> {
+        if self.verify_bitcoin_input(input_idx, prevouts).is_ok() { return Ok(()); }
+        if self.version == 2 { return self.verify_private_digest(input_idx, &prevouts[input_idx]); }
+        Err(TxError::Script(ScriptError::EvalFalse))
+    }
+
+    fn verify_private_digest(&self, input_idx: usize, prev_output: &TxOutput) -> Result<(), TxError> {
             let inp = &self.inputs[input_idx];
-            let prev_output = &prevouts[input_idx];
             let sighash = self.sighash(input_idx, prev_output);
             let ctx = ScriptContext {
                 sighash,
@@ -345,10 +385,7 @@ impl Transaction {
                 input_sequence: inp.sequence,
                 witness: &inp.witness,
             };
-            verify_script(&inp.script_sig, &prev_output.script_pubkey, &ctx)?;
-            return Ok(());
-        }
-        Err(TxError::Script(ScriptError::EvalFalse))
+            Ok(verify_script(&inp.script_sig, &prev_output.script_pubkey, &ctx)?)
     }
 
     /// Convert this `Transaction` to a canonical Bitcoin consensus `bitcoin::Transaction`.
@@ -416,7 +453,7 @@ impl Transaction {
         }
 
         Ok(Self {
-            version: tx.version.0.max(0) as u32,
+            version: tx.version.0 as u32,
             inputs,
             outputs,
             lock_time: tx.lock_time.to_consensus_u32() as u64,
@@ -527,7 +564,7 @@ impl Transaction {
                         TapSighashType::Default,
                     )
                     .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
-                let parsed = Script::from_bitcoin_script(tap_script)?;
+                let parsed = Script::parse_historical_bitcoin_script(tap_script)?;
                 let mut stack: Vec<Vec<u8>> = witness_items[..witness_items.len() - 2]
                     .iter()
                     .map(|x| x.to_vec())
@@ -584,7 +621,7 @@ impl Transaction {
                 return Err(TxError::Script(ScriptError::EqualVerifyFailed));
             }
             let ws_btc = bitcoin::Script::from_bytes(ws_bytes);
-            let parsed_ws = Script::from_bitcoin_script(ws_btc)?;
+            let parsed_ws = Script::parse_historical_bitcoin_script(ws_btc)?;
             let sighash = cache
                 .p2wsh_signature_hash(input_idx, ws_btc, value, EcdsaSighashType::All)
                 .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
@@ -649,7 +686,7 @@ impl Transaction {
                     return Err(TxError::Script(ScriptError::EqualVerifyFailed));
                 }
                 let ws_btc = bitcoin::Script::from_bytes(ws_bytes);
-                let parsed_ws = Script::from_bitcoin_script(ws_btc)?;
+                let parsed_ws = Script::parse_historical_bitcoin_script(ws_btc)?;
                 let sighash = cache
                     .p2wsh_signature_hash(input_idx, ws_btc, value, EcdsaSighashType::All)
                     .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
@@ -669,7 +706,7 @@ impl Transaction {
                 return Ok(());
             }
 
-            let parsed_redeem = Script::from_bitcoin_script(&redeem_btc)?;
+            let parsed_redeem = Script::parse_historical_bitcoin_script(&redeem_btc)?;
             let sighash = cache
                 .legacy_signature_hash(input_idx, &redeem_btc, EcdsaSighashType::All.to_u32())
                 .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;

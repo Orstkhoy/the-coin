@@ -15,7 +15,7 @@ use the_coin::difficulty::{bits_to_target, U256};
 use the_coin::merkle::compute_witness_commitment;
 use the_coin::network::{
     absorb_transactions, broadcast_block, connect_with_timeout, fetch_peer_mempool,
-    fetch_peer_tip, read_message, send_message, sync_from_peer, verified_headers_work, P2pMessage,
+    fetch_peer_tip, read_message, send_message, sync_from_peer, verified_network_headers_work, P2pMessage,
 };
 use the_coin::storage::Storage;
 use the_coin::transaction::Transaction;
@@ -167,7 +167,7 @@ fn peer_has_heavier_tip(peer_addr: &str, network: Network, local_work: U256) -> 
         return false;
     }
     match read_message(&mut stream, network) {
-        Ok(P2pMessage::Headers(headers)) => verified_headers_work(&headers)
+        Ok(P2pMessage::Headers(headers)) => verified_network_headers_work(&headers, network)
             .map(|peer_work| peer_work > local_work)
             .unwrap_or(false),
         _ => false,

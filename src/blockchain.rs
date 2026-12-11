@@ -105,6 +105,7 @@ impl Blockchain {
         for tx in &genesis.transactions {
             utxo_set.apply_transaction(tx, 0);
         }
+        utxo_set.median_time_past = genesis.header.timestamp;
         Self {
             network,
             blocks: vec![genesis],
@@ -115,6 +116,7 @@ impl Blockchain {
 
     /// Initialize a custom local blockchain by mining a Genesis block rewarding `miner_address`.
     pub fn init_genesis(miner_address: &str, network: Network) -> Result<(Self, u64), ChainError> {
+        if network != Network::Regtest { return Err(ChainError::GenesisMismatch); }
         let params = network.params();
         let subsidy = block_subsidy(0, params.halving_interval);
         let coinbase =
@@ -127,6 +129,7 @@ impl Blockchain {
             utxo_set.apply_transaction(tx, 0);
         }
 
+        utxo_set.median_time_past = genesis.header.timestamp;
         Ok((
             Self {
                 network,
@@ -184,9 +187,7 @@ impl Blockchain {
             return 0;
         }
         let start = blocks.len().saturating_sub(MEDIAN_TIME_SPAN);
-        let mut times: Vec<u64> = blocks[start..].iter().map(|b| b.header.timestamp).collect();
-        times.sort_unstable();
-        times[times.len() / 2]
+        median_timestamp(blocks[start..].iter().map(|b| b.header.timestamp))
     }
 
     /// Calculate the required compact target `nBits` for the next block (including 24h ceiling throttle).
@@ -199,86 +200,51 @@ impl Blockchain {
         Self::emission_status_for_slice(&self.blocks, self.network)
     }
 
-    /// Compute the unthrottled base `nBits` by walking completed retarget epochs from `params.initial_bits`.
-    /// This guarantees that temporary 10x 24h-ceiling surges never compound into subsequent epochs.
-    fn base_bits_for_slice(blocks: &[Block], network: Network) -> u32 {
+    // The first epoch ignores the launch gap between genesis and block one.
+    // Later epochs measure the full interval ending immediately before the boundary.
+    fn retarget(previous: u32, boundary: usize, timestamp: &impl Fn(usize) -> u64, network: Network) -> u32 {
         let params = network.params();
-        if blocks.is_empty() {
-            return params.genesis_bits;
-        }
-        let next_height = blocks.last().unwrap().height + 1;
-        let interval = params.retarget_interval.max(1);
-
-        let mut base_bits = params.initial_bits;
-        let mut boundary = interval;
-        while boundary <= next_height {
-            let end_idx = (boundary - 1) as usize;
-            let start_idx = if boundary == interval {
-                1usize.min(end_idx)
-            } else {
-                (boundary - interval - 1) as usize
-            };
-            if end_idx < blocks.len() && start_idx < blocks.len() {
-                let span_blocks = (end_idx - start_idx).max(1) as u64;
-                let expected_secs = params.target_block_time_secs.saturating_mul(span_blocks);
-                let actual_secs = blocks[end_idx]
-                    .header
-                    .timestamp
-                    .saturating_sub(blocks[start_idx].header.timestamp);
-                base_bits = calculate_next_bits(
-                    base_bits,
-                    actual_secs,
-                    expected_secs,
-                    params.pow_limit_bits,
-                );
-            }
-            boundary = boundary.saturating_add(interval);
-        }
-        base_bits
+        let interval = params.retarget_interval as usize;
+        let end = boundary - 1;
+        let start = if boundary == interval { 1.min(end) } else { boundary - interval - 1 };
+        let calculate = if network.audit_rules_active(boundary as u64) { calculate_next_bits }
+            else { crate::difficulty::legacy_next_bits };
+        calculate(previous, timestamp(end).saturating_sub(timestamp(start)),
+            params.target_block_time_secs * (end - start).max(1) as u64, params.pow_limit_bits)
     }
 
-    /// Deterministic consensus evaluation of the rolling 24-hour emission ceiling & 10x difficulty surge.
     pub fn emission_status_for_slice(blocks: &[Block], network: Network) -> EmissionThrottleStatus {
         let params = network.params();
-        let base_bits = Self::base_bits_for_slice(blocks, network);
-        let Some(last) = blocks.last() else {
-            let ceiling = daily_ceiling_units(0, &params);
-            return EmissionThrottleStatus {
-                total_mined_units: 0,
-                mined_24h_units: 0,
-                ceiling_24h_units: ceiling,
-                throttled: false,
-                throttle_factor: 1,
-                base_bits,
-                effective_bits: base_bits,
-                blocks_in_24h: 0,
-                cooldown_secs: 0,
-            };
-        };
+        let timestamp = |i: usize| blocks[i].header.timestamp;
+        let interval = params.retarget_interval as usize;
+        let base_bits = (interval..=blocks.len()).step_by(interval).fold(params.initial_bits,
+            |base, boundary| Self::retarget(base, boundary, &timestamp, network));
+        Self::emission(blocks.len(), timestamp, network, base_bits)
+    }
 
-        let total_mined_units = total_mined_supply(last.height, params.halving_interval);
+    fn emission(len: usize, timestamp: impl Fn(usize) -> u64, network: Network, base_bits: u32) -> EmissionThrottleStatus {
+        let params = network.params();
+        let base_bits = if len == 0 { params.genesis_bits } else { base_bits };
+        let total_mined_units = total_mined_supply(len.saturating_sub(1) as u64, params.halving_interval);
         let ceiling_24h_units = daily_ceiling_units(total_mined_units, &params);
-
-        let ref_ts = last.header.timestamp;
+        let ref_ts = len.checked_sub(1).map(&timestamp).unwrap_or(0);
         let window = params.daily_window_secs;
-        let scan_margin = window.saturating_add(MAX_FUTURE_BLOCK_TIME_SECS);
+        let exact = network.audit_rules_active(len as u64);
         let mut mined_24h_units = 0u64;
         let mut blocks_in_24h = 0usize;
         let mut oldest_ts_in_window: Option<u64> = None;
-
-        for b in blocks.iter().rev() {
-            if b.height == 0 {
-                break;
-            }
-            if b.header.timestamp.saturating_add(window) > ref_ts {
-                mined_24h_units = mined_24h_units
-                    .saturating_add(block_subsidy(b.height, params.halving_interval));
+        for height in (1..len).rev() {
+            let time = timestamp(height);
+            let inside = if exact {
+                ref_ts.checked_sub(time).is_some_and(|age| age < window)
+            } else {
+                time.saturating_add(window) > ref_ts
+            };
+            if inside {
+                mined_24h_units += block_subsidy(height as u64, params.halving_interval);
                 blocks_in_24h += 1;
-                oldest_ts_in_window = Some(match oldest_ts_in_window {
-                    Some(cur) => cur.min(b.header.timestamp),
-                    None => b.header.timestamp,
-                });
-            } else if b.header.timestamp.saturating_add(scan_margin) < ref_ts {
+                oldest_ts_in_window = Some(oldest_ts_in_window.map_or(time, |old| old.min(time)));
+            } else if !exact && time.saturating_add(window + MAX_FUTURE_BLOCK_TIME_SECS) < ref_ts {
                 break;
             }
         }
@@ -331,13 +297,14 @@ impl Blockchain {
 
     /// Re-insert a batch of transactions in multi-pass topological order so unconfirmed CPFP
     /// parent->child chains are preserved regardless of storage/iteration order.
-    fn requeue_mempool_txs(&mut self, mut pending: Vec<Transaction>) {
+    pub(crate) fn requeue_mempool_txs(&mut self, mut pending: Vec<Transaction>) -> usize {
+        let mut accepted = 0;
         loop {
             let mut progress = false;
             let mut deferred = Vec::new();
             for tx in pending {
                 match self.add_to_mempool(tx.clone()) {
-                    Ok(_) => progress = true,
+                    Ok(_) => { progress = true; accepted += 1; },
                     Err(ChainError::Mempool(MempoolError::Tx(TxError::MissingUtxo(_, _)))) => {
                         deferred.push(tx);
                     }
@@ -349,6 +316,7 @@ impl Blockchain {
             }
             pending = deferred;
         }
+        accepted
     }
 
     /// Create, sign, validate, and queue a payment transaction in the mempool.
@@ -609,6 +577,10 @@ impl Blockchain {
         let expected_bits = Self::expected_bits_for_slice(&self.blocks, self.network);
         let mtp = Self::median_time_past(&self.blocks);
 
+        if expected_height == 0 && self.network != Network::Regtest
+            && block.hash() != canonical_genesis_block(self.network).hash() {
+            return Err(ChainError::GenesisMismatch);
+        }
         let mut next_utxos = self.utxo_set.clone();
         Self::validate_and_apply_block(
             &block,
@@ -618,12 +590,14 @@ impl Blockchain {
             mtp,
             self.network,
             &mut next_utxos,
+            current_unix_timestamp(),
         )?;
 
         let confirmed_ids: HashSet<Hash256> =
             block.transactions.iter().map(Transaction::txid).collect();
         self.utxo_set = next_utxos;
         self.blocks.push(block);
+        self.utxo_set.median_time_past = Self::median_time_past(&self.blocks);
         self.mempool.prune_after_block(
             &confirmed_ids,
             &self.utxo_set,
@@ -641,12 +615,20 @@ impl Blockchain {
     /// Nakamoto consensus reorg: adopt `candidate_blocks` iff it is completely valid AND has
     /// strictly greater cumulative Proof-of-Work (`total_chainwork`). Re-queues displaced txs into mempool.
     pub fn replace_chain(&mut self, candidate_blocks: Vec<Block>) -> Result<bool, ChainError> {
+        if candidate_blocks.first().map(Block::hash) != self.blocks.first().map(Block::hash) {
+            return Err(ChainError::GenesisMismatch);
+        }
         let candidate_work = Self::chainwork_of(&candidate_blocks);
         if candidate_work <= self.total_chainwork() {
             return Err(ChainError::InsufficientChainwork);
         }
         let new_utxos = Self::verify_blocks(&candidate_blocks, self.network)?;
 
+        self.adopt_verified(candidate_blocks, new_utxos);
+        Ok(true)
+    }
+
+    pub(crate) fn adopt_verified(&mut self, candidate_blocks: Vec<Block>, new_utxos: UtxoSet) {
         // Collect non-coinbase transactions from disconnected blocks so they can be re-queued.
         let new_txids: HashSet<Hash256> = candidate_blocks
             .iter()
@@ -665,7 +647,6 @@ impl Blockchain {
         self.utxo_set = new_utxos;
         self.mempool = Mempool::new();
         self.requeue_mempool_txs(displaced_txs);
-        Ok(true)
     }
 
     /// Generate an SPV Merkle inclusion proof for a confirmed transaction by `txid`.
@@ -690,31 +671,58 @@ impl Blockchain {
             return Err(ChainError::GenesisMismatch);
         }
         let mut utxo_set = UtxoSet::new();
-        let mut prev_hash = [0u8; 32];
-
+        let now = current_unix_timestamp();
+        let mut base = network.params().initial_bits;
+        let times = |i: usize| blocks[i].header.timestamp;
+        let mut prev_hash = [0; 32];
         for (idx, block) in blocks.iter().enumerate() {
-            let expected_bits = if idx == 0 {
-                network.params().genesis_bits
-            } else {
-                Self::expected_bits_for_slice(&blocks[..idx], network)
-            };
-            let mtp = if idx == 0 {
-                0
-            } else {
-                Self::median_time_past(&blocks[..idx])
-            };
-            Self::validate_and_apply_block(
-                block,
-                idx as u64,
-                prev_hash,
-                expected_bits,
-                mtp,
-                network,
-                &mut utxo_set,
-            )?;
+            let expected = Self::incremental_bits(idx, &times, network, &mut base);
+            let mtp = Self::median_time_past(&blocks[..idx]);
+            Self::validate_and_apply_block(block, idx as u64, prev_hash, expected, mtp,
+                network, &mut utxo_set, now)?;
             prev_hash = block.hash();
         }
+        utxo_set.median_time_past = Self::median_time_past(blocks);
         Ok(utxo_set)
+    }
+
+    pub(crate) fn incremental_bits(len: usize, times: &impl Fn(usize) -> u64, network: Network, base: &mut u32) -> u32 {
+        if len != 0 && len % network.params().retarget_interval as usize == 0 {
+            *base = Self::retarget(*base, len, times, network);
+        }
+        Self::emission(len, times, network, *base).effective_bits
+    }
+
+    pub(crate) fn check_header(header: &BlockHeader, height: u64, expected_prev_hash: Hash256,
+        expected_bits: u32, mtp: u64, now: u64) -> Result<(), ChainError> {
+        if header.prev_block_hash != expected_prev_hash {
+            return Err(ChainError::InvalidPrevHash(height));
+        }
+        if header.bits != expected_bits {
+            return Err(ChainError::InvalidBits {
+                height: height,
+                got: header.bits,
+                expected: expected_bits,
+            });
+        }
+        if height > 0 && header.timestamp <= mtp {
+            return Err(ChainError::TimestampBelowMtp {
+                height: height,
+                got: header.timestamp,
+                mtp,
+            });
+        }
+        let max_future = now.saturating_add(MAX_FUTURE_BLOCK_TIME_SECS);
+        if header.timestamp > max_future {
+            return Err(ChainError::TimestampTooFarFuture {
+                height: height,
+                got: header.timestamp,
+            });
+        }
+        if !header.has_valid_pow() {
+            return Err(ChainError::InvalidPow(height));
+        }
+        Ok(())
     }
 
     fn validate_and_apply_block(
@@ -725,40 +733,12 @@ impl Blockchain {
         mtp: u64,
         network: Network,
         utxo_set: &mut UtxoSet,
+        now: u64,
     ) -> Result<(), ChainError> {
         if block.height != expected_height {
-            return Err(ChainError::InvalidHeight {
-                got: block.height,
-                expected: expected_height,
-            });
+            return Err(ChainError::InvalidHeight { got: block.height, expected: expected_height });
         }
-        if block.header.prev_block_hash != expected_prev_hash {
-            return Err(ChainError::InvalidPrevHash(block.height));
-        }
-        if block.header.bits != expected_bits {
-            return Err(ChainError::InvalidBits {
-                height: block.height,
-                got: block.header.bits,
-                expected: expected_bits,
-            });
-        }
-        if block.height > 0 && block.header.timestamp <= mtp {
-            return Err(ChainError::TimestampBelowMtp {
-                height: block.height,
-                got: block.header.timestamp,
-                mtp,
-            });
-        }
-        let max_future = current_unix_timestamp().saturating_add(MAX_FUTURE_BLOCK_TIME_SECS);
-        if block.header.timestamp > max_future {
-            return Err(ChainError::TimestampTooFarFuture {
-                height: block.height,
-                got: block.header.timestamp,
-            });
-        }
-        if !block.header.has_valid_pow() {
-            return Err(ChainError::InvalidPow(block.height));
-        }
+        Self::check_header(&block.header, expected_height, expected_prev_hash, expected_bits, mtp, now)?;
         if block.weight() > MAX_BLOCK_WEIGHT {
             return Err(ChainError::BlockTooHeavy(block.height));
         }
@@ -775,12 +755,13 @@ impl Blockchain {
             return Err(ChainError::MissingCoinbase(block.height));
         }
 
+        utxo_set.median_time_past = mtp;
         let mut total_fees: u64 = 0;
         for tx in &block.transactions[1..] {
             if tx.is_coinbase() {
                 return Err(ChainError::ExtraCoinbase(block.height));
             }
-            let fee = utxo_set.validate_transaction(tx, block.height, network)?;
+            let fee = utxo_set.validate_in_block(tx, block.height, network, now)?;
             total_fees = total_fees.saturating_add(fee);
             utxo_set.apply_transaction(tx, block.height);
         }
@@ -806,5 +787,115 @@ impl Blockchain {
 
         utxo_set.apply_transaction(coinbase, block.height);
         Ok(())
+    }
+}
+
+pub(crate) fn median_timestamp(times: impl Iterator<Item = u64>) -> u64 {
+    let mut buffer = [0; MEDIAN_TIME_SPAN];
+    let mut count = 0;
+    for (slot, time) in buffer.iter_mut().zip(times) {
+        *slot = time;
+        count += 1;
+    }
+    buffer[..count].sort_unstable();
+    buffer[count / 2]
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use crate::{crypto::AddressType, headers::HeaderChain};
+
+    #[test]
+    fn exact_window_uses_all_ancestor_times_and_excludes_the_upper_outlier() {
+        let net = Network::Regtest;
+        let window = net.params().daily_window_secs;
+        let reference = 2 * window;
+        let times = [0, reference - 1, 1, reference + 1, reference - window, reference];
+        let status = Blockchain::emission(times.len(), |i| times[i], net, net.params().initial_bits);
+        assert_eq!(status.blocks_in_24h, 2);
+        // Compare with a direct definition over reordered histories and halving boundaries.
+        let mut history = vec![0u64];
+        let mut seed = 41u64;
+        for height in 1..620 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let end = 200000 + height as u64 * 700 + seed % 200000;
+            history.push(end);
+            let expected: u64 = (1..=height).filter(|i| (end - window < history[*i]) && history[*i] <= end)
+                .map(|i| block_subsidy(i as u64, net.params().halving_interval)).sum();
+            assert_eq!(Blockchain::emission(history.len(), |i| history[i], net, net.params().initial_bits).mined_24h_units, expected);
+        }
+    }
+
+    #[test]
+    fn mainnet_epoch_and_throttle_recovery_match_streaming_for_every_prefix() {
+        let net = Network::Mainnet;
+        let params = net.params();
+        let genesis = canonical_genesis_block(net);
+        let mut blocks = vec![genesis.clone()];
+        let mut base = params.initial_bits;
+        let mut saw_throttle = false;
+        for next in 1..=180 {
+            let status = Blockchain::emission_status_for_slice(&blocks, net);
+            let expected = Blockchain::incremental_bits(next, &|i| blocks[i].header.timestamp, net, &mut base);
+            assert_eq!(expected, status.effective_bits);
+            if next <= 11 { assert_eq!(status.base_bits, params.initial_bits); }
+            if next == 12 {
+                assert_eq!(base, crate::difficulty::legacy_next_bits(params.initial_bits, 600, 6000, params.pow_limit_bits));
+            }
+            saw_throttle |= status.throttled;
+            if next == 168 { assert!(saw_throttle && !status.throttled); }
+            let mut b = genesis.clone();
+            b.height = next as u64;
+            b.header.timestamp = genesis.header.timestamp + next as u64 * 60 + if next >= 167 { 86400 } else { 0 };
+            b.header.bits = expected;
+            blocks.push(b);
+        }
+        assert_eq!(net.audit_rules_height(), None);
+        assert!(matches!(Blockchain::init_genesis("",net), Err(ChainError::GenesisMismatch)));
+    }
+
+    #[test]
+    fn header_time_boundaries_use_one_observation_time() {
+        let net = Network::Regtest;
+        let b = canonical_genesis_block(net);
+        let mut h = b.header;
+        let now = h.timestamp;
+        let mtp = now - 1;
+        h.timestamp = now + MAX_FUTURE_BLOCK_TIME_SECS;
+        h.bits = 0x207fffff;
+        while !h.has_valid_pow() { h.nonce += 1; }
+        let check = |h: &BlockHeader, mtp| Blockchain::check_header(h, 1, h.prev_block_hash, h.bits, mtp, now);
+        assert!(check(&h, mtp).is_ok());
+        assert!(matches!(check(&h, h.timestamp), Err(ChainError::TimestampBelowMtp{..})));
+        h.timestamp += 1;
+        assert!(matches!(check(&h, mtp), Err(ChainError::TimestampTooFarFuture{..})));
+    }
+
+    #[test]
+    fn mined_append_replay_headers_and_reorg_have_identical_state() {
+        let net = Network::Regtest;
+        let wallet = Wallet::generate(None, AddressType::Segwit, net);
+        let mut chain = Blockchain::init_canonical_genesis(net);
+        let mut rival = chain.clone();
+        let mut headers = HeaderChain::canonical(net);
+        headers.push(&chain.blocks[0].header, current_unix_timestamp()).unwrap();
+        for height in 1..=12 {
+            let expected = chain.next_bits();
+            let (block, _) = if height % 2 == 0 { chain.mine_block_parallel(&wallet.address, 2) }
+                else { chain.mine_block(&wallet.address) }.unwrap();
+            assert_eq!(block.header.bits, expected);
+            headers.push(&block.header, current_unix_timestamp()).unwrap();
+            let replay = Blockchain::from_parts(net, chain.blocks.clone(), vec![]).unwrap();
+            assert_eq!(headers.work, chain.total_chainwork());
+            assert_eq!(replay.utxo_set.utxos, chain.utxo_set.utxos);
+            assert_eq!(replay.next_bits(), chain.next_bits());
+        }
+        let other = Wallet::generate(None, AddressType::Legacy, net);
+        rival.mine_block(&other.address).unwrap();
+        rival.replace_chain(chain.blocks.clone()).unwrap();
+        assert_eq!(rival.next_bits(), chain.next_bits());
+        assert_eq!(rival.utxo_set.utxos, chain.utxo_set.utxos);
+        assert!(rival.replace_chain(chain.blocks).is_err());
     }
 }

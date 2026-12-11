@@ -19,6 +19,8 @@ pub enum MempoolError {
     NonRbfConflict(String),
     #[error("RBF replacement fee ({new_fee}) must exceed conflicted fee ({old_fee}) and fee rate")]
     InsufficientRbfFee { new_fee: u64, old_fee: u64 },
+    #[error("transaction exceeds relay weight budget")]
+    WeightBudget,
     #[error("mempool is full ({max_entries} entries) and transaction fee rate is too low")]
     MempoolFull { max_entries: usize },
 }
@@ -39,6 +41,18 @@ impl MempoolEntry {
         self.fee as f64 / self.vsize.max(1) as f64
     }
 }
+
+// Compare rational fee rates without rounding, including equal-rate tie breaks.
+#[derive(Clone, Copy, Eq)]
+struct Rate(u64, usize);
+impl Ord for Rate {
+    fn cmp(&self, rhs: &Self) -> std::cmp::Ordering {
+        (u128::from(self.0) * rhs.1.max(1) as u128)
+            .cmp(&(u128::from(rhs.0) * self.1.max(1) as u128))
+    }
+}
+impl PartialOrd for Rate { fn partial_cmp(&self, rhs: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(rhs)) } }
+impl PartialEq for Rate { fn eq(&self, rhs: &Self) -> bool { self.cmp(rhs).is_eq() } }
 
 #[derive(Debug, Clone, Default)]
 pub struct Mempool {
@@ -63,13 +77,34 @@ impl Mempool {
     }
 
     pub fn transactions(&self) -> Vec<Transaction> {
-        let mut list: Vec<&MempoolEntry> = self.entries.values().collect();
-        list.sort_by(|a, b| {
-            b.fee_rate()
-                .partial_cmp(&a.fee_rate())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        list.into_iter().map(|e| e.tx.clone()).collect()
+        self.relay_order().into_iter().map(|tx| tx.clone()).collect()
+    }
+
+    /// Keep ancestors in any prefix of a size-limited relay response.
+    pub(crate) fn relay_order(&self) -> Vec<&Transaction> {
+        let mut children = HashMap::<Hash256, Vec<Hash256>>::new();
+        let mut waiting = HashMap::new();
+        let mut ready = std::collections::BTreeSet::new();
+        for (id, entry) in &self.entries {
+            let parents: HashSet<_> = entry.tx.inputs.iter().map(|i| i.prev_txid)
+                .filter(|p| self.entries.contains_key(p)).collect();
+            waiting.insert(*id, parents.len());
+            if parents.is_empty() { ready.insert((Rate(entry.fee, entry.vsize), *id)); }
+            for parent in parents { children.entry(parent).or_default().push(*id); }
+        }
+        let mut ordered = Vec::with_capacity(self.len());
+        while let Some((_, id)) = ready.pop_last() {
+            ordered.push(&self.entries[&id].tx);
+            for child in children.get(&id).into_iter().flatten() {
+                let parents = waiting.get_mut(child).unwrap();
+                *parents -= 1;
+                if *parents == 0 {
+                    let e = &self.entries[child];
+                    ready.insert((Rate(e.fee, e.vsize), *child));
+                }
+            }
+        }
+        ordered
     }
 
     /// Return all UTXO OutPoints currently spent by pending mempool transactions.
@@ -128,6 +163,7 @@ impl Mempool {
                         UtxoEntry {
                             output: out.clone(),
                             height: next_height,
+                            parent_mtp: confirmed.median_time_past,
                             is_coinbase: false,
                         },
                     );
@@ -147,6 +183,11 @@ impl Mempool {
         next_height: u64,
         network: Network,
     ) -> Result<(u64, Vec<Hash256>), MempoolError> {
+        self.admit(tx, confirmed_utxos, next_height, network, MAX_MEMPOOL_TXS, 64 * MAX_BLOCK_WEIGHT)
+    }
+
+    fn admit(&mut self, tx: Transaction, confirmed_utxos: &UtxoSet, next_height: u64,
+        network: Network, entry_limit: usize, weight_limit: usize) -> Result<(u64, Vec<Hash256>), MempoolError> {
         let txid = tx.txid();
         if self.entries.contains_key(&txid) {
             return Err(MempoolError::DuplicateTx(hash_to_hex(&txid)));
@@ -176,17 +217,18 @@ impl Mempool {
 
         // Collect all transitive descendants of conflicted txs so the replacement cannot
         // spend outputs of an evicted tx and must pay for all evicted fees (BIP125).
-        let evicted_set = self.collect_descendants(&direct_conflicts);
+        let mut evicted_set = self.collect_descendants(&direct_conflicts);
 
         // Validate against confirmed UTXOs + non-evicted mempool outputs (CPFP).
         let view = self.combined_utxos_excluding(confirmed_utxos, next_height, &evicted_set);
         let fee = view.validate_transaction(&tx, next_height, network)?;
         let weight = tx.weight();
         let vsize = tx.vsize();
-        let new_rate = fee as f64 / vsize.max(1) as f64;
+        let new_rate = Rate(fee, vsize);
+        if weight > MAX_BLOCK_WEIGHT { return Err(MempoolError::WeightBudget); }
 
         // Enforce BIP125 RBF fee bump rules if replacing conflicted transaction(s) + descendants.
-        let mut evicted_list: Vec<Hash256> = Vec::new();
+
         if !evicted_set.is_empty() {
             let old_fee_sum: u64 = evicted_set
                 .iter()
@@ -194,43 +236,33 @@ impl Mempool {
                 .fold(0u64, u64::saturating_add);
             let max_old_rate = evicted_set
                 .iter()
-                .filter_map(|id| self.entries.get(id).map(MempoolEntry::fee_rate))
-                .fold(0.0f64, f64::max);
+                .map(|id| { let e = &self.entries[id]; Rate(e.fee, e.vsize) }).max().unwrap();
             if fee <= old_fee_sum || new_rate <= max_old_rate {
                 return Err(MempoolError::InsufficientRbfFee {
                     new_fee: fee,
                     old_fee: old_fee_sum,
                 });
             }
-            for id in &evicted_set {
-                self.entries.remove(id);
-                evicted_list.push(*id);
-            }
         }
 
-        // Enforce bounded mempool size by evicting lowest-fee-rate entry if full.
-        if self.entries.len() >= MAX_MEMPOOL_TXS {
-            let worst = self
-                .entries
-                .iter()
-                .min_by(|a, b| {
-                    a.1.fee_rate()
-                        .partial_cmp(&b.1.fee_rate())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|(id, e)| (*id, e.fee_rate()));
-            if let Some((worst_id, worst_rate)) = worst {
-                if new_rate <= worst_rate {
-                    return Err(MempoolError::MempoolFull {
-                        max_entries: MAX_MEMPOOL_TXS,
-                    });
-                }
-                let to_drop = self.collect_descendants(&[worst_id]);
-                for id in to_drop {
-                    self.entries.remove(&id);
-                }
+        if self.entries.len() - evicted_set.len() >= entry_limit {
+            let (id, worst) = self.entries.iter()
+                .min_by_key(|(id, e)| (Rate(e.fee, e.vsize), **id)).unwrap();
+            let drop = self.collect_descendants(&[*id]);
+            if new_rate <= Rate(worst.fee, worst.vsize) || tx.inputs.iter().any(|i| drop.contains(&i.prev_txid)) {
+                return Err(MempoolError::MempoolFull { max_entries: entry_limit });
             }
+            evicted_set.extend(drop);
         }
+        // Bytes as well as entry count are bounded. Finish every admission check before eviction.
+        let retained: usize = self.entries.iter().filter(|(id, _)| !evicted_set.contains(*id))
+            .map(|(_, e)| e.weight).sum();
+        if retained.saturating_add(weight) > weight_limit {
+            return Err(MempoolError::WeightBudget);
+        }
+        let mut evicted_list: Vec<_> = evicted_set.into_iter().collect();
+        evicted_list.sort_unstable();
+        for id in &evicted_list { self.entries.remove(id); }
 
         self.entries.insert(
             txid,
@@ -255,9 +287,10 @@ impl Mempool {
         // Compute effective ancestor/package fee rate (CPFP: high-fee child boosts low-fee parent).
         let mut child_boost: HashMap<Hash256, (u64, usize)> = HashMap::new();
         for entry in self.entries.values() {
-            for inp in &entry.tx.inputs {
-                if self.entries.contains_key(&inp.prev_txid) {
-                    let boost = child_boost.entry(inp.prev_txid).or_insert((0, 0));
+            let parents: HashSet<_> = entry.tx.inputs.iter().map(|i| i.prev_txid).collect();
+            for parent in parents {
+                if self.entries.contains_key(&parent) {
+                    let boost = child_boost.entry(parent).or_insert((0, 0));
                     boost.0 = boost.0.saturating_add(entry.fee);
                     boost.1 = boost.1.saturating_add(entry.vsize);
                 }
@@ -268,13 +301,11 @@ impl Mempool {
         remaining.sort_by(|a, b| {
             let eff_rate = |e: &MempoolEntry| {
                 let (bf, bv) = child_boost.get(&e.tx.txid()).copied().unwrap_or((0, 0));
-                let own_rate = e.fee_rate();
-                let pkg_rate = (e.fee + bf) as f64 / (e.vsize + bv).max(1) as f64;
+                let own_rate = Rate(e.fee, e.vsize);
+                let pkg_rate = Rate(e.fee.saturating_add(bf), e.vsize + bv);
                 own_rate.max(pkg_rate)
             };
-            eff_rate(b)
-                .partial_cmp(&eff_rate(a))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            eff_rate(b).cmp(&eff_rate(a)).then_with(|| a.tx.txid().cmp(&b.tx.txid()))
         });
 
         let mut working_utxos = confirmed_utxos.clone();
@@ -341,5 +372,30 @@ impl Mempool {
             }
             pending = deferred;
         }
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::{blockchain::Blockchain, crypto::AddressType, wallet::Wallet};
+    #[test]
+    fn fee_order_and_capacity_keep_a_childs_funding_intact() {
+        assert!(Rate(u64::MAX, 10) > Rate(u64::MAX-1, 10));
+        assert!(Rate(2, 4) == Rate(1, 2));
+        let net = Network::Regtest;
+        let a = Wallet::generate(None, AddressType::Segwit, net);
+        let b = Wallet::generate(None, AddressType::Segwit, net);
+        let (mut chain,_) = Blockchain::init_genesis(&a.address,net).unwrap();
+        let parent=chain.create_and_queue_tx(&a,&b.address,20000,100,true,0,None).unwrap();
+        let mut view=chain.utxo_set.clone();
+        view.apply_transaction(&parent,1);
+        let child=view.create_signed_transaction(&b,&a.address,12000,5000,true,0,None,&HashSet::new(),1,net).unwrap();
+        let pool=&mut chain.mempool;
+        assert!(matches!(pool.admit(child.clone(),&chain.utxo_set,1,net,1,usize::MAX),Err(MempoolError::MempoolFull{..})));
+        assert!(matches!(pool.admit(child.clone(),&chain.utxo_set,1,net,2,parent.weight()),Err(MempoolError::WeightBudget)));
+        assert_eq!(pool.transactions(), vec![parent.clone()]);
+        pool.add_transaction(child.clone(),&chain.utxo_set,1,net).unwrap();
+        assert_eq!(pool.transactions(), vec![parent,child]);
     }
 }

@@ -209,21 +209,11 @@ impl Script {
 
     /// Build the appropriate locking `scriptPubKey` from any valid address string.
     pub fn from_address(address: &str, network: Network) -> Result<Self, ScriptError> {
-        let params = network.params();
-        let prefix = format!("{}1", params.bech32_hrp);
-        if address.to_ascii_lowercase().starts_with(&prefix) {
-            if let Ok((hrp, ver, prog)) = bech32::segwit::decode(address) {
-                if hrp.as_str() == params.bech32_hrp && ver.to_u8() == 0 && prog.len() == 32 {
-                    let mut h = [0u8; 32];
-                    h.copy_from_slice(&prog);
-                    return Ok(Self::p2wsh(h));
-                }
-            }
-        }
         match decode_address(address, network)? {
             DecodedAddress::P2pkh(h) => Ok(Self::p2pkh(h)),
             DecodedAddress::P2sh(h) => Ok(Self::p2sh(h)),
             DecodedAddress::P2wpkh(h) => Ok(Self::p2wpkh(h)),
+            DecodedAddress::P2wsh(h) => Ok(Self::p2wsh(h)),
             DecodedAddress::P2tr(pk) => Ok(Self::p2tr(pk)),
         }
     }
@@ -445,6 +435,14 @@ impl Script {
 
     /// Parse standard Bitcoin consensus `Script` bytes into The Coin's `Script` AST.
     pub fn from_bitcoin_script(script: &bitcoin::Script) -> Result<Self, ScriptError> {
+        let parsed = Self::parse_historical_bitcoin_script(script)?;
+        if parsed.to_bitcoin_script().as_script() != script {
+            return Err(ScriptError::WitnessError("non-canonical push encoding".into()));
+        }
+        Ok(parsed)
+    }
+
+    pub(crate) fn parse_historical_bitcoin_script(script: &bitcoin::Script) -> Result<Self, ScriptError> {
         use bitcoin::opcodes::all::*;
         use bitcoin::script::Instruction;
 
@@ -591,7 +589,7 @@ pub fn verify_script(
             .pop()
             .ok_or(ScriptError::StackUnderflow("P2SH redeemScript"))?;
         let redeem_script: Script = serde_json::from_slice(&redeem_bytes)
-            .or_else(|_| Script::from_bitcoin_script(bitcoin::Script::from_bytes(&redeem_bytes)))
+            .or_else(|_| Script::parse_historical_bitcoin_script(bitcoin::Script::from_bytes(&redeem_bytes)))
             .map_err(|_| ScriptError::EvalFalse)?;
         execute_ops(&redeem_script.ops, &mut p2sh_stack, ctx)?;
         if !stack_top_is_true(&p2sh_stack) {
@@ -985,9 +983,9 @@ pub fn decode_script_num(bytes: &[u8]) -> i64 {
     let mut val = 0i64;
     for (i, &b) in bytes.iter().enumerate() {
         let byte = if i == bytes.len() - 1 { b & 0x7f } else { b };
-        val |= (byte as i64) << (8 * i);
+        val |= (byte as i64).wrapping_shl((i as u32).wrapping_mul(8));
     }
-    if neg { -val } else { val }
+    if neg { val.wrapping_neg() } else { val }
 }
 
 fn small_int_to_op(n: i64) -> Opcode {
@@ -1010,5 +1008,18 @@ fn small_int_to_op(n: i64) -> Opcode {
         15 => Opcode::Op15,
         16 => Opcode::Op16,
         other => Opcode::PushBytes(encode_script_num(other)),
+    }
+}
+
+#[cfg(test)]
+mod number_tests {
+    #[test]
+    fn historical_script_numbers_match_release_arithmetic_in_every_profile() {
+        for n in [-512,-1,0,1,128,8192,i64::MAX] {
+            assert_eq!(super::decode_script_num(&super::encode_script_num(n)), n);
+        }
+        let mut extended = vec![0;9];
+        extended[8]=1;
+        assert_eq!(super::decode_script_num(&extended),1);
     }
 }

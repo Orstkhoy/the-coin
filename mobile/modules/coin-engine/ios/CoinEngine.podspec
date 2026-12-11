@@ -12,5 +12,5 @@ Pod::Spec.new do |s|
   s.source_files = 'CoinEngineModule.swift'
   s.vendored_frameworks = 'CoinCore.xcframework'
   s.frameworks = 'Security', 'SystemConfiguration'
-  s.libraries = 'resolv'
+  s.libraries = 'resolv', 'c++'
 end

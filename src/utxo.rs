@@ -15,8 +15,7 @@ use crate::wallet::Wallet;
 pub const DUST_LIMIT_UNITS: u64 = 546;
 /// Maximum `OP_RETURN` memo payload (bytes) wallets will attach to a payment.
 pub const MAX_MEMO_BYTES: usize = 80;
-/// Starting vsize guess used while converging on a fee for a target fee rate.
-const INITIAL_VSIZE_GUESS: u64 = 250;
+
 
 /// Metadata stored per unspent output (matching Bitcoin Core's `Coin` struct).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,11 +23,13 @@ pub struct UtxoEntry {
     pub output: TxOutput,
     pub height: u64,
     pub is_coinbase: bool,
+    pub(crate) parent_mtp: u64,
 }
 
 /// In-memory index of all currently unspent transaction outputs.
 #[derive(Debug, Clone, Default)]
 pub struct UtxoSet {
+    pub(crate) median_time_past: u64,
     pub utxos: BTreeMap<OutPoint, UtxoEntry>,
 }
 
@@ -69,6 +70,7 @@ impl UtxoSet {
                 UtxoEntry {
                     output: output.clone(),
                     height: block_height,
+                    parent_mtp: self.median_time_past,
                     is_coinbase: is_cb,
                 },
             );
@@ -125,6 +127,19 @@ impl UtxoSet {
         spending_height: u64,
         network: Network,
     ) -> Result<u64, TxError> {
+        // Relay and wallet policy also require validity under the deployed rules.
+        let fee = self.validate(tx, spending_height, network, self.median_time_past, true)?;
+        if network.audit_rules_active(spending_height) { return Ok(fee); }
+        self.validate_in_block(tx, spending_height, network, crate::block::current_unix_timestamp())
+    }
+
+    pub(crate) fn validate_in_block(&self, tx: &Transaction, height: u64, network: Network, now: u64) -> Result<u64, TxError> {
+        let upgraded = network.audit_rules_active(height);
+        let time = if upgraded { self.median_time_past } else { now };
+        self.validate(tx, height, network, time, upgraded)
+    }
+
+    fn validate(&self, tx: &Transaction, spending_height: u64, network: Network, time: u64, upgraded: bool) -> Result<u64, TxError> {
         if tx.inputs.is_empty() {
             return Err(TxError::EmptyInputs);
         }
@@ -134,21 +149,9 @@ impl UtxoSet {
 
         // Check nLockTime: block-height locktimes (< 500_000_000) and Unix-timestamp locktimes (>= 500_000_000).
         if tx.lock_time > 0 && tx.inputs.iter().any(|i| i.sequence != SEQUENCE_FINAL) {
-            if tx.lock_time < 500_000_000 {
-                if spending_height < tx.lock_time {
-                    return Err(TxError::LockTimeInFuture {
-                        lock_time: tx.lock_time,
-                        current_height: spending_height,
-                    });
-                }
-            } else {
-                let now_ts = crate::block::current_unix_timestamp();
-                if now_ts < tx.lock_time {
-                    return Err(TxError::LockTimeInFuture {
-                        lock_time: tx.lock_time,
-                        current_height: now_ts,
-                    });
-                }
+            let cutoff = if tx.lock_time < 500_000_000 { spending_height } else { time };
+            if tx.lock_time > cutoff || (upgraded && tx.lock_time == cutoff) {
+                return Err(TxError::LockTimeInFuture { lock_time: tx.lock_time, current_height: cutoff });
             }
         }
 
@@ -166,6 +169,16 @@ impl UtxoSet {
                 .utxos
                 .get(&op)
                 .ok_or_else(|| TxError::MissingUtxo(hash_to_hex(&op.txid), op.vout))?;
+
+            if upgraded && (tx.version as i32) >= 2 && inp.sequence & (1 << 31) == 0 {
+                let relative = u64::from(inp.sequence & 0xffff);
+                let mature = if inp.sequence & (1 << 22) != 0 {
+                    self.median_time_past >= entry.parent_mtp.saturating_add(relative << 9)
+                } else {
+                    spending_height >= entry.height.saturating_add(relative)
+                };
+                if !mature { return Err(TxError::SequenceLock); }
+            }
 
             if entry.is_coinbase {
                 let confirmations = spending_height.saturating_sub(entry.height);
@@ -185,7 +198,8 @@ impl UtxoSet {
         }
 
         for idx in 0..tx.inputs.len() {
-            tx.verify_input_with_prevouts(idx, &prevouts)?;
+            if upgraded { tx.verify_input_with_prevouts(idx, &prevouts)?; }
+            else { tx.verify_historical_input(idx, &prevouts)?; }
         }
 
         let mut output_sum: u64 = 0;
@@ -227,6 +241,7 @@ impl UtxoSet {
         if amount == 0 {
             return Err(TxError::ZeroOutput);
         }
+        if amount < DUST_LIMIT_UNITS { return Err(TxError::DustPayment); }
         let sender_script = sender.script_pubkey()?;
         let recipient_output = TxOutput::to_address(amount, recipient_address, network)?;
         let required = amount.checked_add(fee).ok_or(TxError::Overflow)?;
@@ -253,8 +268,10 @@ impl UtxoSet {
             });
         }
 
-        let sequence = if rbf || lock_time > 0 {
+        let sequence = if rbf {
             SEQUENCE_RBF_ENABLED
+        } else if lock_time > 0 {
+            SEQUENCE_FINAL - 1
         } else {
             SEQUENCE_FINAL
         };
@@ -383,18 +400,20 @@ impl UtxoSet {
             .iter()
             .try_fold(0u64, |acc, (_, e)| acc.checked_add(e.output.value))
             .ok_or(TxError::Overflow)?;
-        let sequence = if rbf || lock_time > 0 {
+        let sequence = if rbf {
             SEQUENCE_RBF_ENABLED
+        } else if lock_time > 0 {
+            SEQUENCE_FINAL - 1
         } else {
             SEQUENCE_FINAL
         };
         converge_fee(fee_rate, |fee| {
             let amount = total
                 .checked_sub(fee)
-                .filter(|a| *a > 0)
+                .filter(|a| *a >= DUST_LIMIT_UNITS)
                 .ok_or(TxError::InsufficientFunds {
                     inputs: total,
-                    required: fee.saturating_add(1),
+                    required: fee.saturating_add(DUST_LIMIT_UNITS),
                 })?;
             let inputs: Vec<TxInput> = utxos
                 .iter()
@@ -425,26 +444,57 @@ impl UtxoSet {
 }
 
 /// Solve `fee = fee_rate * vsize(tx(fee))`: build with a guess, measure the signed size, and repeat until
-/// the fee covers the target rate without overpaying by more than one vbyte's worth.
+/// the signed transaction covers the target rate. The budget increases monotonically.
 fn converge_fee<F>(fee_rate: u64, mut build: F) -> Result<Transaction, TxError>
 where
     F: FnMut(u64) -> Result<Transaction, TxError>,
 {
-    let mut fee = fee_rate.saturating_mul(INITIAL_VSIZE_GUESS);
-    let mut fallback: Option<Transaction> = None;
-    for _ in 0..8 {
+    let mut fee = 0;
+    loop {
         let tx = build(fee)?;
-        let needed = fee_rate.saturating_mul(tx.vsize() as u64);
-        if fee >= needed {
-            if fee - needed <= fee_rate {
-                return Ok(tx);
-            }
-            fallback = Some(tx);
-        }
+        let needed = fee_rate.checked_mul(tx.vsize() as u64).ok_or(TxError::Overflow)?;
+        if fee >= needed { return Ok(tx); }
         fee = needed;
     }
-    match fallback {
-        Some(tx) => Ok(tx),
-        None => build(fee),
+}
+
+#[cfg(test)]
+mod finality_tests {
+    use super::*;
+    use crate::{crypto::AddressType, blockchain::Blockchain};
+
+    #[test]
+    fn height_time_and_relative_sequence_use_the_funding_chain_context() {
+        let net = Network::Regtest;
+        let wallet = Wallet::generate(None, AddressType::Segwit, net);
+        let (chain, _) = Blockchain::init_genesis(&wallet.address, net).unwrap();
+        let mut view = chain.utxo_set;
+        let funding_time = 1_700_000_000;
+        for e in view.utxos.values_mut() { e.parent_mtp = funding_time; e.height = 10; }
+        let build = |view: &UtxoSet, lock, seq| {
+            let mut tx = view.create_signed_transaction(&wallet, &wallet.address, 1000, 100, false, lock, None, &HashSet::new(), 20, net).unwrap();
+            if seq != SEQUENCE_FINAL {
+                tx.inputs[0].sequence=seq;
+                tx.sign_input(0,&view.utxos.values().next().unwrap().output,&wallet).unwrap();
+            }
+            tx
+        };
+        view.median_time_past = funding_time + 512;
+        for (lock, seq, height, valid) in [
+            (20, SEQUENCE_FINAL - 1, 20, false), (19, SEQUENCE_FINAL - 1, 20, true),
+            (funding_time+512, SEQUENCE_FINAL - 1,20,false), (funding_time+511,SEQUENCE_FINAL - 1,20,true),
+            (0,10,19,false),(0,10,20,true),(0,(1<<22)|1,20,true),(0,(1<<22)|2,20,false),
+        ] {
+            let tx = build(&view,lock,seq);
+            for now in [funding_time, funding_time + 100_000] {
+                assert_eq!(view.validate_in_block(&tx,height,net,now).is_ok(),valid);
+            }
+        }
+        let locked = view.create_signed_transaction(&wallet,&wallet.address,1000,100,false,19,None,&HashSet::new(),20,net).unwrap();
+        assert!(!locked.signals_rbf());
+        for amount in [545,546,547] {
+            assert_eq!(view.create_signed_transaction(&wallet,&wallet.address,amount,1,false,0,None,
+                &HashSet::new(),20,net).is_ok(), amount >= DUST_LIMIT_UNITS);
+        }
     }
 }

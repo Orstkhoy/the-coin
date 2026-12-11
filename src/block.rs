@@ -32,6 +32,18 @@ impl BlockHeader {
         buf
     }
 
+    /// Decode exactly the 88 bytes committed to by COIN proof of work.
+    pub fn from_bytes(bytes: &[u8; 88]) -> Self {
+        Self {
+            version: u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            prev_block_hash: bytes[4..36].try_into().unwrap(),
+            merkle_root: bytes[36..68].try_into().unwrap(),
+            timestamp: u64::from_le_bytes(bytes[68..76].try_into().unwrap()),
+            bits: u32::from_le_bytes(bytes[76..80].try_into().unwrap()),
+            nonce: u64::from_le_bytes(bytes[80..].try_into().unwrap()),
+        }
+    }
+
     pub fn hash(&self) -> Hash256 {
         sha256d(&self.serialize_bytes())
     }

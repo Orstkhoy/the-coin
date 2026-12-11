@@ -15,6 +15,7 @@ default = []
 hardware-hid = ["dep:ledger-transport-hid", "dep:ledger-apdu", "dep:hidapi", "dep:pollster"]
 
 [dependencies]
+bitcoinconsensus = "0.106.0"
 async-trait = "0.1"
 base64 = "0.22"
 bech32 = "0.11"

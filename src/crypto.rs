@@ -42,6 +42,7 @@ pub enum DecodedAddress {
     P2pkh(Hash160),
     P2sh(Hash160),
     P2wpkh(Hash160),
+    P2wsh(Hash256),
     P2tr(Hash256),
 }
 
@@ -153,6 +154,7 @@ pub fn decode_address(address: &str, network: Network) -> Result<DecodedAddress,
                 h.copy_from_slice(&program);
                 Ok(DecodedAddress::P2wpkh(h))
             }
+            (0, 32) => Ok(DecodedAddress::P2wsh(program.try_into().unwrap())),
             (1, 32) => {
                 let mut pk = [0u8; 32];
                 pk.copy_from_slice(&program);

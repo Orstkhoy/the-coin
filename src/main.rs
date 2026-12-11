@@ -281,6 +281,7 @@ fn run() -> Result<(), String> {
                         let kind = match decoded {
                             DecodedAddress::P2pkh(_) => "Legacy P2PKH (Base58Check)",
                             DecodedAddress::P2sh(_) => "P2SH (Base58Check)",
+                            DecodedAddress::P2wsh(_) => "Native SegWit v0 P2WSH (Bech32)",
                             DecodedAddress::P2wpkh(_) => "Native SegWit v0 P2WPKH (Bech32)",
                             DecodedAddress::P2tr(_) => "Taproot v1 P2TR / Schnorr (Bech32m)",
                         };

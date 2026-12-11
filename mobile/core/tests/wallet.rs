@@ -75,11 +75,13 @@ fn real_mempool_accepts_all_four_spends_and_rbf(){
 #[test]
 fn sortedmulti_requires_two_distinct_cosigners(){
     let a=account("segwit","regtest","a");let b=account("segwit","regtest","b");
-    let policy=call(json!({"op":"account","kind":"policy","network":"regtest","scheme":"multisig","template":"wsh(sortedmulti(2,@0/**,@1/**))","keys":[a["policy_keys"][0],b["policy_keys"][0]]}));
+    for template in ["wsh(sortedmulti(2,@0/**,@1/**))","sh(wsh(sortedmulti(2,@0/**,@1/**)))"] {
+    let policy=call(json!({"op":"account","kind":"policy","network":"regtest","scheme":"multisig","template":template,"keys":[a["policy_keys"][0],b["policy_keys"][0]]}));
     let(mut chain,r)=funded(&policy,"CoinSelect");let first=sign(&r,"a");let second=sign(&r,"b");
     assert!(dispatch(&json!({"op":"finalize","network":"regtest","psbt":first["psbt_v2_base64"]})).is_err());
     let both=call(json!({"op":"combine","network":"regtest","psbt":first["psbt_v2_base64"],"other":second["psbt_v0_base64"]}));
     let tx=Transaction::from_bitcoin_hex(finalize(&both)["hex"].as_str().unwrap()).unwrap();assert!(chain.add_to_mempool(tx).is_ok());
+    }
 }
 
 #[test]

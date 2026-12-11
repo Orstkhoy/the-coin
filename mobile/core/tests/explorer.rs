@@ -1,24 +1,38 @@
 use coin_mobile::dispatch;
 use serde_json::{json,Value};
-use the_coin::{constants::Network, crypto::hash_to_hex, genesis::canonical_genesis_block, merkle::build_merkle_proof};
+use the_coin::{constants::Network, genesis::canonical_genesis_block, merkle::build_merkle_proof};
 
-#[test]
-fn inclusion_checks_txid_block_hash_root_and_proof_of_work(){
-    let b=canonical_genesis_block(Network::Regtest);
-    let id=b.transactions[0].txid();
-    let proof=build_merkle_proof(&[id],0,b.header.hash()).unwrap();
-    let mut request=json!({"op":"proof","txid":hex::encode(id),"blockHash":b.hash_hex(),
-        "proof":{"merkle_root":hex::encode(proof.merkle_root),"steps":[]},
-        "block":{"hash":b.hash_hex(),"version":format!("0x{:08x}",b.header.version),"bits":format!("0x{:08x}",b.header.bits),
-        "nonce":b.header.nonce,"timestamp":b.header.timestamp,"prev_hash":hash_to_hex(&b.header.prev_block_hash),"merkle_root":hex::encode(b.header.merkle_root)}});
-    assert_eq!(dispatch(&request).unwrap(),true);
-    request["block"]["nonce"]=json!(b.header.nonce+1);
-    assert_eq!(dispatch(&request).unwrap(),false);
-    request["block"]["nonce"]=json!(b.header.nonce);
-    request["proof"]["steps"]=json!([{"hash":hex::encode(id),"side":"LEFT"}]);
-    assert_eq!(dispatch(&request).unwrap(),false);
+fn anchored(headers: &[the_coin::block::BlockHeader], target: usize, network: Network, txid: &str, proof: Value) -> bool {
+    let req = json!({"op":"proofStart","network":network,"tipHeight":headers.len()-1,
+        "tipHash":headers.last().unwrap().hash_hex(),"blockHeight":target,"blockHash":headers[target].hash_hex()});
+    let session=dispatch(&req).unwrap();
+    for (i,h) in headers.iter().enumerate() {
+        dispatch(&json!({"op":"proofPage","session":session,"from":i,"headers":[hex::encode(h.serialize_bytes())]})).unwrap();
+    }
+    dispatch(&json!({"op":"proof","session":session,"txid":txid,"proof":proof})).unwrap()==true
 }
 
+#[test]
+fn genesis_anchored_inclusion_binds_page_order_tip_and_transaction() {
+    use the_coin::{blockchain::Blockchain, crypto::AddressType, wallet::Wallet};
+    let net = Network::Regtest;
+    let mut chain = Blockchain::init_canonical_genesis(net);
+    let miner=Wallet::generate(None,AddressType::Segwit,net);
+    chain.mine_block(&miner.address).unwrap();
+    let b=&chain.blocks[0];
+    let id=b.transactions[0].txid();
+    let proof=build_merkle_proof(&[id],0,b.header.hash()).unwrap();
+    let path=json!({"merkle_root":hex::encode(proof.merkle_root),"steps":[]});
+    assert!(anchored(&chain.headers(),0,net,&hex::encode(id),path.clone()));
+    assert!(!anchored(&chain.headers(),1,net,&hex::encode(id),path.clone()));
+    assert!(!anchored(&chain.headers(),0,net,&"00".repeat(32),path.clone()));
+    let session=dispatch(&json!({"op":"proofStart","network":net,"tipHeight":1,"tipHash":chain.tip().unwrap().hash_hex(),
+        "blockHeight":0,"blockHash":b.hash_hex()})).unwrap();
+    let page=json!({"op":"proofPage","session":session,"from":0,"headers":[hex::encode(b.header.serialize_bytes())]});
+    dispatch(&page).unwrap();
+    assert!(dispatch(&page).is_err());
+    assert_eq!(dispatch(&json!({"op":"proof","session":session,"txid":hex::encode(id),"proof":path})).unwrap(), false);
+}
 #[test]
 #[ignore="Read-only live mainnet smoke test (requires network)"]
 fn public_explorer_contract(){
@@ -33,7 +47,14 @@ fn public_explorer_contract(){
     let detail=get(&format!("tx/{txid}"));
     let hex=agent.get(&format!("{BASE}/tx/{txid}/hex")).call().unwrap().into_string().unwrap();
     assert_eq!(dispatch(&json!({"op":"transaction","hex":hex})).unwrap()["txid"],txid);
-    assert_eq!(dispatch(&json!({"op":"proof","txid":txid,"blockHash":detail["block_hash"],"proof":detail["spv_proof"],"block":block})).unwrap(),true);
+    let header=the_coin::block::BlockHeader {
+        version:u32::from_str_radix(block["version"].as_str().unwrap().trim_start_matches("0x"),16).unwrap(),
+        bits:u32::from_str_radix(block["bits"].as_str().unwrap().trim_start_matches("0x"),16).unwrap(),
+        nonce:block["nonce"].as_u64().unwrap(),timestamp:block["timestamp"].as_u64().unwrap(),
+        prev_block_hash:hex::decode(block["prev_hash"].as_str().unwrap()).unwrap().try_into().unwrap(),
+        merkle_root:hex::decode(block["merkle_root"].as_str().unwrap()).unwrap().try_into().unwrap(),
+    };
+    assert!(anchored(&[canonical_genesis_block(Network::Mainnet).header,header],1,Network::Mainnet,txid,detail["spv_proof"].clone()));
     let address=detail["outputs"][0]["address"].as_str().unwrap();
     assert!(get(&format!("address/{address}/utxo")).is_array());
     assert!(get(&format!("address/{address}/txs")).as_array().unwrap().iter().any(|entry|entry["txid"]==txid));

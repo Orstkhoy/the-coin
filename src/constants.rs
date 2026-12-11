@@ -73,6 +73,19 @@ impl Network {
         }
     }
 
+    /// Public consensus upgrades require an agreed activation height. Regtest exercises
+    /// the upgraded rules starting with the first spendable block.
+    pub fn audit_rules_height(self) -> Option<u64> {
+        match self {
+            Self::Mainnet | Self::Testnet => None,
+            Self::Regtest => Some(1),
+        }
+    }
+
+    pub fn audit_rules_active(self, height: u64) -> bool {
+        self.audit_rules_height().is_some_and(|h| height >= h)
+    }
+
     pub fn params(self) -> NetworkParams {
         match self {
             Network::Mainnet => NetworkParams {

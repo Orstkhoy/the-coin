@@ -10,6 +10,7 @@ pub mod difficulty;
 pub mod explorer;
 pub mod genesis;
 pub mod hd_wallet;
+pub mod headers;
 pub mod ledger;
 pub mod mempool;
 pub mod merkle;
@@ -820,6 +821,17 @@ mod tests {
         let child_id = child.txid();
         chain.add_to_mempool(child.clone()).unwrap();
         assert_eq!(chain.mempool.len(), 2);
+
+        assert_eq!(chain.mempool.transactions().iter().map(|t| t.txid()).collect::<Vec<_>>(), vec![parent_id, child_id]);
+        // Disconnect a block containing both transactions and rebuild the same dependency order.
+        let mut confirmed = chain.clone();
+        let mut fork = chain.clone();
+        confirmed.mine_block(&alice.address).unwrap();
+        fork.mempool = Default::default();
+        fork.mine_block(&carol.address).unwrap();
+        fork.mine_block(&carol.address).unwrap();
+        confirmed.replace_chain(fork.blocks).unwrap();
+        assert_eq!(confirmed.mempool.transactions().iter().map(|t| t.txid()).collect::<Vec<_>>(), vec![parent_id, child_id]);
 
         // Pruning with an unrelated confirmed txid must preserve BOTH parent & child CPFP chain
         let empty_set = std::collections::HashSet::new();

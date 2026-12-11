@@ -19,7 +19,6 @@ use serde::Serialize;
 
 use crate::blockchain::Blockchain;
 use crate::constants::Network;
-use crate::crypto::{encode_p2pkh, encode_p2sh, encode_p2tr, encode_p2wpkh};
 use crate::script::{Opcode, Script};
 use crate::transaction::{OutPoint, Transaction};
 
@@ -168,30 +167,7 @@ pub fn sum_balances(items: &[BalanceBreakdown]) -> BalanceBreakdown {
 
 /// Best-effort conversion of a standard `script_pubkey` back into a human-readable address.
 pub fn script_to_address(script: &Script, network: Network) -> Option<String> {
-    if let Some(h) = script.is_p2pkh() {
-        return Some(encode_p2pkh(&h, network));
-    }
-    if let Some(h) = script.is_p2sh() {
-        return Some(encode_p2sh(&h, network));
-    }
-    if script.ops.len() == 2 {
-        if let Opcode::PushBytes(data) = &script.ops[1] {
-            match (&script.ops[0], data.len()) {
-                (Opcode::OpFalse, 20) => {
-                    let mut h = [0u8; 20];
-                    h.copy_from_slice(data);
-                    return encode_p2wpkh(&h, network).ok();
-                }
-                (Opcode::Op1, 32) => {
-                    let mut k = [0u8; 32];
-                    k.copy_from_slice(data);
-                    return encode_p2tr(&k, network).ok();
-                }
-                _ => {}
-            }
-        }
-    }
-    None
+    crate::ledger::networks::address_from_bitcoin_script(&script.to_bitcoin_script(), network).ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

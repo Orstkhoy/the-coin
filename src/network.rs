@@ -33,8 +33,7 @@ const SYNC_CHUNK_BLOCKS: u64 = 500;
 const MAX_RANGE_BLOCKS: usize = 1000;
 /// Byte budget for a single `Blocks` / `Mempool` response (well below `MAX_MESSAGE_BYTES`).
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-/// Extension syncs of at most this many blocks are applied one-by-one; larger ones are verified in bulk.
-const FAST_APPEND_MAX_BLOCKS: usize = 64;
+
 
 /// Returns true for loopback, RFC 1918 private, and RFC 6598 CGNAT (`100.64.0.0/10`) proxy IPs
 /// (such as Railway's TCP proxy). Never IP-ban shared proxy IPs or all external peers get locked out.
@@ -137,10 +136,39 @@ pub enum P2pMessage {
     Mempool(Vec<Transaction>),
 }
 
+/// Serialize into a hard byte budget, including the JSON container overhead.
+struct Frame(Vec<u8>);
+impl Write for Frame {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > MAX_MESSAGE_BYTES - self.0.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "message exceeds max size"));
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+fn bounded_page<'a, T: Clone + Serialize + 'a>(items: impl Iterator<Item = &'a T>, budget: usize) -> Vec<T> {
+    let mut out = Vec::new();
+    let mut used = 32; // larger than either serialized response envelope
+    for item in items {
+        let mut frame = Frame(Vec::new());
+        if serde_json::to_writer(&mut frame, item).is_err() { break; }
+        let limit = if out.is_empty() { MAX_MESSAGE_BYTES } else { budget };
+        used += frame.0.len() + 1;
+        if used > limit { break; }
+        out.push(item.clone());
+    }
+    out
+}
+
 pub fn send_message(stream: &mut TcpStream, msg: &P2pMessage, network: Network) -> io::Result<()> {
     let magic = network.params().magic;
-    let payload = serde_json::to_vec(msg)
+    let mut frame = Frame(Vec::new());
+    serde_json::to_writer(&mut frame, msg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let payload = frame.0;
     let len = payload.len() as u32;
     stream.write_all(&magic)?;
     stream.write_all(&len.to_le_bytes())?;
@@ -209,19 +237,29 @@ fn is_valid_peer_addr(addr: &str) -> bool {
 
 /// Verify header-chain hash linkage and per-header PoW before trusting cumulative work.
 pub fn verified_headers_work(headers: &[BlockHeader]) -> Result<U256, String> {
-    let mut prev_hash = [0u8; 32];
-    let mut work = U256::ZERO;
-    for (idx, h) in headers.iter().enumerate() {
-        if h.prev_block_hash != prev_hash {
-            return Err(format!("header chain broken at index {idx}"));
+    let first = headers.first().ok_or("empty header chain")?;
+    for network in [Network::Mainnet, Network::Testnet, Network::Regtest] {
+        let mut chain = crate::headers::HeaderChain::canonical(network);
+        if first.bits == network.params().genesis_bits && chain.push(first, crate::block::current_unix_timestamp()).is_ok() {
+            if headers.len() == 1 { return Ok(chain.work); }
+            return verify_headers(&headers[1..], &mut chain);
         }
-        if !h.has_valid_pow() {
-            return Err(format!("header at index {idx} failed PoW check"));
-        }
-        work = work.saturating_add(h.work());
-        prev_hash = h.hash();
     }
-    Ok(work)
+    Err("unknown network genesis".into())
+}
+
+pub fn verified_network_headers_work(headers: &[BlockHeader], network: Network) -> Result<U256, String> {
+    let mut chain = crate::headers::HeaderChain::canonical(network);
+    verify_headers(headers, &mut chain)
+}
+
+fn verify_headers(headers: &[BlockHeader], chain: &mut crate::headers::HeaderChain) -> Result<U256, String> {
+    if headers.is_empty() { return Err("empty header chain".into()); }
+    let now = crate::block::current_unix_timestamp();
+    for header in headers {
+        chain.push(header, now).map_err(|e| e.to_string())?;
+    }
+    Ok(chain.work)
 }
 
 /// A peer's advertised chain tip.
@@ -257,8 +295,11 @@ fn request_tip(peer_addr: &str, net: Network) -> Result<PeerTip, TipError> {
             hash_hex,
             chainwork_hex,
         }) => {
+            if chainwork_hex.len() != 64 || hash_hex.len() != 64 || !hash_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(TipError::Unreachable("invalid advertised tip".into()));
+            }
             let work = U256::from_hex(&chainwork_hex)
-                .ok_or_else(|| TipError::Unsupported("peer sent malformed chainwork".into()))?;
+                .ok_or_else(|| TipError::Unreachable("peer sent malformed chainwork".into()))?;
             Ok(PeerTip {
                 height,
                 hash_hex,
@@ -296,7 +337,8 @@ fn fetch_range(
     )
     .map_err(|e| format!("failed to send GetBlocksRange: {e}"))?;
     match read_message(&mut stream, net).map_err(|e| format!("failed to read Blocks: {e}"))? {
-        P2pMessage::Blocks(blocks) => Ok(blocks),
+        P2pMessage::Blocks(blocks) if blocks.len() <= max as usize => Ok(blocks),
+        P2pMessage::Blocks(_) => Err("range exceeded requested block count".into()),
         other => Err(format!(
             "unexpected response to GetBlocksRange: {other:?}"
         )),
@@ -322,6 +364,12 @@ fn sync_from_peer_chunked(
         Err(TipError::Unreachable(e)) => return Err(e),
         Err(TipError::Unsupported(_)) => return legacy_sync_from_peer(peer_addr, chain),
     };
+    stage_tip(chain, &tip, chunk, |from, count| fetch_range(peer_addr, net, from, count))
+}
+
+fn stage_tip(chain: &mut Blockchain, tip: &PeerTip, chunk: u64,
+    mut fetch: impl FnMut(u64, u32) -> Result<Vec<Block>, String>) -> Result<bool, String> {
+    let net = chain.network;
     if tip.work <= chain.total_chainwork() {
         return Ok(false);
     }
@@ -330,10 +378,11 @@ fn sync_from_peer_chunked(
     if local_len == 0 {
         return Err("local chain is empty".into());
     }
-    let mut probe = local_len - 1;
+    let mut probe = (local_len - 1).min(tip.height);
     let mut step = 1u64;
     let ancestor = loop {
-        let theirs = fetch_range(peer_addr, net, probe, 1)?;
+        let theirs = fetch(probe, 1)?;
+        if theirs.len() != 1 { return Err("missing ancestor probe".into()); }
         let same = theirs
             .first()
             .is_some_and(|b| b.height == probe && b.hash() == chain.blocks[probe as usize].hash());
@@ -348,42 +397,32 @@ fn sync_from_peer_chunked(
     };
 
     let chunk = chunk.clamp(1, MAX_RANGE_BLOCKS as u64);
-    let mut fetched: Vec<Block> = Vec::new();
-    let mut next = ancestor + 1;
-    while next <= tip.height {
-        let batch = fetch_range(peer_addr, net, next, chunk as u32)?;
-        if batch.is_empty() {
-            break;
-        }
-        if batch[0].height != next {
-            return Err(format!(
-                "peer returned blocks starting at #{} but #{next} was requested",
-                batch[0].height
-            ));
-        }
-        next += batch.len() as u64;
-        fetched.extend(batch);
+    let mut staged = if ancestor + 1 == local_len { chain.clone() } else {
+        Blockchain::from_parts(net, chain.blocks[..=ancestor as usize].to_vec(), vec![])
+            .map_err(|e| e.to_string())?
+    };
+    staged.mempool = Default::default();
+    while staged.height() < tip.height {
+        let count = chunk.min(tip.height - staged.height()) as u32;
+        let page = fetch(staged.height() + 1, count)?;
+        append_range(&mut staged, page, count)?;
     }
-    if fetched.is_empty() {
-        return Ok(false);
+    if staged.tip().map_err(|e| e.to_string())?.hash_hex() != tip.hash_hex
+        || staged.total_chainwork() != tip.work {
+        return Err("downloaded chain differs from advertised tip".into());
     }
+    chain.adopt_verified(staged.blocks, staged.utxo_set);
+    Ok(true)
+}
 
-    if ancestor + 1 == local_len && fetched.len() <= FAST_APPEND_MAX_BLOCKS {
-        for block in fetched {
-            chain
-                .append_block(block)
-                .map_err(|e| format!("peer block rejected: {e}"))?;
-        }
-        return Ok(true);
+fn append_range(staged: &mut Blockchain, blocks: Vec<Block>, requested: u32) -> Result<(), String> {
+    if blocks.is_empty() || blocks.len() > requested as usize {
+        return Err("incomplete or oversized block range".into());
     }
-
-    let mut candidate: Vec<Block> = chain.blocks[..=(ancestor as usize)].to_vec();
-    candidate.extend(fetched);
-    match chain.replace_chain(candidate) {
-        Ok(adopted) => Ok(adopted),
-        Err(ChainError::InsufficientChainwork) => Ok(false),
-        Err(e) => Err(format!("peer chain rejected: {e}")),
+    for block in blocks {
+        staged.append_block(block).map_err(|e| e.to_string())?;
     }
+    Ok(())
 }
 
 /// Fetch a peer's pending (unconfirmed) transactions.
@@ -392,7 +431,8 @@ pub fn fetch_peer_mempool(peer_addr: &str, network: Network) -> Result<Vec<Trans
     send_message(&mut stream, &P2pMessage::GetMempool, network)
         .map_err(|e| format!("failed to send GetMempool: {e}"))?;
     match read_message(&mut stream, network) {
-        Ok(P2pMessage::Mempool(txs)) => Ok(txs),
+        Ok(P2pMessage::Mempool(txs)) if txs.len() <= crate::mempool::MAX_MEMPOOL_TXS => Ok(txs),
+        Ok(P2pMessage::Mempool(_)) => Err("mempool response exceeds entry limit".into()),
         Ok(other) => Err(format!("unexpected response to GetMempool: {other:?}")),
         Err(e) => Err(format!(
             "peer did not answer GetMempool (older node?): {e}"
@@ -403,23 +443,7 @@ pub fn fetch_peer_mempool(peer_addr: &str, network: Network) -> Result<Vec<Trans
 /// Add transactions to `chain`'s mempool, skipping duplicates / invalid ones (children whose parents
 /// arrive later in the list are retried). Returns how many were newly accepted.
 pub fn absorb_transactions(chain: &mut Blockchain, txs: Vec<Transaction>) -> usize {
-    let mut accepted = 0usize;
-    let mut pending = txs;
-    loop {
-        let before = accepted;
-        let mut retry = Vec::new();
-        for tx in pending {
-            match chain.add_to_mempool(tx.clone()) {
-                Ok(_) => accepted += 1,
-                Err(_) => retry.push(tx),
-            }
-        }
-        if retry.is_empty() || accepted == before {
-            break;
-        }
-        pending = retry;
-    }
-    accepted
+    chain.requeue_mempool_txs(txs)
 }
 
 /// Pull a peer's pending transactions into `chain`'s mempool. Returns how many were newly accepted.
@@ -443,7 +467,10 @@ fn legacy_sync_from_peer(peer_addr: &str, chain: &mut Blockchain) -> Result<bool
     let peer_work = match read_message(&mut stream, net)
         .map_err(|e| format!("failed to read Headers: {e}"))?
     {
-        P2pMessage::Headers(headers) => verified_headers_work(&headers)?,
+        P2pMessage::Headers(headers) => {
+            let genesis = chain.blocks.first().ok_or("local chain is empty")?.hash();
+            verify_headers(&headers, &mut crate::headers::HeaderChain::new(net, genesis))?
+        }
         other => return Err(format!("unexpected response to GetHeaders: {other:?}")),
     };
 
@@ -671,20 +698,25 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                 }
                 P2pMessage::Pong(_) => {}
                 P2pMessage::GetHeaders { from_height } => {
-                    let headers: Vec<BlockHeader> = state
-                        .lock()
-                        .unwrap()
-                        .blocks
-                        .iter()
-                        .filter(|b| b.height >= from_height)
-                        .map(|b| b.header.clone())
-                        .collect();
-                    let _ = send_message(&mut stream, &P2pMessage::Headers(headers), network);
+                    let response = {
+                        let guard = state.lock().unwrap();
+                        let start = usize::try_from(from_height).unwrap_or(usize::MAX);
+                        let blocks = guard.blocks.get(start..).unwrap_or_default();
+                        let page = bounded_page(blocks.iter().map(|b| &b.header), MAX_MESSAGE_BYTES);
+                        if page.len() == blocks.len() { P2pMessage::Headers(page) }
+                        else { P2pMessage::Ack("use GetBlocksRange".into()) }
+                    };
+                    let _ = send_message(&mut stream, &response, network);
                 }
                 P2pMessage::Headers(_) => {}
                 P2pMessage::GetBlocks => {
-                    let blocks = state.lock().unwrap().blocks.clone();
-                    let _ = send_message(&mut stream, &P2pMessage::Blocks(blocks), network);
+                    let response = {
+                        let guard = state.lock().unwrap();
+                        let page = bounded_page(guard.blocks.iter(), MAX_MESSAGE_BYTES);
+                        if page.len() == guard.blocks.len() { P2pMessage::Blocks(page) }
+                        else { P2pMessage::Ack("use GetBlocksRange".into()) }
+                    };
+                    let _ = send_message(&mut stream, &response, network);
                 }
                 P2pMessage::Blocks(blocks) => {
                     let mut guard = state.lock().unwrap();
@@ -831,41 +863,19 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                     let _ = send_message(&mut stream, &msg, network);
                 }
                 P2pMessage::GetBlocksRange { from_height, max } => {
-                    let max = (max as usize).clamp(1, MAX_RANGE_BLOCKS);
-                    let candidates: Vec<Block> = {
+                    let out = {
                         let guard = state.lock().unwrap();
-                        guard
-                            .blocks
-                            .iter()
-                            .skip(from_height as usize)
-                            .take(max)
-                            .cloned()
-                            .collect()
+                        let start = usize::try_from(from_height).unwrap_or(usize::MAX);
+                        bounded_page(guard.blocks.get(start..).unwrap_or_default().iter()
+                            .take((max as usize).min(MAX_RANGE_BLOCKS)), MAX_RESPONSE_BYTES)
                     };
-                    let mut total = 0usize;
-                    let mut out: Vec<Block> = Vec::with_capacity(candidates.len());
-                    for block in candidates {
-                        let size = serde_json::to_vec(&block).map(|v| v.len()).unwrap_or(0);
-                        if !out.is_empty() && total + size > MAX_RESPONSE_BYTES {
-                            break;
-                        }
-                        total += size;
-                        out.push(block);
-                    }
                     let _ = send_message(&mut stream, &P2pMessage::Blocks(out), network);
                 }
                 P2pMessage::GetMempool => {
-                    let candidates = state.lock().unwrap().mempool.transactions();
-                    let mut total = 0usize;
-                    let mut out: Vec<Transaction> = Vec::with_capacity(candidates.len());
-                    for tx in candidates {
-                        let size = serde_json::to_vec(&tx).map(|v| v.len()).unwrap_or(0);
-                        if total + size > MAX_RESPONSE_BYTES {
-                            break;
-                        }
-                        total += size;
-                        out.push(tx);
-                    }
+                    let out = {
+                        let guard = state.lock().unwrap();
+                        bounded_page(guard.mempool.relay_order().into_iter(), MAX_RESPONSE_BYTES)
+                    };
                     let _ = send_message(&mut stream, &P2pMessage::Mempool(out), network);
                 }
                 P2pMessage::Tip { .. } | P2pMessage::Mempool(_) => {}
@@ -961,4 +971,30 @@ mod tests {
         assert_eq!(broadcast_block(&addr, &block, NET).unwrap(), "block accepted");
         assert!(fetch_peer_mempool(&addr, NET).unwrap().is_empty());
     }
+    #[test]
+    fn short_pages_complete_and_stale_snapshots_leave_state_intact() {
+        let miner = wallet("range");
+        let remote = mined_chain(&miner, 4);
+        let mut local = mined_chain(&wallet("other branch"), 1);
+        let before = local.tip().unwrap().hash();
+        let mut tip = PeerTip {height: remote.height(), hash_hex: remote.tip().unwrap().hash_hex(), work: remote.total_chainwork()};
+        let page = |from:u64, _:u32| Ok(remote.blocks.iter().skip(from as usize).take(1).cloned().collect());
+        assert!(stage_tip(&mut local,&tip,4,|from,n| if from==3 {Ok(vec![])} else {page(from,n)}).is_err());
+        assert_eq!(local.tip().unwrap().hash(),before);
+        tip.work = tip.work.saturating_add(U256::ONE);
+        assert!(stage_tip(&mut local,&tip,4,page).is_err());
+        assert_eq!(local.tip().unwrap().hash(),before);
+        tip.work=remote.total_chainwork();
+        tip.hash_hex = before.iter().map(|b|format!("{b:02x}")).collect();
+        assert!(stage_tip(&mut local,&tip,4,page).is_err());
+        tip.hash_hex = remote.tip().unwrap().hash_hex();
+        assert!(stage_tip(&mut local,&tip,4,page).unwrap());
+        assert_eq!(local.utxo_set.utxos, remote.utxo_set.utxos);
+        assert!(append_range(&mut local,remote.blocks[..2].to_vec(),1).is_err());
+        let storage=temp_storage("header-page");
+        storage.save_chain(&remote).unwrap();
+        assert_eq!(storage.header_page(1,2).unwrap(),remote.blocks[1..3].iter().map(|b|hex::encode(b.header.serialize_bytes())).collect::<Vec<_>>());
+        assert!(storage.header_page(5,2).unwrap().is_empty());
+    }
+
 }

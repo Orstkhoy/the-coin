@@ -1,6 +1,7 @@
 package com.thecoin.wallet.miner
 
 import com.thecoin.wallet.crypto.CoinAddress
+import com.thecoin.wallet.crypto.CoinWire
 import com.thecoin.wallet.crypto.CoinParams
 import com.thecoin.wallet.crypto.CryptoUtils
 import com.thecoin.wallet.crypto.formatCoins
@@ -50,7 +51,7 @@ data class MinerTelemetry(
 
 /**
  * Native multi-threaded Android SHA-256d Proof-of-Work CPU Miner.
- * Builds canonical The Coin v2 blocks (coinbase + Merkle root + 80-byte Bitcoin header),
+ * Builds canonical The Coin v2 blocks (coinbase + Merkle root + 88-byte COIN header),
  * auto-switches when a peer finds a newer tip, and submits mined blocks directly via TCP `CON2` P2P.
  */
 class CoinMinerEngine(
@@ -128,8 +129,11 @@ class CoinMinerEngine(
                     val bits = bitsHex.removePrefix("0x").removePrefix("0X").toLong(16)
                     val target32 = CryptoUtils.bitsToTarget(bits)
                     val subsidy = computeSubsidy(nextHeight)
-                    val tipTs = status.recentBlocks.firstOrNull()?.timestamp ?: 0L
-                    val blockTs = maxOf(System.currentTimeMillis() / 1000L, tipTs + 1L)
+                    val times = status.recentBlocks.take(11).map { it.timestamp }.sorted()
+                    require(times.size.toLong() == minOf(11L, nextHeight)) { "Incomplete MTP window" }
+                    val now = System.currentTimeMillis() / 1000L
+                    val blockTs = maxOf(now, times[times.size / 2] + 1)
+                    require(blockTs <= now + 7200) { "Waiting for a permissible block timestamp" }
 
                     _state.value = _state.value.copy(
                         targetHeight = nextHeight,
@@ -175,7 +179,7 @@ class CoinMinerEngine(
 
                     val winning = foundNonce.get()
                     if (winning >= 0L && running.get()) {
-                        val headerBytes = encodeHeader(0x2000_0000, prevHash32, merkleRoot, blockTs, bits, winning)
+                        val headerBytes = CoinWire.header(0x2000_0000, prevHash32, merkleRoot, blockTs, bits, winning)
                         val blockHashHex = CryptoUtils.sha256d(headerBytes).toHex()
                         val blockJson = serializeBlockJson(
                             height = nextHeight,
@@ -189,7 +193,7 @@ class CoinMinerEngine(
                         )
                         val ack = runCatching { p2p.broadcastBlockJson(blockJson) }
                             .getOrElse { "broadcast error: ${it.message}" }
-                        val accepted = ack.contains("accepted", ignoreCase = true)
+                        val accepted = ack == "block accepted"
                         if (accepted) {
                             val cur = _state.value
                             _state.value = cur.copy(
@@ -234,23 +238,25 @@ class CoinMinerEngine(
         foundNonce: AtomicLong,
     ) {
         val md = MessageDigest.getInstance("SHA-256")
-        val header = encodeHeader(version, prevHash32, merkleRoot32, timestamp, bits, 0L)
+        val header = CoinWire.header(version, prevHash32, merkleRoot32, timestamp, bits, 0L)
         val batchSize = 65_536L
 
         while (running.get() && !stale.get() && foundNonce.get() < 0L) {
             val start = nonceCursor.getAndAdd(batchSize)
-            if (start > 0xFFFF_FFFFL) {
+            if (start < 0L || start > Long.MAX_VALUE - batchSize) {
                 stale.set(true)
                 break
             }
-            val end = minOf(start + batchSize, 0x1_0000_0000L)
+            val end = start + batchSize
+            // Batch starts are aligned to 2^16, so the high word is constant for this batch.
+            for (i in 4..7) header[80 + i] = (start ushr (8 * i)).toByte()
             var localCount = 0L
             var n = start
             while (n < end) {
-                header[76] = (n and 0xFF).toByte()
-                header[77] = ((n ushr 8) and 0xFF).toByte()
-                header[78] = ((n ushr 16) and 0xFF).toByte()
-                header[79] = ((n ushr 24) and 0xFF).toByte()
+                header[80] = (n and 0xFF).toByte()
+                header[81] = ((n ushr 8) and 0xFF).toByte()
+                header[82] = ((n ushr 16) and 0xFF).toByte()
+                header[83] = ((n ushr 24) and 0xFF).toByte()
 
                 md.reset()
                 val first = md.digest(header)
@@ -269,71 +275,6 @@ class CoinMinerEngine(
             }
             hashesCounter.addAndGet(localCount)
         }
-    }
-
-    private data class CoinbaseBuilt(
-        val scriptSigPushBytes: ByteArray,
-        val payoutValue: Long,
-        val payoutOpsJson: String,
-        val payoutScriptBytes: ByteArray,
-        val txid32: ByteArray,
-    )
-
-    /** Construct a canonical The Coin coinbase transaction whose `txid` matches `src/transaction.rs` bit-for-bit. */
-    private fun buildCoinbase(payoutAddress: String, subsidy: Long, height: Long): CoinbaseBuilt {
-        val tag = "the-coin-android-v0.7.1".toByteArray(Charsets.UTF_8)
-        val pushData = ByteBuffer.allocate(8 + tag.size)
-            .order(ByteOrder.LITTLE_ENDIAN)
-            .putLong(height)
-            .put(tag)
-            .array()
-
-        val decoded = CoinAddress.decode(payoutAddress)
-        val (opsJson, scriptBytes) = when (decoded) {
-            is CoinAddress.DecodedAddress.P2wpkh -> {
-                val arr = decoded.hash20.joinToString(",") { (it.toInt() and 0xFF).toString() }
-                """["OpFalse",{"PushBytes":[$arr]}]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)
-            }
-            is CoinAddress.DecodedAddress.P2tr -> {
-                val arr = decoded.xOnly32.joinToString(",") { (it.toInt() and 0xFF).toString() }
-                """["Op1",{"PushBytes":[$arr]}]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)
-            }
-            is CoinAddress.DecodedAddress.P2pkh -> {
-                val arr = decoded.hash20.joinToString(",") { (it.toInt() and 0xFF).toString() }
-                """["OpDup","OpHash160",{"PushBytes":[$arr]},"OpEqualVerify","OpCheckSig"]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)
-            }
-            is CoinAddress.DecodedAddress.P2sh -> {
-                val arr = decoded.hash20.joinToString(",") { (it.toInt() and 0xFF).toString() }
-                """["OpHash160",{"PushBytes":[$arr]},"OpEqual"]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)
-            }
-        }
-
-        // Exact `Transaction::serialize_base()` layout from `src/transaction.rs`:
-        // version(u32 LE) | inputs_len(u32 LE) | [prev_txid(32) | prev_vout(u32 LE) | sig_len(u32 LE) | sig_bytes | seq(u32 LE)]
-        // outputs_len(u32 LE) | [value(u64 LE) | spk_len(u32 LE) | spk_bytes] | lock_time(u64 LE)
-        val sigScriptBytes = encodePushBytesScript(pushData)
-        val buf = ByteArrayOutputStream().apply {
-            write(le32(2)) // version = 2
-            write(le32(1)) // 1 input
-            write(ByteArray(32)) // prev_txid = 0x00*32
-            write(le32(0xFFFF_FFFFL)) // prev_vout = u32::MAX
-            write(le32(sigScriptBytes.size.toLong()))
-            write(sigScriptBytes)
-            write(le32(0xFFFF_FFFFL)) // SEQUENCE_FINAL
-            write(le32(1)) // 1 output
-            write(le64(subsidy))
-            write(le32(scriptBytes.size.toLong()))
-            write(scriptBytes)
-            write(le64(0L)) // lock_time = 0
-        }.toByteArray()
-
-        return CoinbaseBuilt(pushData, subsidy, opsJson, scriptBytes, CryptoUtils.sha256d(buf))
-    }
-
-    private fun encodePushBytesScript(data: ByteArray): ByteArray = when {
-        data.size < 0x4c -> byteArrayOf(data.size.toByte()) + data
-        data.size <= 0xff -> byteArrayOf(0x4c, data.size.toByte()) + data
-        else -> byteArrayOf(0x4d, (data.size and 0xff).toByte(), ((data.size ushr 8) and 0xff).toByte()) + data
     }
 
     private fun serializeBlockJson(
@@ -375,32 +316,81 @@ class CoinMinerEngine(
         }""".trimIndent()
     }
 
-    private fun encodeHeader(
-        version: Int,
-        prevHash32: ByteArray,
-        merkleRoot32: ByteArray,
-        timestamp: Long,
-        bits: Long,
-        nonce: Long,
-    ): ByteArray = ByteBuffer.allocate(80).order(ByteOrder.LITTLE_ENDIAN).apply {
-        putInt(version)
-        put(prevHash32)
-        put(merkleRoot32)
-        putInt((timestamp and 0xFFFF_FFFFL).toInt())
-        putInt((bits and 0xFFFF_FFFFL).toInt())
-        putInt((nonce and 0xFFFF_FFFFL).toInt())
-    }.array()
-
     private fun computeSubsidy(height: Long): Long {
         val halvings = (height / 210_000L).toInt()
         return if (halvings >= 64) 0L else CoinParams.INITIAL_SUBSIDY ushr halvings
     }
 
-    private fun le32(v: Long): ByteArray =
-        ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt((v and 0xFFFF_FFFFL).toInt()).array()
+    internal companion object {
+        internal data class CoinbaseBuilt(
+            val scriptSigPushBytes: ByteArray,
+            val payoutValue: Long,
+            val payoutOpsJson: String,
+            val txid32: ByteArray,
+        )
 
-    private fun le64(v: Long): ByteArray =
-        ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array()
+        /** Construct a canonical The Coin coinbase transaction whose `txid` matches `src/transaction.rs` bit-for-bit. */
+        internal fun buildCoinbase(payoutAddress: String, subsidy: Long, height: Long): CoinbaseBuilt {
+            val tag = "the-coin-android-v0.7.1".toByteArray(Charsets.UTF_8)
+            val pushData = ByteBuffer.allocate(8 + tag.size)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .putLong(height)
+                .put(tag)
+                .array()
+
+            val decoded = CoinAddress.decode(payoutAddress)
+            val (opsJson, wireScript) = when (decoded) {
+                is CoinAddress.DecodedAddress.P2wpkh -> {
+                    val arr = decoded.hash20.joinToString(",") { (it.toInt() and 0xFF).toString() }
+                    """["OpFalse",{"PushBytes":[$arr]}]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)
+                }
+                is CoinAddress.DecodedAddress.P2wsh -> {
+                    val arr = decoded.hash32.joinToString(",") { (it.toInt() and 0xFF).toString() }
+                    """["OpFalse",{"PushBytes":[$arr]}]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)
+                }
+                is CoinAddress.DecodedAddress.P2tr -> {
+                    val arr = decoded.xOnly32.joinToString(",") { (it.toInt() and 0xFF).toString() }
+                    """["Op1",{"PushBytes":[$arr]}]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)
+                }
+                is CoinAddress.DecodedAddress.P2pkh -> {
+                    val arr = decoded.hash20.joinToString(",") { (it.toInt() and 0xFF).toString() }
+                    """["OpDup","OpHash160",{"PushBytes":[$arr]},"OpEqualVerify","OpCheckSig"]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)
+                }
+                is CoinAddress.DecodedAddress.P2sh -> {
+                    val arr = decoded.hash20.joinToString(",") { (it.toInt() and 0xFF).toString() }
+                    """["OpHash160",{"PushBytes":[$arr]},"OpEqual"]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)
+                }
+            }
+
+            // Exact `Transaction::serialize_base()` layout from `src/transaction.rs`:
+            // version(u32 LE) | inputs_len(u32 LE) | [prev_txid(32) | prev_vout(u32 LE) | sig_len(u32 LE) | sig_bytes | seq(u32 LE)]
+            // outputs_len(u32 LE) | [value(u64 LE) | spk_len(u32 LE) | spk_bytes] | lock_time(u64 LE)
+            val sigScriptBytes = CoinWire.push(pushData)
+            val scriptBytes = CoinWire.script(wireScript)
+            val buf = ByteArrayOutputStream().apply {
+                write(le32(2)) // version = 2
+                write(le32(1)) // 1 input
+                write(ByteArray(32)) // prev_txid = 0x00*32
+                write(le32(0xFFFF_FFFFL)) // prev_vout = u32::MAX
+                write(le32(sigScriptBytes.size.toLong()))
+                write(sigScriptBytes)
+                write(le32(0xFFFF_FFFFL)) // SEQUENCE_FINAL
+                write(le32(1)) // 1 output
+                write(le64(subsidy))
+                write(le32(scriptBytes.size.toLong()))
+                write(scriptBytes)
+                write(le64(0L)) // lock_time = 0
+            }.toByteArray()
+
+            return CoinbaseBuilt(pushData, subsidy, opsJson, CryptoUtils.sha256d(buf))
+        }
+
+        private fun le32(v: Long): ByteArray =
+            ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt((v and 0xFFFF_FFFFL).toInt()).array()
+
+        private fun le64(v: Long): ByteArray =
+            ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array()
+    }
 
     fun log(level: String, message: String) {
         val prev = _state.value

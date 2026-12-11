@@ -1,5 +1,7 @@
 FROM rust:slim AS builder
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends g++ && rm -rf /var/lib/apt/lists/*
+COPY .cargo/config.toml .cargo/config.toml
 COPY Cargo.toml Cargo.lock ./
 COPY vendor ./vendor
 COPY mobile/core ./mobile/core

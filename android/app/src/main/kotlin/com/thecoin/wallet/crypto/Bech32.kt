@@ -20,6 +20,7 @@ object CoinAddress {
 
     sealed class DecodedAddress {
         data class P2wpkh(val hash20: ByteArray) : DecodedAddress()
+        data class P2wsh(val hash32: ByteArray) : DecodedAddress()
         data class P2tr(val xOnly32: ByteArray) : DecodedAddress()
         data class P2pkh(val hash20: ByteArray) : DecodedAddress()
         data class P2sh(val hash20: ByteArray) : DecodedAddress()
@@ -63,6 +64,8 @@ object CoinAddress {
             return when {
                 witVer == 0 && program.size == 20 && specConst == BECH32_CONST ->
                     DecodedAddress.P2wpkh(program)
+                witVer == 0 && program.size == 32 && specConst == BECH32_CONST ->
+                    DecodedAddress.P2wsh(program)
                 witVer == 1 && program.size == 32 && specConst == BECH32M_CONST ->
                     DecodedAddress.P2tr(program)
                 else -> error("Unsupported SegWit/Taproot version=$witVer len=${program.size}")
@@ -84,6 +87,7 @@ object CoinAddress {
     /** Build raw Bitcoin scriptPubKey bytes for any supported COIN address. */
     fun scriptPubKeyForAddress(address: String): ByteArray = when (val d = decode(address)) {
         is DecodedAddress.P2wpkh -> byteArrayOf(0x00, 0x14) + d.hash20
+        is DecodedAddress.P2wsh -> byteArrayOf(0x00, 0x20) + d.hash32
         is DecodedAddress.P2tr -> byteArrayOf(0x51, 0x20) + d.xOnly32
         is DecodedAddress.P2pkh -> byteArrayOf(0x76, 0xA9.toByte(), 0x14) + d.hash20 + byteArrayOf(0x88.toByte(), 0xAC.toByte())
         is DecodedAddress.P2sh -> byteArrayOf(0xA9.toByte(), 0x14) + d.hash20 + byteArrayOf(0x87.toByte())

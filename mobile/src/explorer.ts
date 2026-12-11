@@ -53,12 +53,27 @@ export async function inspectTx(c:Config,txid:string){
   const tx=await api(c,'tx/'+id(txid));
   if(tx.txid!==txid)throw new Error('Explorer returned another transaction.');
   let proof:boolean|null=null;
+  let confirmations=integer(tx.confirmations);
+  let proofMessage='No inclusion proof yet';
   if(tx.spv_proof){
-    const block=await api(c,'block/'+id(tx.block_hash));
-    integer(block.nonce);
-    proof=await engine<boolean>('proof',{txid,blockHash:tx.block_hash,proof:tx.spv_proof,block});
+    const status=await api(c,'status');
+    const tipHeight=integer(status.height),blockHeight=integer(tx.block_height);
+    const session=await engine<number>('proofStart',{network:c.network,tipHeight,tipHash:id(status.best_hash),blockHeight,blockHash:id(tx.block_hash)});
+    try {
+      for(let from=0;from<=tipHeight;){
+        const count=Math.min(512,tipHeight-from+1);
+        const page=await api(c,'headers?from='+from+'&count='+count);
+        if(page.from!==from||!Array.isArray(page.headers)||page.headers.length!==count)throw new Error('Incomplete header page.');
+        from=await engine<number>('proofPage',{session,from,headers:page.headers});
+      }
+      proof=await engine<boolean>('proof',{session,txid,proof:tx.spv_proof});
+      proofMessage=proof?'Merkle inclusion verified from network genesis to the reported tip':'Invalid inclusion proof';
+      if(proof)confirmations=tipHeight-blockHeight+1;
+    } catch(e) {
+      proofMessage='Header verification unavailable: '+(e instanceof Error?e.message:String(e));
+    } finally {await engine('proofCancel',{session}).catch(()=>{});}
   }
-  return {txid,proof,status:String(tx.status),confirmations:integer(tx.confirmations),block:tx.block_hash as string|undefined,memos:(tx.memos||[]) as string[]};
+  return {txid,proof,proofMessage,status:String(tx.status),confirmations,block:tx.block_hash as string|undefined,memos:(tx.memos||[]) as string[]};
 }
 export type Snapshot={utxos:Utxo[];activity:Activity[];height:number;rate:number;receive:number;change:number;usedReceive:number;usedChange:number};
 export async function discover(c:Config,account:Account,fixed:boolean,active:()=>boolean):Promise<Snapshot>{

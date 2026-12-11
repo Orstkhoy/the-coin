@@ -104,6 +104,10 @@ impl U256 {
     }
 
     pub fn div_u64(self, rhs: u64) -> Self {
+        self.div_rem_u64(rhs).0
+    }
+
+    fn div_rem_u64(self, rhs: u64) -> (Self, u64) {
         assert!(rhs != 0, "division by zero");
         let mut out = [0u64; 4];
         let mut rem = 0u128;
@@ -112,7 +116,7 @@ impl U256 {
             out[i] = (cur / rhs as u128) as u64;
             rem = cur % rhs as u128;
         }
-        Self(out)
+        (Self(out), rem as u64)
     }
 
     /// Integer division `self / rhs` (binary long division, exact for 256-bit targets).
@@ -253,6 +257,17 @@ pub fn calculate_next_bits(
     target_timespan_secs: u64,
     pow_limit_bits: u32,
 ) -> u32 {
+    let denominator = target_timespan_secs.max(1);
+    let elapsed = actual_timespan_secs.clamp((denominator / 4).max(1), denominator.saturating_mul(4));
+    let (whole, rem) = bits_to_target(last_bits).div_rem_u64(denominator);
+    let fraction = (u128::from(rem) * u128::from(elapsed)) / u128::from(denominator);
+    let target = whole.mul_u64(elapsed).saturating_add(U256::from_u64(fraction as u64));
+    target_to_bits(target.max(U256::ONE).min(bits_to_target(pow_limit_bits)))
+}
+
+// Historical v0.7.3 retarget rounding must remain reproducible before activation.
+pub(crate) fn legacy_next_bits(last_bits: u32, actual_timespan_secs: u64,
+    target_timespan_secs: u64, pow_limit_bits: u32) -> u32 {
     let min_span = (target_timespan_secs / 4).max(1);
     let max_span = target_timespan_secs.saturating_mul(4).max(1);
     let clamped = actual_timespan_secs.clamp(min_span, max_span);
@@ -289,4 +304,25 @@ pub fn difficulty_ratio(bits: u32, pow_limit_bits: u32) -> f64 {
             + (u.0[3] as f64)
     };
     to_f64(lim) / to_f64(cur)
+}
+
+#[cfg(test)]
+mod retarget_tests {
+    use super::*;
+    #[test]
+    fn exact_identity_under_intermediate_overflow_and_lower_bound() {
+        for bits in [0x20701234, 0x1f76abcd, 0x1d01ffff] {
+            for span in [7, 37, 127, 6000, 7200, 86400] {
+                assert_eq!(calculate_next_bits(bits, span, span, 0x207fffff), bits);
+                let mut last = U256::ZERO;
+                for elapsed in [0, 1, span / 4, span / 2, span, span * 2, span * 4, u64::MAX] {
+                    let target = bits_to_target(calculate_next_bits(bits, elapsed, span, 0x207fffff));
+                    assert!(target >= last && target <= bits_to_target(0x207fffff));
+                    last = target;
+                }
+            }
+        }
+        assert_eq!(bits_to_target(calculate_next_bits(0x01010000, 1, 6000, 0x207fffff)), U256::ONE);
+        assert_ne!(legacy_next_bits(0x20701234, 37, 37, 0x207fffff), 0x20701234);
+    }
 }

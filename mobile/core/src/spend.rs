@@ -135,20 +135,21 @@ pub(super) fn run(v:&Value)->Result<Value>{
             let tx=finalize_psbt(&mut p)?;
             let raw=bitcoin::consensus::encode::serialize_hex(&tx);
             let native=Transaction::from_bitcoin_hex(&raw).map_err(|e|e.to_string())?;
-            for i in 0..prev.len(){native.verify_input_with_prevouts(i,&prev).map_err(|e|format!("Input {i}: {e}"))?;}
+            for i in 0..prev.len(){native.verify_wallet_input(i,&prev,net).map_err(|e|format!("Input {i}: {e}"))?;}
             return Ok(json!({"hex":raw,"txid":native.txid_hex(),"vsize":native.vsize()}));
         }
         "bump"=>{
             let inputs=prevouts(&p)?;
             let a=account(v)?;
-            if a.network!=net || !p.unsigned_tx.input.iter().all(|i|i.sequence.is_rbf()){return Err("Transaction does not signal RBF on this network".into());}
+            if a.network!=net || !p.unsigned_tx.input.iter().any(|i|i.sequence.is_rbf()){return Err("Transaction does not signal RBF on this network".into());}
             let old=Transaction::from_bitcoin_hex(string(v,"previousHex")?).map_err(|e|e.to_string())?;
             let mut unsigned=old.to_bitcoin_tx();
             for i in &mut unsigned.input{i.script_sig=Default::default();i.witness=Default::default();}
             if unsigned!=p.unsigned_tx{return Err("Saved transaction differs from original PSBT".into());}
             let old_fee=inputs.iter().map(|o|o.value).sum::<u64>()-p.unsigned_tx.output.iter().map(|o|o.value.to_sat()).sum::<u64>();
             let rate:u64=arg(v,"rate")?;
-            let fee=rate.checked_mul(old.vsize() as u64+2).filter(|n|*n>old_fee).ok_or("Choose a higher replacement fee rate")?;
+            if !(1..=1_000_000).contains(&rate) {return Err("Invalid replacement fee rate".into());}
+            let fee=rate.checked_mul(signed_vbytes(&p, &a)?.max(old.vsize() as u64)).filter(|n|*n>old_fee).ok_or("Choose a higher replacement fee rate")?;
             let expected=a.derive_address(true,index(v,"changeIndex")?)?;
             let change=p.unsigned_tx.output.last_mut().filter(|o|o.script_pubkey==expected.script_pubkey).ok_or("Original payment has no wallet change")?;
             if p.outputs.len()<2{return Err("No change available for a replacement".into());}
