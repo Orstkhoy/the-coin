@@ -1,15 +1,20 @@
 use clap::{Parser, Subcommand};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use the_coin::blockchain::Blockchain;
 use the_coin::constants::{format_coins, parse_coins, Network, COIN_NAME, COIN_TICKER};
 use the_coin::crypto::{decode_address, hash_to_hex, is_valid_address, AddressType, DecodedAddress};
 use the_coin::difficulty::difficulty_ratio;
-use the_coin::explorer::run_explorer;
+use the_coin::explorer::{run_explorer, run_explorer_with_state};
 use the_coin::merkle::verify_merkle_proof;
-use the_coin::network::{broadcast_block, broadcast_tx, run_node, sync_from_peer, sync_mempool_from_peer};
+use the_coin::network::{
+    broadcast_block, broadcast_tx, run_node, run_node_with_state, sync_from_peer,
+    sync_mempool_from_peer,
+};
 use the_coin::rpc::run_rpc_server;
 use the_coin::script::Script;
 use the_coin::storage::Storage;
@@ -181,6 +186,27 @@ fn resolve_address(store: &WalletStore, input: &str, network: Network) -> Result
     Err(format!(
         "'{input}' is neither a known wallet label nor a valid {COIN_NAME} ({network:?}) address"
     ))
+}
+
+/// Convert a P2P bind address (such as `0.0.0.0:8333` or `[::]:8333`) into a local loopback
+/// address suitable for co-located Explorer -> P2P transaction relay.
+fn loopback_relay_addr(listen_addr: &str) -> String {
+    if let Ok(sock) = listen_addr.parse::<SocketAddr>() {
+        if sock.ip().is_unspecified() {
+            return match sock {
+                SocketAddr::V4(_) => format!("127.0.0.1:{}", sock.port()),
+                SocketAddr::V6(_) => format!("[::1]:{}", sock.port()),
+            };
+        }
+        return sock.to_string();
+    }
+    if let Some(port) = listen_addr.strip_prefix("0.0.0.0:") {
+        return format!("127.0.0.1:{port}");
+    }
+    if let Some(port) = listen_addr.strip_prefix("[::]:") {
+        return format!("[::1]:{port}");
+    }
+    listen_addr.to_string()
 }
 
 fn run() -> Result<(), String> {
@@ -461,13 +487,21 @@ fn run() -> Result<(), String> {
                 let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
                 format!("0.0.0.0:{port}")
             });
+            let p2p_relay_addr = loopback_relay_addr(&p2p_listen);
+            let shared_state = Arc::new(Mutex::new(chain));
+            let p2p_state = Arc::clone(&shared_state);
             let p2p_storage = storage.clone();
             std::thread::spawn(move || {
-                if let Err(e) = run_node(&p2p_listen, peers, p2p_storage) {
+                if let Err(e) = run_node_with_state(&p2p_listen, peers, p2p_storage, p2p_state) {
                     eprintln!("[Serve][P2P] Error: {e}");
                 }
             });
-            run_explorer(&web_addr, storage)?;
+            run_explorer_with_state(
+                &web_addr,
+                storage,
+                Some(shared_state),
+                Some(p2p_relay_addr),
+            )?;
         }
 
         Commands::Mempool => {

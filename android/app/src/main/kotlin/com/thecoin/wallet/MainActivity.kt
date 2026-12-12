@@ -90,8 +90,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.setForeground(true)
+    }
+
     override fun onStop() {
         super.onStop()
+        viewModel.setForeground(false)
         if (viewModel.ui.value.vaultEncrypted && viewModel.ui.value.vaultUnlocked) {
             viewModel.lockVault()
         }

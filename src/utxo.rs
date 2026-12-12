@@ -1,6 +1,7 @@
 //! Unspent Transaction Output (UTXO) set with coinbase maturity enforcement,
 //! Script VM validation, and Legacy/SegWit/Taproot transaction construction.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use thiserror::Error;
 
@@ -25,7 +26,7 @@ pub enum UtxoError {
 }
 
 /// Metadata stored per unspent output (matching Bitcoin Core's `Coin` struct).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UtxoEntry {
     pub output: TxOutput,
     pub height: u64,
@@ -34,7 +35,7 @@ pub struct UtxoEntry {
 }
 
 /// In-memory index of all currently unspent transaction outputs.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UtxoSet {
     pub(crate) median_time_past: u64,
     pub utxos: BTreeMap<OutPoint, UtxoEntry>,
@@ -43,6 +44,13 @@ pub struct UtxoSet {
 impl UtxoSet {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn from_map(utxos: BTreeMap<OutPoint, UtxoEntry>) -> Self {
+        Self {
+            median_time_past: 0,
+            utxos,
+        }
     }
 
     pub fn get(&self, outpoint: &OutPoint) -> Option<&UtxoEntry> {

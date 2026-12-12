@@ -7,7 +7,7 @@
 //! - SPV Merkle inclusion proofs & clean chain reorg handling
 
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 use crate::block::{current_unix_timestamp, Block, BlockHeader};
@@ -101,9 +101,29 @@ pub struct Blockchain {
     pub blocks: Vec<Block>,
     pub utxo_set: UtxoSet,
     pub mempool: Mempool,
+    block_hash_index: HashMap<Hash256, usize>,
+    max_timestamp_prefix: Vec<u64>,
 }
 
 impl Blockchain {
+    fn build_block_hash_index(blocks: &[Block]) -> HashMap<Hash256, usize> {
+        let mut index = HashMap::with_capacity(blocks.len());
+        for (height, block) in blocks.iter().enumerate() {
+            index.insert(block.hash(), height);
+        }
+        index
+    }
+
+    fn build_max_timestamp_prefix(blocks: &[Block]) -> Vec<u64> {
+        let mut prefix = Vec::with_capacity(blocks.len());
+        let mut running_max = 0u64;
+        for block in blocks {
+            running_max = running_max.max(block.header.timestamp);
+            prefix.push(running_max);
+        }
+        prefix
+    }
+
     /// Initialize a public fair-launch blockchain with the canonical hardcoded Genesis Block for `network`.
     pub fn init_canonical_genesis(network: Network) -> Self {
         let genesis = canonical_genesis_block(network);
@@ -114,11 +134,16 @@ impl Blockchain {
                 .expect("canonical genesis outputs are unique");
         }
         utxo_set.median_time_past = genesis.header.timestamp;
+        let blocks = vec![genesis];
+        let block_hash_index = Self::build_block_hash_index(&blocks);
+        let max_timestamp_prefix = Self::build_max_timestamp_prefix(&blocks);
         Self {
             network,
-            blocks: vec![genesis],
+            blocks,
             utxo_set,
             mempool: Mempool::new(),
+            block_hash_index,
+            max_timestamp_prefix,
         }
     }
 
@@ -138,12 +163,17 @@ impl Blockchain {
         }
 
         utxo_set.median_time_past = genesis.header.timestamp;
+        let blocks = vec![genesis];
+        let block_hash_index = Self::build_block_hash_index(&blocks);
+        let max_timestamp_prefix = Self::build_max_timestamp_prefix(&blocks);
         Ok((
             Self {
                 network,
-                blocks: vec![genesis],
+                blocks,
                 utxo_set,
                 mempool: Mempool::new(),
+                block_hash_index,
+                max_timestamp_prefix,
             },
             attempts,
         ))
@@ -156,14 +186,59 @@ impl Blockchain {
         pending_txs: Vec<Transaction>,
     ) -> Result<Self, ChainError> {
         let utxo_set = Self::verify_blocks(&blocks, network)?;
+        let block_hash_index = Self::build_block_hash_index(&blocks);
+        let max_timestamp_prefix = Self::build_max_timestamp_prefix(&blocks);
         let mut chain = Self {
             network,
             blocks,
             utxo_set,
             mempool: Mempool::new(),
+            block_hash_index,
+            max_timestamp_prefix,
         };
         chain.requeue_mempool_txs(pending_txs);
         Ok(chain)
+    }
+
+    /// Construct a `Blockchain` from trusted persisted state without re-verifying historical signatures.
+    /// Validates non-empty blocks and canonical genesis on public networks, and rebuilds in-memory indexes.
+    pub fn from_trusted_parts(
+        network: Network,
+        blocks: Vec<Block>,
+        mut utxo_set: UtxoSet,
+        mempool: Mempool,
+    ) -> Result<Self, ChainError> {
+        if blocks.is_empty() {
+            return Err(ChainError::EmptyChain);
+        }
+        if matches!(network, Network::Mainnet | Network::Testnet)
+            && blocks[0].hash() != canonical_genesis_block(network).hash()
+        {
+            return Err(ChainError::GenesisMismatch);
+        }
+        utxo_set.median_time_past = Self::median_time_past(&blocks);
+        let block_hash_index = Self::build_block_hash_index(&blocks);
+        let max_timestamp_prefix = Self::build_max_timestamp_prefix(&blocks);
+        Ok(Self {
+            network,
+            blocks,
+            utxo_set,
+            mempool,
+            block_hash_index,
+            max_timestamp_prefix,
+        })
+    }
+
+    /// O(1) lookup of a block by its header hash.
+    pub fn block_by_hash(&self, hash: &Hash256) -> Option<&Block> {
+        self.block_hash_index
+            .get(hash)
+            .and_then(|&height| self.blocks.get(height))
+    }
+
+    /// O(1) lookup of a block's height by its header hash.
+    pub fn height_by_hash(&self, hash: &Hash256) -> Option<usize> {
+        self.block_hash_index.get(hash).copied()
     }
 
     pub fn tip(&self) -> Result<&Block, ChainError> {
@@ -200,12 +275,25 @@ impl Blockchain {
 
     /// Calculate the required compact target `nBits` for the next block (including 24h ceiling throttle).
     pub fn next_bits(&self) -> u32 {
-        Self::expected_bits_for_slice(&self.blocks, self.network)
+        self.emission_status().effective_bits
     }
 
     /// Snapshot of the consensus-enforced 24-hour emission ceiling & 10x throttle for the next block.
     pub fn emission_status(&self) -> EmissionThrottleStatus {
-        Self::emission_status_for_slice(&self.blocks, self.network)
+        let params = self.network.params();
+        let timestamp = |i: usize| self.blocks[i].header.timestamp;
+        let interval = params.retarget_interval as usize;
+        let base_bits = (interval..=self.blocks.len()).step_by(interval).fold(
+            params.initial_bits,
+            |base, boundary| Self::retarget(base, boundary, &timestamp, self.network),
+        );
+        Self::emission_with_prefix(
+            self.blocks.len(),
+            timestamp,
+            Some(&self.max_timestamp_prefix),
+            self.network,
+            base_bits,
+        )
     }
 
     // The first epoch ignores the launch gap between genesis and block one.
@@ -231,6 +319,16 @@ impl Blockchain {
     }
 
     fn emission(len: usize, timestamp: impl Fn(usize) -> u64, network: Network, base_bits: u32) -> EmissionThrottleStatus {
+        Self::emission_with_prefix(len, timestamp, None, network, base_bits)
+    }
+
+    fn emission_with_prefix(
+        len: usize,
+        timestamp: impl Fn(usize) -> u64,
+        max_timestamp_prefix: Option<&[u64]>,
+        network: Network,
+        base_bits: u32,
+    ) -> EmissionThrottleStatus {
         let params = network.params();
         let base_bits = if len == 0 { params.genesis_bits } else { base_bits };
         let total_mined_units = total_mined_supply(len.saturating_sub(1) as u64, params.halving_interval);
@@ -242,6 +340,13 @@ impl Blockchain {
         let mut blocks_in_24h = 0usize;
         let mut oldest_ts_in_window: Option<u64> = None;
         for height in (1..len).rev() {
+            if exact {
+                if let Some(max_ts) = max_timestamp_prefix.and_then(|p| p.get(height).copied()) {
+                    if ref_ts.checked_sub(max_ts).is_some_and(|age| age >= window) {
+                        break;
+                    }
+                }
+            }
             let time = timestamp(height);
             let inside = if exact {
                 ref_ts.checked_sub(time).is_some_and(|age| age < window)
@@ -289,10 +394,6 @@ impl Blockchain {
             blocks_in_24h,
             cooldown_secs,
         }
-    }
-
-    fn expected_bits_for_slice(blocks: &[Block], network: Network) -> u32 {
-        Self::emission_status_for_slice(blocks, network).effective_bits
     }
 
     /// Validate and insert a transaction into the smart mempool (with RBF + CPFP support).
@@ -582,7 +683,7 @@ impl Blockchain {
             self.blocks.last().unwrap().height + 1
         };
         let expected_prev = self.blocks.last().map(Block::hash).unwrap_or([0u8; 32]);
-        let expected_bits = Self::expected_bits_for_slice(&self.blocks, self.network);
+        let expected_bits = self.next_bits();
         let mtp = Self::median_time_past(&self.blocks);
 
         if expected_height == 0 && self.network != Network::Regtest
@@ -603,8 +704,14 @@ impl Blockchain {
 
         let confirmed_ids: HashSet<Hash256> =
             block.transactions.iter().map(Transaction::txid).collect();
+        let new_height = self.blocks.len();
+        let new_hash = block.hash();
+        let new_ts = block.header.timestamp;
+        let prev_max = self.max_timestamp_prefix.last().copied().unwrap_or(0);
         self.utxo_set = next_utxos;
         self.blocks.push(block);
+        self.block_hash_index.insert(new_hash, new_height);
+        self.max_timestamp_prefix.push(prev_max.max(new_ts));
         self.utxo_set.median_time_past = Self::median_time_past(&self.blocks);
         self.mempool.prune_after_block(
             &confirmed_ids,
@@ -651,6 +758,8 @@ impl Blockchain {
             .collect();
         displaced_txs.extend(self.mempool.transactions());
 
+        self.block_hash_index = Self::build_block_hash_index(&candidate_blocks);
+        self.max_timestamp_prefix = Self::build_max_timestamp_prefix(&candidate_blocks);
         self.blocks = candidate_blocks;
         self.utxo_set = new_utxos;
         self.mempool = Mempool::new();
@@ -682,12 +791,21 @@ impl Blockchain {
         let now = current_unix_timestamp();
         let mut base = network.params().initial_bits;
         let times = |i: usize| blocks[i].header.timestamp;
+        let mut max_ts_prefix = Vec::with_capacity(blocks.len());
         let mut prev_hash = [0; 32];
         for (idx, block) in blocks.iter().enumerate() {
-            let expected = Self::incremental_bits(idx, &times, network, &mut base);
+            let expected = Self::incremental_bits_with_prefix(
+                idx,
+                &times,
+                Some(&max_ts_prefix),
+                network,
+                &mut base,
+            );
             let mtp = Self::median_time_past(&blocks[..idx]);
             Self::validate_and_apply_block(block, idx as u64, prev_hash, expected, mtp,
                 network, &mut utxo_set, now)?;
+            let prev_max = max_ts_prefix.last().copied().unwrap_or(0);
+            max_ts_prefix.push(prev_max.max(block.header.timestamp));
             prev_hash = block.hash();
         }
         utxo_set.median_time_past = Self::median_time_past(blocks);
@@ -695,10 +813,20 @@ impl Blockchain {
     }
 
     pub(crate) fn incremental_bits(len: usize, times: &impl Fn(usize) -> u64, network: Network, base: &mut u32) -> u32 {
+        Self::incremental_bits_with_prefix(len, times, None, network, base)
+    }
+
+    fn incremental_bits_with_prefix(
+        len: usize,
+        times: &impl Fn(usize) -> u64,
+        max_timestamp_prefix: Option<&[u64]>,
+        network: Network,
+        base: &mut u32,
+    ) -> u32 {
         if len != 0 && len % network.params().retarget_interval as usize == 0 {
             *base = Self::retarget(*base, len, times, network);
         }
-        Self::emission(len, times, network, *base).effective_bits
+        Self::emission_with_prefix(len, times, max_timestamp_prefix, network, *base).effective_bits
     }
 
     pub(crate) fn check_header(header: &BlockHeader, height: u64, expected_prev_hash: Hash256,
@@ -944,5 +1072,118 @@ mod protocol_tests {
         assert_eq!(rival.next_bits(), chain.next_bits());
         assert_eq!(rival.utxo_set.utxos, chain.utxo_set.utxos);
         assert!(rival.replace_chain(chain.blocks).is_err());
+    }
+
+    #[test]
+    fn block_hash_index_matches_after_append_replace_and_trusted_parts() {
+        let net = Network::Regtest;
+        let alice = Wallet::generate(None, AddressType::Segwit, net);
+        let bob = Wallet::generate(None, AddressType::Legacy, net);
+
+        let mut chain = Blockchain::init_canonical_genesis(net);
+        let genesis_hash = chain.blocks[0].hash();
+        assert_eq!(chain.height_by_hash(&genesis_hash), Some(0));
+        assert_eq!(chain.block_by_hash(&genesis_hash).unwrap().height, 0);
+        assert_eq!(chain.height_by_hash(&[0xaa; 32]), None);
+        assert!(chain.block_by_hash(&[0xaa; 32]).is_none());
+
+        let mut rival = chain.clone();
+        let (orphan_block, _) = rival.mine_block(&bob.address).unwrap();
+        let orphan_hash = orphan_block.hash();
+        assert_eq!(rival.height_by_hash(&orphan_hash), Some(1));
+        assert_eq!(rival.block_by_hash(&orphan_hash).unwrap().hash(), orphan_hash);
+
+        // Append 4 blocks to main chain and verify O(1) hash index on every block.
+        let mut hashes = vec![genesis_hash];
+        for h in 1..=4 {
+            let (blk, _) = chain.mine_block(&alice.address).unwrap();
+            let bh = blk.hash();
+            hashes.push(bh);
+            assert_eq!(chain.height_by_hash(&bh), Some(h));
+            assert_eq!(chain.block_by_hash(&bh).unwrap().height, h as u64);
+        }
+
+        // Reorg rival onto the longer chain: orphan hash must vanish, new hashes must resolve.
+        assert!(rival.replace_chain(chain.blocks.clone()).unwrap());
+        assert_eq!(rival.height_by_hash(&orphan_hash), None);
+        assert!(rival.block_by_hash(&orphan_hash).is_none());
+        for (h, bh) in hashes.iter().enumerate() {
+            assert_eq!(rival.height_by_hash(bh), Some(h));
+            assert_eq!(rival.block_by_hash(bh).unwrap().height, h as u64);
+        }
+
+        // from_trusted_parts rebuilds hash index and enforces non-empty + canonical genesis checks.
+        let trusted = Blockchain::from_trusted_parts(
+            net,
+            chain.blocks.clone(),
+            chain.utxo_set.clone(),
+            Mempool::new(),
+        )
+        .unwrap();
+        for (h, bh) in hashes.iter().enumerate() {
+            assert_eq!(trusted.height_by_hash(bh), Some(h));
+            assert_eq!(trusted.block_by_hash(bh).unwrap().hash(), *bh);
+        }
+        assert!(matches!(
+            Blockchain::from_trusted_parts(net, vec![], UtxoSet::new(), Mempool::new()),
+            Err(ChainError::EmptyChain)
+        ));
+        assert!(matches!(
+            Blockchain::from_trusted_parts(
+                Network::Mainnet,
+                chain.blocks.clone(),
+                UtxoSet::new(),
+                Mempool::new(),
+            ),
+            Err(ChainError::GenesisMismatch)
+        ));
+    }
+
+    #[test]
+    fn emission_with_max_timestamp_prefix_matches_brute_force_across_non_monotone_timestamps() {
+        let net = Network::Regtest;
+        let window = net.params().daily_window_secs;
+        let base_bits = net.params().initial_bits;
+
+        // Build a synthetic non-monotone timestamp history with regressions, plateaus,
+        // exact boundary hits (ref_ts - window), upper outliers (> ref_ts), and multi-day jumps.
+        let mut history = vec![1_700_000_000u64];
+        let mut prefix = vec![history[0]];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for h in 1..750usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let ts = match h % 17 {
+                // Deliberate backward dip far below running max
+                0 => prefix[h - 1].saturating_sub(window / 2 + (seed % 5000)),
+                // Deliberate large forward jump (ages out old blocks)
+                5 => prefix[h - 1] + window + 1000 + (seed % 10_000),
+                // Exact boundary hit relative to previous max
+                11 => prefix[h - 1].saturating_sub(window),
+                // Small jitter (both negative and positive) around linear trend
+                _ => {
+                    let trend = 1_700_000_000u64 + (h as u64) * 3_500;
+                    let jitter = (seed % 40_000) as i64 - 20_000;
+                    trend.saturating_add_signed(jitter)
+                }
+            };
+            history.push(ts);
+            prefix.push(prefix[h - 1].max(ts));
+
+            let brute = Blockchain::emission_with_prefix(
+                history.len(),
+                |i| history[i],
+                None,
+                net,
+                base_bits,
+            );
+            let fast = Blockchain::emission_with_prefix(
+                history.len(),
+                |i| history[i],
+                Some(&prefix),
+                net,
+                base_bits,
+            );
+            assert_eq!(fast, brute, "mismatch at height {h}");
+        }
     }
 }
