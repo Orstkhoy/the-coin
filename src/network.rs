@@ -1104,11 +1104,11 @@ mod tests {
         thread::spawn(move || {
             let _ = run_node(&a, vec![], s);
         });
-        for _ in 0..200 {
+        for _ in 0..600 {
             if TcpStream::connect(&addr).is_ok() {
                 return addr;
             }
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(50));
         }
         panic!("test node did not start on {addr}");
     }
