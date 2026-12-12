@@ -6,22 +6,159 @@
 //! - `getbalance`, `getnewaddress`, `sendtoaddress`, `generatetoaddress`
 //! - `getmerkleproof`, `validateaddress`
 
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 const MAX_RPC_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_RPC: usize = 32;
+const MAX_RPC_REQ_PER_MIN: u32 = 120;
+const RPC_READ_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_GENERATE_BLOCKS: u64 = 100;
 
 struct RpcConnGuard(Arc<AtomicUsize>);
 impl Drop for RpcConnGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+fn load_or_create_rpc_credentials(data_dir: &Path) -> Result<String, String> {
+    if let (Ok(user), Ok(pass)) = (
+        std::env::var("THE_COIN_RPC_USER"),
+        std::env::var("THE_COIN_RPC_PASSWORD"),
+    ) {
+        if !user.is_empty() && !pass.is_empty() {
+            println!("[RPC] Using HTTP Basic Auth credentials from environment variables");
+            return Ok(format!("{user}:{pass}"));
+        }
+    }
+
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| format!("failed to create RPC data_dir: {e}"))?;
+    let mut secret = [0u8; 32];
+    OsRng.fill_bytes(&mut secret);
+    let creds = format!("__cookie__:{}", hex::encode(secret));
+    let cookie_path = data_dir.join(".cookie");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&cookie_path)
+            .map_err(|e| format!("failed to create RPC cookie file: {e}"))?;
+        file.write_all(creds.as_bytes())
+            .map_err(|e| format!("failed to write RPC cookie file: {e}"))?;
+        std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to set permissions on RPC cookie file: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&cookie_path, creds.as_bytes())
+            .map_err(|e| format!("failed to write RPC cookie file: {e}"))?;
+    }
+
+    println!(
+        "[RPC] Generated HTTP Basic Auth cookie at {}",
+        cookie_path.display()
+    );
+    Ok(creds)
+}
+
+fn expected_basic_auth_header(credentials: &str) -> String {
+    format!("Basic {}", BASE64_STANDARD.encode(credentials.as_bytes()))
+}
+
+fn extract_host_without_port(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            port_str.parse::<u16>().ok()?;
+        }
+        return Some(host);
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.contains(':') {
+            return None;
+        }
+        port_str.parse::<u16>().ok()?;
+        if host.is_empty() {
+            return None;
+        }
+        Some(host)
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn is_valid_rpc_host(host_header: &str, bind_host: &str) -> bool {
+    let Some(host) = extract_host_without_port(host_header) else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" {
+        return true;
+    }
+    let configured = extract_host_without_port(bind_host).unwrap_or("");
+    !configured.is_empty()
+        && configured != "0.0.0.0"
+        && configured != "::"
+        && host.eq_ignore_ascii_case(configured)
+}
+
+fn allow_rpc_ip(map: &mut HashMap<String, (Instant, u32)>, ip: &str, max_per_min: u32) -> bool {
+    let now = Instant::now();
+    if map.len() > 4096 {
+        map.retain(|_, (ts, _)| now.duration_since(*ts).as_secs() < 60);
+    }
+    let entry = map.entry(ip.to_string()).or_insert((now, 0));
+    if now.duration_since(entry.0).as_secs() >= 60 {
+        *entry = (now, 1);
+        true
+    } else {
+        entry.1 += 1;
+        entry.1 <= max_per_min
+    }
+}
+
+fn send_rpc_http_error(stream: &mut TcpStream, status: &str, extra_headers: &str, code: i32, msg: &str) {
+    let body = json!({
+        "result": Value::Null,
+        "error": { "code": code, "message": msg },
+        "id": Value::Null,
+    })
+    .to_string();
+    let resp = format!(
+        "HTTP/1.1 {status}
+{extra_headers}Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
 }
 
 use crate::constants::{format_coins, parse_coins, UNITS_PER_COIN};
@@ -60,12 +197,18 @@ pub fn run_rpc_server(
     storage: Storage,
     passphrase: Option<String>,
 ) -> Result<(), String> {
+    let credentials = load_or_create_rpc_credentials(storage.data_dir())?;
+    let expected_auth = Arc::new(expected_basic_auth_header(&credentials));
+    let bind_host = Arc::new(listen_addr.to_string());
+
     let listener = TcpListener::bind(listen_addr)
         .map_err(|e| format!("failed to bind RPC server on {listen_addr}: {e}"))?;
     println!("[RPC] The Coin JSON-RPC server listening on http://{listen_addr}");
-    println!("[RPC] Example: curl -X POST http://{listen_addr} -d '{{\"method\":\"getblockchaininfo\",\"params\":[]}}'");
+    println!("[RPC] Example: curl -u __cookie__:<cookie> -H 'Content-Type: application/json' -X POST http://{listen_addr} -d '{{\"method\":\"getblockchaininfo\",\"params\":[]}}'");
 
     let active = Arc::new(AtomicUsize::new(0));
+    let rate_map: Arc<Mutex<HashMap<String, (Instant, u32)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let storage = Arc::new(storage);
     let passphrase = Arc::new(passphrase);
 
@@ -83,22 +226,55 @@ pub fn run_rpc_server(
         let guard = RpcConnGuard(Arc::clone(&active));
         let st = Arc::clone(&storage);
         let pp = Arc::clone(&passphrase);
+        let auth = Arc::clone(&expected_auth);
+        let bh = Arc::clone(&bind_host);
+        let rm = Arc::clone(&rate_map);
         thread::spawn(move || {
             let _guard = guard;
-            handle_http_connection(&mut stream, &st, pp.as_deref());
+            handle_http_connection(
+                &mut stream,
+                &st,
+                pp.as_deref(),
+                &auth,
+                &bh,
+                &rm,
+                MAX_RPC_REQ_PER_MIN,
+            );
         });
     }
     Ok(())
 }
 
-fn handle_http_connection(stream: &mut TcpStream, storage: &Storage, passphrase: Option<&str>) {
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+fn handle_http_connection(
+    stream: &mut TcpStream,
+    storage: &Storage,
+    passphrase: Option<&str>,
+    expected_auth: &str,
+    bind_host: &str,
+    rate_map: &Mutex<HashMap<String, (Instant, u32)>>,
+    max_req_per_min: u32,
+) {
+    let deadline = Instant::now() + RPC_READ_DEADLINE;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
 
-    // Read until we have the complete HTTP headers (\r\n\r\n).
+    // Read until we have the complete HTTP headers (\r\n\r\n) within the total deadline.
     let header_end = loop {
+        let now = Instant::now();
+        if now >= deadline {
+            send_rpc_http_error(
+                stream,
+                "408 Request Timeout",
+                "",
+                -32600,
+                "Connection read deadline exceeded",
+            );
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => return,
             Ok(n) => {
@@ -107,31 +283,183 @@ fn handle_http_connection(stream: &mut TcpStream, storage: &Storage, passphrase:
                     break pos + 4;
                 }
                 if raw.len() > 65536 {
+                    send_rpc_http_error(
+                        stream,
+                        "431 Request Header Fields Too Large",
+                        "",
+                        -32600,
+                        "HTTP headers too large",
+                    );
                     return;
                 }
             }
         }
     };
 
-    let headers_str = String::from_utf8_lossy(&raw[..header_end]);
-    let mut content_length: usize = 0;
-    let mut expect_continue = false;
-    for line in headers_str.lines() {
-        let lower = line.to_ascii_lowercase();
-        if let Some(val) = lower.strip_prefix("content-length:") {
-            content_length = val.trim().parse().unwrap_or(0);
-        } else if lower.starts_with("expect:") && lower.contains("100-continue") {
-            expect_continue = true;
+    let peer_ip = stream
+        .peer_addr()
+        .ok()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    {
+        let mut guard = rate_map.lock().unwrap();
+        if !allow_rpc_ip(&mut guard, &peer_ip, max_req_per_min) {
+            send_rpc_http_error(
+                stream,
+                "429 Too Many Requests",
+                "",
+                -32000,
+                "RPC rate limit exceeded",
+            );
+            return;
         }
     }
 
-    if content_length > MAX_RPC_BODY_BYTES {
-        let msg = r#"{"result":null,"error":{"code":-32600,"message":"RPC payload exceeds 4 MiB limit"},"id":null}"#;
-        let resp = format!(
-            "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
-            msg.len()
+    let headers_str = String::from_utf8_lossy(&raw[..header_end]);
+    let mut lines = headers_str.lines();
+    let request_line = lines.next().unwrap_or("");
+    let method = request_line.split_whitespace().next().unwrap_or("");
+
+    let mut content_length: Option<usize> = None;
+    let mut expect_continue = false;
+    let mut auth_header: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut host_header: Option<String> = None;
+    let mut has_origin = false;
+
+    for line in lines {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = name.trim();
+        let val = val.trim();
+        if key.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                send_rpc_http_error(
+                    stream,
+                    "400 Bad Request",
+                    "",
+                    -32600,
+                    "Duplicate Content-Length header",
+                );
+                return;
+            }
+            let Ok(parsed) = val.parse::<usize>() else {
+                send_rpc_http_error(
+                    stream,
+                    "400 Bad Request",
+                    "",
+                    -32600,
+                    "Invalid Content-Length header",
+                );
+                return;
+            };
+            content_length = Some(parsed);
+        } else if key.eq_ignore_ascii_case("expect")
+            && val.to_ascii_lowercase().contains("100-continue")
+        {
+            expect_continue = true;
+        } else if key.eq_ignore_ascii_case("authorization") {
+            auth_header = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("content-type") {
+            content_type = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("host") {
+            if host_header.is_some() {
+                send_rpc_http_error(
+                    stream,
+                    "400 Bad Request",
+                    "",
+                    -32600,
+                    "Duplicate Host header",
+                );
+                return;
+            }
+            host_header = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("origin") {
+            has_origin = true;
+        }
+    }
+
+    // DNS rebinding defense: validate Host header against loopback / configured bind host.
+    let valid_host = host_header
+        .as_deref()
+        .is_some_and(|h| is_valid_rpc_host(h, bind_host));
+    if !valid_host {
+        send_rpc_http_error(
+            stream,
+            "403 Forbidden",
+            "",
+            -32600,
+            "Forbidden: invalid Host header",
         );
-        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    // CSRF defense: reject any browser cross-origin request with an Origin header.
+    if has_origin {
+        send_rpc_http_error(
+            stream,
+            "403 Forbidden",
+            "",
+            -32600,
+            "Forbidden: Origin header not permitted",
+        );
+        return;
+    }
+
+    // Constant-time HTTP Basic Auth check.
+    let authed = auth_header
+        .as_deref()
+        .is_some_and(|h| crate::desktop::constant_time_eq(h.as_bytes(), expected_auth.as_bytes()));
+    if !authed {
+        send_rpc_http_error(
+            stream,
+            "401 Unauthorized",
+            "WWW-Authenticate: Basic realm=\"the-coin-rpc\"\r\n",
+            -32600,
+            "Unauthorized",
+        );
+        return;
+    }
+
+    // Enforce POST method.
+    if method != "POST" {
+        send_rpc_http_error(
+            stream,
+            "405 Method Not Allowed",
+            "Allow: POST\r\n",
+            -32600,
+            "Only POST method is allowed",
+        );
+        return;
+    }
+
+    // Enforce Content-Type: application/json.
+    let is_json_ct = content_type
+        .as_deref()
+        .and_then(|ct| ct.split(';').next())
+        .map(str::trim)
+        .is_some_and(|m| m.eq_ignore_ascii_case("application/json"));
+    if !is_json_ct {
+        send_rpc_http_error(
+            stream,
+            "415 Unsupported Media Type",
+            "",
+            -32600,
+            "Content-Type must be application/json",
+        );
+        return;
+    }
+
+    let content_length = content_length.unwrap_or(0);
+    if content_length > MAX_RPC_BODY_BYTES {
+        send_rpc_http_error(
+            stream,
+            "413 Payload Too Large",
+            "",
+            -32600,
+            "RPC payload exceeds 4 MiB limit",
+        );
         return;
     }
 
@@ -141,6 +469,18 @@ fn handle_http_connection(stream: &mut TcpStream, storage: &Storage, passphrase:
     }
 
     while raw.len() - header_end < content_length {
+        let now = Instant::now();
+        if now >= deadline {
+            send_rpc_http_error(
+                stream,
+                "408 Request Timeout",
+                "",
+                -32600,
+                "Connection read deadline exceeded",
+            );
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => raw.extend_from_slice(&chunk[..n]),
@@ -351,6 +691,11 @@ pub fn dispatch_rpc(
                 .first()
                 .and_then(|v| v.as_u64())
                 .ok_or("params: [nblocks, address]")?;
+            if nblocks > MAX_GENERATE_BLOCKS {
+                return Err(format!(
+                    "generatetoaddress nblocks cannot exceed {MAX_GENERATE_BLOCKS}"
+                ));
+            }
             let target = params
                 .get(1)
                 .and_then(|v| v.as_str())
@@ -697,15 +1042,7 @@ pub fn dispatch_rpc(
 
             let mut tx_outs = Vec::new();
             for (addr, amt_val) in outs_obj {
-                let units = if let Some(s) = amt_val.as_str() {
-                    parse_coins(s)?
-                } else if let Some(f) = amt_val.as_f64() {
-                    (f * UNITS_PER_COIN as f64).round() as u64
-                } else if let Some(u) = amt_val.as_u64() {
-                    u
-                } else {
-                    return Err("invalid output amount".into());
-                };
+                let units = parse_psbt_output_amount(amt_val)?;
                 let spk = bitcoin_script_from_address(addr, chain.network)?;
                 tx_outs.push(TxOut {
                     value: Amount::from_sat(units),
@@ -869,4 +1206,272 @@ fn tx_to_rpc_json(
         "confirmations": confirmations,
         "hex": raw_hex,
     })
+}
+
+fn parse_psbt_float_amount(f: f64) -> Result<u64, String> {
+    if !f.is_finite() || f < 0.0 {
+        return Err("output amount must be a finite non-negative number".into());
+    }
+    let scaled = f * UNITS_PER_COIN as f64;
+    if !scaled.is_finite() || scaled < 0.0 || scaled > crate::constants::MAX_SUPPLY as f64 {
+        return Err("output amount out of range".into());
+    }
+    Ok(scaled.round() as u64)
+}
+
+fn parse_psbt_output_amount(amt_val: &Value) -> Result<u64, String> {
+    if let Some(s) = amt_val.as_str() {
+        parse_coins(s)
+    } else if let Some(f) = amt_val.as_f64() {
+        parse_psbt_float_amount(f)
+    } else {
+        Err("invalid output amount".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blockchain::Blockchain;
+    use crate::constants::Network;
+    use crate::wallet::Wallet;
+
+    fn temp_rpc_storage(tag: &str) -> Storage {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "the-coin-rpc-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let storage = Storage::new(dir);
+        let chain = Blockchain::init_canonical_genesis(Network::Regtest);
+        storage.save_chain(&chain).unwrap();
+        storage
+    }
+
+    fn send_raw_rpc(
+        storage: Storage,
+        expected_auth: &str,
+        bind_host: &str,
+        raw_req: &str,
+        max_per_min: u32,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let auth = expected_auth.to_string();
+        let bh = bind_host.to_string();
+        let server = thread::spawn(move || {
+            let rm = Mutex::new(HashMap::new());
+            let (mut stream, _) = listener.accept().unwrap();
+            handle_http_connection(&mut stream, &storage, None, &auth, &bh, &rm, max_per_min);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(raw_req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        server.join().unwrap();
+        resp
+    }
+
+    #[test]
+    fn rpc_cookie_generation_sets_0600_and_prefix() {
+        let storage = temp_rpc_storage("cookie");
+        // Ensure env vars do not override this test when unset
+        let creds = load_or_create_rpc_credentials(storage.data_dir()).unwrap();
+        if std::env::var("THE_COIN_RPC_USER").is_err() {
+            assert!(creds.starts_with("__cookie__:"));
+            let cookie_path = storage.data_dir().join(".cookie");
+            assert_eq!(std::fs::read_to_string(&cookie_path).unwrap(), creds);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&cookie_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+    }
+
+    #[test]
+    fn rpc_http_security_checks() {
+        let auth = expected_basic_auth_header("__cookie__:deadbeef");
+        let body = r#"{"method":"getblockcount","params":[]}"#;
+
+        // 1. Missing auth -> 401 with WWW-Authenticate
+        let resp = send_raw_rpc(
+            temp_rpc_storage("noauth"),
+            &auth,
+            "127.0.0.1:8332",
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1:8332\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            120,
+        );
+        assert!(resp.starts_with("HTTP/1.1 401 Unauthorized"));
+        assert!(resp.contains("WWW-Authenticate: Basic realm=\"the-coin-rpc\""));
+
+        // 2. Wrong auth -> 401
+        let bad_auth = expected_basic_auth_header("__cookie__:wrong");
+        let resp = send_raw_rpc(
+            temp_rpc_storage("badauth"),
+            &auth,
+            "127.0.0.1:8332",
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1:8332\r\nAuthorization: {bad_auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            120,
+        );
+        assert!(resp.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        // 3. Valid auth -> 200
+        let resp = send_raw_rpc(
+            temp_rpc_storage("ok"),
+            &auth,
+            "127.0.0.1:8332",
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1:8332\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            120,
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+
+        // 4. Non-POST method -> 405
+        let resp = send_raw_rpc(
+            temp_rpc_storage("get"),
+            &auth,
+            "127.0.0.1:8332",
+            &format!(
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1:8332\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n"
+            ),
+            120,
+        );
+        assert!(resp.starts_with("HTTP/1.1 405 Method Not Allowed"));
+
+        // 5. Wrong Content-Type -> 415
+        let resp = send_raw_rpc(
+            temp_rpc_storage("ct"),
+            &auth,
+            "127.0.0.1:8332",
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1:8332\r\nAuthorization: {auth}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            120,
+        );
+        assert!(resp.starts_with("HTTP/1.1 415 Unsupported Media Type"));
+
+        // 6. Origin header -> 403 CSRF defense
+        let resp = send_raw_rpc(
+            temp_rpc_storage("origin"),
+            &auth,
+            "127.0.0.1:8332",
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1:8332\r\nOrigin: https://evil.example\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            120,
+        );
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 7. Invalid Host header -> 403 DNS rebinding defense
+        let resp = send_raw_rpc(
+            temp_rpc_storage("host"),
+            &auth,
+            "127.0.0.1:8332",
+            &format!(
+                "POST / HTTP/1.1\r\nHost: rebind.evil.example:8332\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            120,
+        );
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 8. Duplicate Content-Length -> 400
+        let resp = send_raw_rpc(
+            temp_rpc_storage("dupcl"),
+            &auth,
+            "127.0.0.1:8332",
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1:8332\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len(),
+                body.len()
+            ),
+            120,
+        );
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"));
+    }
+
+    #[test]
+    fn rpc_rate_limiting_returns_429() {
+        let storage = temp_rpc_storage("ratelimit");
+        let auth = expected_basic_auth_header("__cookie__:rate");
+        let body = r#"{"method":"getblockcount","params":[]}"#;
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:8332\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let auth_clone = auth.clone();
+        let server = thread::spawn(move || {
+            let rm = Mutex::new(HashMap::new());
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                handle_http_connection(&mut stream, &storage, None, &auth_clone, "127.0.0.1:8332", &rm, 1);
+            }
+        });
+
+        let mut c1 = TcpStream::connect(addr).unwrap();
+        c1.write_all(req.as_bytes()).unwrap();
+        let mut r1 = String::new();
+        c1.read_to_string(&mut r1).unwrap();
+        assert!(r1.starts_with("HTTP/1.1 200 OK"));
+
+        let mut c2 = TcpStream::connect(addr).unwrap();
+        c2.write_all(req.as_bytes()).unwrap();
+        let mut r2 = String::new();
+        c2.read_to_string(&mut r2).unwrap();
+        assert!(r2.starts_with("HTTP/1.1 429 Too Many Requests"));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn generatetoaddress_caps_nblocks_at_100() {
+        let storage = temp_rpc_storage("gencap");
+        let w = Wallet::generate(None, AddressType::Segwit, Network::Regtest);
+        let err = dispatch_rpc(
+            "generatetoaddress",
+            &[json!(101), json!(w.address)],
+            &storage,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("100"));
+    }
+
+    #[test]
+    fn createpsbt_rejects_negative_nan_and_infinite_amounts() {
+        assert!(parse_psbt_float_amount(-1.0).is_err());
+        assert!(parse_psbt_float_amount(f64::NAN).is_err());
+        assert!(parse_psbt_float_amount(f64::INFINITY).is_err());
+        assert!(parse_psbt_float_amount(f64::NEG_INFINITY).is_err());
+        assert_eq!(parse_psbt_float_amount(1.5).unwrap(), 150_000_000);
+
+        let storage = temp_rpc_storage("psbtneg");
+        let w = Wallet::generate(None, AddressType::Segwit, Network::Regtest);
+        let err = dispatch_rpc(
+            "createpsbt",
+            &[json!([]), json!({ w.address: -0.5 })],
+            &storage,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("finite non-negative"));
+    }
 }

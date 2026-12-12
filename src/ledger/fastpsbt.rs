@@ -679,21 +679,40 @@ impl<'a> Psbt<'a> {
         }
 
         let input = &self.inputs[input_index];
-        if let Some(wutxo) = input.get_witness_utxo()? {
-            return Ok(wutxo.clone());
-        }
-        if let Some(nwutxo) = input.get_non_witness_utxo()? {
+        let wutxo_opt = input.get_witness_utxo()?;
+        let nwutxo_opt = input.get_non_witness_utxo()?;
+
+        if let Some(nwutxo) = nwutxo_opt {
+            let prev_txid_bytes = input.previous_txid.ok_or(PsbtError::BadValue)?;
+            let expected_txid = Txid::from_byte_array(*prev_txid_bytes);
+            let native_matches = crate::transaction::Transaction::from_bitcoin_tx(nwutxo)
+                .ok()
+                .map(|native| native.txid() == *prev_txid_bytes)
+                .unwrap_or(false);
+            if nwutxo.compute_txid() != expected_txid && !native_matches {
+                return Err(PsbtError::BadValue);
+            }
             let vout = input.output_index.ok_or(PsbtError::MissingOutputIndex)? as usize;
             if vout >= nwutxo.output.len() {
                 return Err(PsbtError::OutOfRange);
             }
-            Ok(TxOut {
-                value: nwutxo.output[vout].value,
-                script_pubkey: nwutxo.output[vout].script_pubkey.clone(),
-            })
-        } else {
-            Err(PsbtError::BadValue)
+            let nw_out = &nwutxo.output[vout];
+            if let Some(wutxo) = wutxo_opt {
+                if wutxo != nw_out {
+                    return Err(PsbtError::BadValue);
+                }
+            }
+            return Ok(TxOut {
+                value: nw_out.value,
+                script_pubkey: nw_out.script_pubkey.clone(),
+            });
         }
+
+        if let Some(wutxo) = wutxo_opt {
+            return Ok(wutxo.clone());
+        }
+
+        Err(PsbtError::BadValue)
     }
 
     // ported from rust-bitcoin
@@ -1253,3 +1272,90 @@ fn decode_participant_pubkeys(value: &[u8]) -> Result<Vec<[u8; 33]>, PsbtError> 
     Ok(pks)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::psbt_v2::PsbtV2;
+    use bitcoin::absolute::LockTime;
+    use bitcoin::psbt::Psbt as BitcoinPsbt;
+    use bitcoin::WPubkeyHash;
+
+    fn sample_prev_tx(value_sat: u64, spk: ScriptBuf) -> Transaction {
+        Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([0xaa; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(value_sat),
+                script_pubkey: spk,
+            }],
+        }
+    }
+
+    fn build_psbt_with_utxos(
+        prev_txid: Txid,
+        witness_utxo: Option<TxOut>,
+        non_witness_utxo: Option<Transaction>,
+    ) -> Vec<u8> {
+        let spk = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x11; 20]));
+        let unsigned = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: prev_txid,
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: spk,
+            }],
+        };
+        let mut psbt = BitcoinPsbt::from_unsigned_tx(unsigned).unwrap();
+        psbt.inputs[0].witness_utxo = witness_utxo;
+        psbt.inputs[0].non_witness_utxo = non_witness_utxo;
+        PsbtV2::from_bitcoin_psbt(&psbt).unwrap().serialize()
+    }
+
+    #[test]
+    fn spend_utxo_rejects_mismatched_non_witness_txid() {
+        let spk = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x22; 20]));
+        let prev_tx = sample_prev_tx(100_000, spk.clone());
+        let wrong_txid = Txid::from_byte_array([0x99; 32]);
+        let raw = build_psbt_with_utxos(wrong_txid, None, Some(prev_tx));
+        let fast = Psbt::parse(&raw).unwrap();
+        assert_eq!(fast.spend_utxo(0), Err(PsbtError::BadValue));
+    }
+
+    #[test]
+    fn spend_utxo_rejects_witness_and_non_witness_mismatch() {
+        let spk = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([0x33; 20]));
+        let prev_tx = sample_prev_tx(100_000, spk.clone());
+        let real_txid = prev_tx.compute_txid();
+        let forged_wutxo = TxOut {
+            value: Amount::from_sat(999_999),
+            script_pubkey: spk.clone(),
+        };
+        let raw = build_psbt_with_utxos(real_txid, Some(forged_wutxo), Some(prev_tx.clone()));
+        let fast = Psbt::parse(&raw).unwrap();
+        assert_eq!(fast.spend_utxo(0), Err(PsbtError::BadValue));
+
+        // Matching witness_utxo and non_witness_utxo must succeed
+        let matching_wutxo = prev_tx.output[0].clone();
+        let raw_ok = build_psbt_with_utxos(real_txid, Some(matching_wutxo.clone()), Some(prev_tx));
+        let fast_ok = Psbt::parse(&raw_ok).unwrap();
+        assert_eq!(fast_ok.spend_utxo(0), Ok(matching_wutxo));
+    }
+}

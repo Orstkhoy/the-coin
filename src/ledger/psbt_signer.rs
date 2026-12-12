@@ -13,10 +13,10 @@ use bitcoin::{
     hashes::Hash,
     key::{Keypair, TapTweak, TweakedPublicKey},
     psbt::{Input as PsbtInput, Psbt as BitcoinPsbt},
-    script::PushBytesBuf,
+    script::{Instruction, PushBytesBuf},
     secp256k1::{Message, Secp256k1, SecretKey},
     sighash::{Prevouts, SighashCache},
-    taproot, Amount, OutPoint, PublicKey, ScriptBuf, Sequence, TapLeafHash, TapNodeHash,
+    taproot, Amount, EcdsaSighashType, OutPoint, PublicKey, ScriptBuf, Sequence, TapLeafHash, TapNodeHash,
     TapSighashType, Transaction, TxIn, TxOut, Witness, XOnlyPublicKey,
 };
 use miniscript::psbt::PsbtExt;
@@ -25,7 +25,13 @@ use zeroize::Zeroizing;
 
 use crate::constants::{format_coins, Network};
 
-use super::coin_select::{select_coins, CoinCandidate, PickingStrategy, ScriptFormat};
+use super::coin_select::{
+    output_vbytes_for_script_len, select_coins_with_outputs_vbytes, CoinCandidate,
+    PickingStrategy, ScriptFormat,
+};
+
+/// Standard Bitcoin/The Coin policy maximum length for `OP_RETURN` data payloads.
+pub const MAX_MEMO_BYTES: usize = 80;
 use super::fastpsbt;
 use super::networks::{address_from_bitcoin_script, bitcoin_script_from_address};
 use super::psbt_v2::PsbtV2;
@@ -137,12 +143,34 @@ pub fn build_unsigned_psbt(
         })
         .collect();
 
-    let nb_outputs_without_change = if op_return_memo.is_some() { 2 } else { 1 };
-    let selection = select_coins(
+    let op_return_spk = if let Some(memo) = op_return_memo {
+        if memo.len() > MAX_MEMO_BYTES {
+            return Err(format!(
+                "OP_RETURN memo exceeds maximum length of {MAX_MEMO_BYTES} bytes (got {})",
+                memo.len()
+            ));
+        }
+        let push = PushBytesBuf::try_from(memo)
+            .map_err(|e| format!("OP_RETURN memo too large: {e}"))?;
+        Some(ScriptBuf::new_op_return(&push))
+    } else {
+        None
+    };
+
+    let recipient_out_vbytes = output_vbytes_for_script_len(recipient_spk.len());
+    let memo_out_vbytes = op_return_spk
+        .as_ref()
+        .map(|s| output_vbytes_for_script_len(s.len()))
+        .unwrap_or(0);
+    let non_change_outputs_vbytes = recipient_out_vbytes
+        .checked_add(memo_out_vbytes)
+        .ok_or_else(|| "output vbytes overflow".to_string())?;
+
+    let selection = select_coins_with_outputs_vbytes(
         &candidates,
         amount,
         fee_rate_sat_per_vb,
-        nb_outputs_without_change,
+        non_change_outputs_vbytes,
         input_format,
         change_format,
         strategy,
@@ -178,11 +206,10 @@ pub fn build_unsigned_psbt(
         script_pubkey: recipient_spk,
     }];
 
-    if let Some(memo) = op_return_memo {
-        let push = PushBytesBuf::try_from(memo).map_err(|e| format!("OP_RETURN memo too large: {e}"))?;
+    if let Some(spk) = op_return_spk {
         tx_outs.push(TxOut {
             value: Amount::ZERO,
-            script_pubkey: ScriptBuf::new_op_return(&push),
+            script_pubkey: spk,
         });
     }
 
@@ -250,6 +277,90 @@ pub fn build_unsigned_psbt(
     Ok((psbt, selection.fee))
 }
 
+fn script_contains_pubkey(script: &ScriptBuf, pk: &PublicKey) -> bool {
+    let target = pk.to_bytes();
+    script.instructions().any(|instr| {
+        matches!(instr, Ok(Instruction::PushBytes(bytes)) if bytes.as_bytes() == target.as_slice())
+    })
+}
+
+fn script_contains_xonly(script: &ScriptBuf, xpk: &XOnlyPublicKey) -> bool {
+    let target = xpk.serialize();
+    script.instructions().any(|instr| {
+        matches!(instr, Ok(Instruction::PushBytes(bytes)) if bytes.as_bytes() == target.as_slice())
+    })
+}
+
+/// Verify that `pk` cryptographically owns or participates in the input's `script_pubkey`,
+/// `redeem_script` (verified against P2SH hash), or `witness_script` (verified against P2WSH hash).
+fn pubkey_owns_input(
+    pk: &PublicKey,
+    spk: &ScriptBuf,
+    redeem_script: Option<&ScriptBuf>,
+    witness_script: Option<&ScriptBuf>,
+) -> bool {
+    if spk.is_p2pkh() {
+        return spk.as_bytes().len() == 25
+            && spk.as_bytes()[3..23] == pk.pubkey_hash().to_byte_array();
+    }
+    if spk.is_p2wpkh() {
+        return spk.as_bytes().len() == 22
+            && pk
+                .wpubkey_hash()
+                .map(|w| spk.as_bytes()[2..22] == w.to_byte_array())
+                .unwrap_or(false);
+    }
+    if spk.is_p2sh() {
+        let Some(rs) = redeem_script else {
+            return false;
+        };
+        if ScriptBuf::new_p2sh(&rs.script_hash()) != *spk {
+            return false;
+        }
+        if rs.is_p2wpkh() {
+            return rs.as_bytes().len() == 22
+                && pk
+                    .wpubkey_hash()
+                    .map(|w| rs.as_bytes()[2..22] == w.to_byte_array())
+                    .unwrap_or(false);
+        }
+        if rs.is_p2wsh() {
+            let Some(ws) = witness_script else {
+                return false;
+            };
+            return ScriptBuf::new_p2wsh(&ws.wscript_hash()) == *rs
+                && script_contains_pubkey(ws, pk);
+        }
+        return script_contains_pubkey(rs, pk);
+    }
+    if spk.is_p2wsh() {
+        let Some(ws) = witness_script else {
+            return false;
+        };
+        return ScriptBuf::new_p2wsh(&ws.wscript_hash()) == *spk
+            && script_contains_pubkey(ws, pk);
+    }
+    script_contains_pubkey(spk, pk)
+}
+
+fn ensure_safe_taproot_sighash(sighash_type: TapSighashType, idx: usize) -> Result<(), String> {
+    if !matches!(sighash_type, TapSighashType::Default | TapSighashType::All) {
+        return Err(format!(
+            "refusing to sign input {idx} with unsafe Taproot sighash type {sighash_type:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_safe_ecdsa_sighash(sighash_type: EcdsaSighashType, idx: usize) -> Result<(), String> {
+    if sighash_type != EcdsaSighashType::All {
+        return Err(format!(
+            "refusing to sign input {idx} with unsafe ECDSA sighash type {sighash_type:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Sign all matching inputs of a `bitcoin::psbt::Psbt` using an extended master private key (`Xpriv`).
 /// Uses `LedgerHQ/vanadium`'s `fastpsbt` BIP-143/Legacy sighash and BIP-341 Taproot signing logic.
 pub fn sign_psbt_with_xpriv(
@@ -302,6 +413,7 @@ pub fn sign_psbt_with_xpriv(
                     None => TapSighashType::Default,
                     Some(st) => st.taproot_hash_ty().map_err(|e| e.to_string())?,
                 };
+                ensure_safe_taproot_sighash(sighash_type, idx)?;
 
                 // Key-path spend if this key matches `tap_internal_key` or no leaves exist.
                 if internal_key_opt == Some(xpk) || leaves.is_empty() {
@@ -336,6 +448,15 @@ pub fn sign_psbt_with_xpriv(
 
                 // Script-path spend for any leaves listed in `tap_key_origins`.
                 for leaf_hash in leaves {
+                    let owns_leaf = psbt.inputs[idx].tap_scripts.values().any(|(script, ver)| {
+                        TapLeafHash::from_script(script, *ver) == leaf_hash
+                            && script_contains_xonly(script, &xpk)
+                    });
+                    if !owns_leaf {
+                        return Err(format!(
+                            "derived taproot key does not own leaf script for input {idx}"
+                        ));
+                    }
                     let sighash = compute_taproot_sighash(
                         idx,
                         &mut cache,
@@ -384,6 +505,7 @@ pub fn sign_psbt_with_xpriv(
         let (msg, sighash_type) = fast
             .sighash_ecdsa(idx, &mut cache)
             .map_err(|e| format!("sighash_ecdsa input {idx}: {e:?}"))?;
+        ensure_safe_ecdsa_sighash(sighash_type, idx)?;
 
         for (expected_pk, path) in matching {
             let child = master_xprv
@@ -394,9 +516,20 @@ pub fn sign_psbt_with_xpriv(
             if derived_pk != expected_pk {
                 continue;
             }
+            let btc_pk = PublicKey::new(derived_pk);
+            if !pubkey_owns_input(
+                &btc_pk,
+                spk,
+                psbt.inputs[idx].redeem_script.as_ref(),
+                psbt.inputs[idx].witness_script.as_ref(),
+            ) {
+                return Err(format!(
+                    "derived pubkey does not own input {idx} script_pubkey/redeem_script/witness_script"
+                ));
+            }
             let sig = secp.sign_ecdsa(&msg, &sk);
             psbt.inputs[idx].partial_sigs.insert(
-                PublicKey::new(derived_pk),
+                btc_pk,
                 ecdsa::Signature {
                     signature: sig,
                     sighash_type,
@@ -448,6 +581,7 @@ pub fn sign_psbt_with_raw_key(psbt: &mut BitcoinPsbt, privkey: &[u8; 32]) -> Res
                     None => TapSighashType::Default,
                     Some(st) => st.taproot_hash_ty().map_err(|e| e.to_string())?,
                 };
+                ensure_safe_taproot_sighash(sighash_type, idx)?;
                 let sighash = compute_taproot_sighash(
                     idx,
                     &mut cache,
@@ -467,24 +601,18 @@ pub fn sign_psbt_with_raw_key(psbt: &mut BitcoinPsbt, privkey: &[u8; 32]) -> Res
             continue;
         }
 
-        let pkh = pubkey.pubkey_hash();
-        let wpkh = pubkey.wpubkey_hash();
-        let can_sign = spk.is_p2pkh() && spk.as_bytes()[3..23] == pkh.to_byte_array()
-            || (spk.is_p2wpkh()
-                && wpkh
-                    .as_ref()
-                    .map(|w| spk.as_bytes()[2..22] == w.to_byte_array())
-                    .unwrap_or(false))
-            || psbt.inputs[idx].bip32_derivation.contains_key(&pubkey.inner)
-            || psbt.inputs[idx]
-                .redeem_script
-                .as_ref()
-                .is_some_and(|rs| rs.is_p2wpkh() && wpkh.as_ref().is_ok_and(|w| rs.as_bytes()[2..22] == w.to_byte_array()));
+        let can_sign = pubkey_owns_input(
+            &pubkey,
+            spk,
+            psbt.inputs[idx].redeem_script.as_ref(),
+            psbt.inputs[idx].witness_script.as_ref(),
+        );
 
         if can_sign {
             let (msg, sighash_type) = fast
                 .sighash_ecdsa(idx, &mut cache)
                 .map_err(|e| format!("{e:?}"))?;
+            ensure_safe_ecdsa_sighash(sighash_type, idx)?;
             let sig = secp.sign_ecdsa(&msg, &sk);
             psbt.inputs[idx].partial_sigs.insert(
                 pubkey,
@@ -757,4 +885,217 @@ pub fn parse_psbt_any(input: &str) -> Result<BitcoinPsbt, String> {
     }
     let v2 = PsbtV2::parse(&raw).map_err(|e| format!("PSBT parse error: {e}"))?;
     v2.to_bitcoin_psbt().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::bip32::ChildNumber;
+    use bitcoin::psbt::PsbtSighashType;
+    use bitcoin::Network as BtcNetwork;
+    use std::str::FromStr;
+
+    fn test_xpriv() -> Xpriv {
+        Xpriv::new_master(BtcNetwork::Regtest, &[0x42u8; 32]).unwrap()
+    }
+
+    fn make_wpkh_psbt(
+        master: &Xpriv,
+        path_str: &str,
+        override_spk: Option<ScriptBuf>,
+        sighash: Option<PsbtSighashType>,
+    ) -> BitcoinPsbt {
+        let secp = Secp256k1::new();
+        let path = DerivationPath::from_str(path_str).unwrap();
+        let child = master.derive_priv(&secp, &path).unwrap();
+        let pk = PublicKey::new(child.private_key.public_key(&secp));
+        let real_spk = ScriptBuf::new_p2wpkh(&pk.wpubkey_hash().unwrap());
+        let spk = override_spk.unwrap_or_else(|| real_spk.clone());
+
+        let unsigned = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: bitcoin::Txid::from_byte_array([0x11; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(90_000),
+                script_pubkey: real_spk,
+            }],
+        };
+        let mut psbt = BitcoinPsbt::from_unsigned_tx(unsigned).unwrap();
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: spk,
+        });
+        psbt.inputs[0]
+            .bip32_derivation
+            .insert(pk.inner, (master.fingerprint(&secp), path));
+        psbt.inputs[0].sighash_type = sighash;
+        psbt
+    }
+
+    #[test]
+    fn rejects_non_all_sighash_types_on_ecdsa_and_taproot() {
+        let master = test_xpriv();
+        let mut psbt_none = make_wpkh_psbt(
+            &master,
+            "m/84'/1'/0'/0/0",
+            None,
+            Some(PsbtSighashType::from(EcdsaSighashType::None)),
+        );
+        assert!(sign_psbt_with_xpriv(&mut psbt_none, &master).is_err());
+
+        let mut psbt_acp = make_wpkh_psbt(
+            &master,
+            "m/84'/1'/0'/0/0",
+            None,
+            Some(PsbtSighashType::from(EcdsaSighashType::AllPlusAnyoneCanPay)),
+        );
+        assert!(sign_psbt_with_xpriv(&mut psbt_acp, &master).is_err());
+
+        // Taproot non-ALL sighash must also be rejected
+        let secp = Secp256k1::new();
+        let path = DerivationPath::from_str("m/86'/1'/0'/0/0").unwrap();
+        let child = master.derive_priv(&secp, &path).unwrap();
+        let kp = child.to_keypair(&secp);
+        let xpk = kp.x_only_public_key().0;
+        let tweaked = kp.tap_tweak(&secp, None);
+        let spk = ScriptBuf::new_p2tr_tweaked(TweakedPublicKey::dangerous_assume_tweaked(
+            tweaked.to_keypair().x_only_public_key().0,
+        ));
+        let unsigned = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: bitcoin::Txid::from_byte_array([0x22; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(90_000),
+                script_pubkey: spk.clone(),
+            }],
+        };
+        let mut tr_psbt = BitcoinPsbt::from_unsigned_tx(unsigned).unwrap();
+        tr_psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: spk,
+        });
+        tr_psbt.inputs[0].tap_internal_key = Some(xpk);
+        tr_psbt.inputs[0]
+            .tap_key_origins
+            .insert(xpk, (Vec::new(), (master.fingerprint(&secp), path)));
+        tr_psbt.inputs[0].sighash_type = Some(PsbtSighashType::from(TapSighashType::None));
+        assert!(sign_psbt_with_xpriv(&mut tr_psbt, &master).is_err());
+    }
+
+    #[test]
+    fn rejects_spoofed_bip32_derivation_not_owning_script_pubkey() {
+        let master = test_xpriv();
+        let foreign_spk = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([0xee; 20]));
+        let mut psbt = make_wpkh_psbt(&master, "m/84'/1'/0'/0/0", Some(foreign_spk), None);
+        assert!(sign_psbt_with_xpriv(&mut psbt, &master).is_err());
+
+        // Raw key signer must also refuse to sign foreign spk even if bip32_derivation lists its pubkey
+        let secp = Secp256k1::new();
+        let child = master
+            .derive_priv(
+                &secp,
+                &[
+                    ChildNumber::from_hardened_idx(84).unwrap(),
+                    ChildNumber::from_hardened_idx(1).unwrap(),
+                    ChildNumber::from_hardened_idx(0).unwrap(),
+                    ChildNumber::from_normal_idx(0).unwrap(),
+                    ChildNumber::from_normal_idx(0).unwrap(),
+                ],
+            )
+            .unwrap();
+        let signed = sign_psbt_with_raw_key(&mut psbt, &child.private_key.secret_bytes()).unwrap();
+        assert_eq!(signed, 0);
+    }
+
+    #[test]
+    fn build_unsigned_psbt_enforces_max_memo_bytes() {
+        let spk = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([0x44; 20]));
+        let addr = address_from_bitcoin_script(&spk, Network::Regtest).unwrap();
+        let inp = PsbtInputDescriptor {
+            txid: [0x33; 32],
+            vout: 0,
+            value: 100_000,
+            height: 1,
+            script_pubkey: spk,
+            script_format: ScriptFormat::NativeSegwit,
+            non_witness_tx: None,
+            redeem_script: None,
+            witness_script: None,
+            bip32_derivations: Vec::new(),
+            tap_internal_key: None,
+            tap_key_origins: Vec::new(),
+        };
+
+        let too_big = vec![b'a'; MAX_MEMO_BYTES + 1];
+        assert!(build_unsigned_psbt(
+            &[inp.clone()],
+            &addr,
+            50_000,
+            2,
+            &addr,
+            None,
+            None,
+            &[],
+            true,
+            0,
+            Some(too_big),
+            PickingStrategy::Merge,
+            Network::Regtest,
+        )
+        .is_err());
+
+        let exact_max = vec![b'a'; MAX_MEMO_BYTES];
+        let (_psbt, fee_with_80) = build_unsigned_psbt(
+            &[inp.clone()],
+            &addr,
+            50_000,
+            10,
+            &addr,
+            None,
+            None,
+            &[],
+            true,
+            0,
+            Some(exact_max),
+            PickingStrategy::Merge,
+            Network::Regtest,
+        )
+        .unwrap();
+        let (_psbt2, fee_no_memo) = build_unsigned_psbt(
+            &[inp],
+            &addr,
+            50_000,
+            10,
+            &addr,
+            None,
+            None,
+            &[],
+            true,
+            0,
+            None,
+            PickingStrategy::Merge,
+            Network::Regtest,
+        )
+        .unwrap();
+        // 80-byte OP_RETURN script is 83 bytes -> 8 + 1 + 83 = 92 vB -> +920 sat at 10 sat/vB
+        assert_eq!(fee_with_80 - fee_no_memo, 920);
+    }
 }

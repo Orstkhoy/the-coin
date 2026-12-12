@@ -8,10 +8,12 @@ class CoinEngineModule : Module() {
         init { System.loadLibrary("coin_mobile") }
     }
 
-    private external fun dispatch(request: String): String
+    private external fun dispatch(request: String): String?
 
     override fun definition() = ModuleDefinition {
         Name("CoinEngine")
-        AsyncFunction("call") { request: String -> dispatch(request) }
+        AsyncFunction("call") { request: String ->
+            dispatch(request) ?: throw IllegalStateException("CoinEngine native dispatch returned null")
+        }
     }
 }

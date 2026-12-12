@@ -6,10 +6,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -131,6 +134,11 @@ data class BroadcastResponseDto(
     val status: String = "queued",
 )
 
+@Serializable
+private data class BroadcastRequestDto(
+    val hex: String,
+)
+
 class ExplorerClient(
     private val baseUrl: String = CoinParams.DEFAULT_EXPLORER_URL,
 ) {
@@ -141,8 +149,16 @@ class ExplorerClient(
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    private fun getString(path: String): String {
-        val req = Request.Builder().url("${baseUrl.trimEnd('/')}$path").get().build()
+    private fun buildUrl(vararg segments: String): HttpUrl {
+        val builder = baseUrl.toHttpUrl().newBuilder()
+        for (segment in segments) {
+            builder.addPathSegment(segment)
+        }
+        return builder.build()
+    }
+
+    private fun getString(vararg segments: String): String {
+        val req = Request.Builder().url(buildUrl(*segments)).get().build()
         http.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
@@ -156,29 +172,29 @@ class ExplorerClient(
     }
 
     suspend fun fetchStatus(): NetworkStatusDto = withContext(Dispatchers.IO) {
-        json.decodeFromString(getString("/api/status"))
+        json.decodeFromString(getString("api", "status"))
     }
 
     suspend fun fetchAddressBalance(address: String): AddressBalanceDto = withContext(Dispatchers.IO) {
-        json.decodeFromString(getString("/api/balance/$address"))
+        json.decodeFromString(getString("api", "balance", address))
     }
 
     suspend fun fetchAddressTxs(address: String): List<ActivityDto> = withContext(Dispatchers.IO) {
-        json.decodeFromString(getString("/api/address/$address/txs"))
+        json.decodeFromString(getString("api", "address", address, "txs"))
     }
 
     suspend fun fetchBlock(idOrHeight: String): JsonObject = withContext(Dispatchers.IO) {
-        json.parseToJsonElement(getString("/api/block/$idOrHeight")).jsonObject
+        json.parseToJsonElement(getString("api", "block", idOrHeight)).jsonObject
     }
 
     suspend fun search(query: String): JsonObject = withContext(Dispatchers.IO) {
-        json.parseToJsonElement(getString("/api/search/${query.trim()}")).jsonObject
+        json.parseToJsonElement(getString("api", "search", query.trim())).jsonObject
     }
 
     suspend fun broadcastRawTx(rawHex: String): BroadcastResponseDto = withContext(Dispatchers.IO) {
         val media = "application/json; charset=utf-8".toMediaType()
-        val payload = """{"hex":"$rawHex"}""".toRequestBody(media)
-        val req = Request.Builder().url("${baseUrl.trimEnd('/')}/api/tx").post(payload).build()
+        val payload = json.encodeToString(BroadcastRequestDto(hex = rawHex)).toRequestBody(media)
+        val req = Request.Builder().url(buildUrl("api", "tx")).post(payload).build()
         http.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
             if (!res.isSuccessful) {

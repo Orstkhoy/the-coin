@@ -6,14 +6,20 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::{sha256d, Hash256};
 use crate::transaction::Transaction;
 
-/// Compute the Bitcoin-style Merkle root over a list of 32-byte hashes.
-/// If a level has an odd number of nodes, the last hash is duplicated.
-pub fn compute_merkle_root(hashes: &[Hash256]) -> Hash256 {
+/// Compute the Bitcoin-style Merkle root over a list of 32-byte hashes and report whether
+/// CVE-2012-2459 mutation was detected (adjacent identical hashes on any level prior to odd-node padding).
+pub fn compute_merkle_root_checked(hashes: &[Hash256]) -> (Hash256, bool) {
     if hashes.is_empty() {
-        return [0u8; 32];
+        return ([0u8; 32], false);
     }
+    let mut mutated = false;
     let mut level: Vec<Hash256> = hashes.to_vec();
     while level.len() > 1 {
+        for pair in level.chunks_exact(2) {
+            if pair[0] == pair[1] {
+                mutated = true;
+            }
+        }
         if level.len() % 2 == 1 {
             let last = *level.last().unwrap();
             level.push(last);
@@ -27,7 +33,13 @@ pub fn compute_merkle_root(hashes: &[Hash256]) -> Hash256 {
         }
         level = next_level;
     }
-    level[0]
+    (level[0], mutated)
+}
+
+/// Compute the Bitcoin-style Merkle root over a list of 32-byte hashes.
+/// If a level has an odd number of nodes, the last hash is duplicated.
+pub fn compute_merkle_root(hashes: &[Hash256]) -> Hash256 {
+    compute_merkle_root_checked(hashes).0
 }
 
 /// Compute the transaction Merkle root (`txid`s) for a block.
@@ -123,4 +135,33 @@ pub fn verify_merkle_proof(proof: &MerkleProof) -> bool {
         current = sha256d(&combined);
     }
     current == proof.merkle_root
+}
+
+#[cfg(test)]
+mod merkle_security_tests {
+    use super::*;
+
+    #[test]
+    fn detects_cve_2012_2459_merkle_mutation() {
+        let a = sha256d(b"tx-a");
+        let b = sha256d(b"tx-b");
+        let c = sha256d(b"tx-c");
+
+        let (root_3, mutated_3) = compute_merkle_root_checked(&[a, b, c]);
+        assert!(!mutated_3);
+
+        // Duplicating the last leaf produces the exact same root but must flag mutated = true.
+        let (root_4_dup, mutated_4_dup) = compute_merkle_root_checked(&[a, b, c, c]);
+        assert_eq!(root_3, root_4_dup);
+        assert!(mutated_4_dup);
+
+        // Duplicate subtree at level 1: [a, b, a, b].
+        let (_, mutated_subtree) = compute_merkle_root_checked(&[a, b, a, b]);
+        assert!(mutated_subtree);
+
+        // Single coinbase leaf is never mutated.
+        let (root_1, mutated_1) = compute_merkle_root_checked(&[a]);
+        assert_eq!(root_1, a);
+        assert!(!mutated_1);
+    }
 }

@@ -15,7 +15,9 @@
 //! - Standalone backends: Remote Explorer HTTPS, Bitcoin JSON-RPC, P2P Peer, Local `redb`, or Offline
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -31,7 +33,9 @@ use ledger_bitcoin_client::psbt::apply_partial_signature;
 use ledger_bitcoin_client::wallet::{Version as PolicyVersion, WalletPolicy, WalletPubKey};
 use ledger_bitcoin_client::SignPsbtYieldedObject;
 use miniscript::{Descriptor, DescriptorPublicKey};
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 use serde_json::{json, Value};
 
 use crate::blockchain::Blockchain;
@@ -143,7 +147,7 @@ pub struct DiscoveredUtxo {
     pub raw_tx_hex: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WalletAccount {
     pub name: String,
     pub scheme: AccountScheme,
@@ -169,6 +173,34 @@ pub struct WalletAccount {
     pub utxo_cache: Vec<DiscoveredUtxo>,
     #[serde(default)]
     pub last_synced_height: u64,
+}
+
+impl fmt::Debug for WalletAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalletAccount")
+            .field("name", &self.name)
+            .field("scheme", &self.scheme)
+            .field("keystore", &self.keystore)
+            .field("network", &self.network)
+            .field("fingerprint", &self.fingerprint)
+            .field("derivation_path", &self.derivation_path)
+            .field("xpub", &self.xpub)
+            .field("policy_template", &self.policy_template)
+            .field("policy_keys", &self.policy_keys)
+            .field(
+                "ledger_hmac_hex",
+                &self.ledger_hmac_hex.as_ref().map(|_| "<redacted>"),
+            )
+            .field("next_receive_index", &self.next_receive_index)
+            .field("next_change_index", &self.next_change_index)
+            .field(
+                "imported_privkey_hex",
+                &self.imported_privkey_hex.as_ref().map(|_| "<redacted>"),
+            )
+            .field("utxo_cache_len", &self.utxo_cache.len())
+            .field("last_synced_height", &self.last_synced_height)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -317,14 +349,12 @@ impl WalletAccount {
         let (pubkey_hex, tap_internal_key_hex) = if let Some(ref xpub_str) = self.xpub {
             let xpub = Xpub::from_str(xpub_str).map_err(|e| e.to_string())?;
             let secp = Secp256k1::verification_only();
+            let change_cn = ChildNumber::from_normal_idx(change_step)
+                .map_err(|e| format!("invalid change index {change_step}: {e}"))?;
+            let idx_cn = ChildNumber::from_normal_idx(index)
+                .map_err(|e| format!("invalid address index {index}: {e}"))?;
             let child = xpub
-                .derive_pub(
-                    &secp,
-                    &[
-                        ChildNumber::from_normal_idx(change_step).unwrap(),
-                        ChildNumber::from_normal_idx(index).unwrap(),
-                    ],
-                )
+                .derive_pub(&secp, &[change_cn, idx_cn])
                 .map_err(|e| e.to_string())?;
             (
                 Some(hex::encode(child.public_key.serialize())),
@@ -370,11 +400,24 @@ impl WalletAccount {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct StandaloneVault {
     pub master_mnemonic: Option<String>,
     pub master_fingerprint: Option<String>,
     pub accounts: BTreeMap<String, WalletAccount>,
+}
+
+impl fmt::Debug for StandaloneVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StandaloneVault")
+            .field(
+                "master_mnemonic",
+                &self.master_mnemonic.as_ref().map(|_| "<redacted>"),
+            )
+            .field("master_fingerprint", &self.master_fingerprint)
+            .field("accounts", &self.accounts)
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -414,7 +457,9 @@ impl StandaloneVault {
                 let pass = passphrase.ok_or_else(|| {
                     "wallet vault is encrypted — provide passphrase to unlock".to_string()
                 })?;
-                let bytes = decrypt_with_passphrase(&blob, pass).map_err(|e| e.to_string())?;
+                let bytes = Zeroizing::new(
+                    decrypt_with_passphrase(&blob, pass).map_err(|e| e.to_string())?,
+                );
                 serde_json::from_slice(&bytes).map_err(|e| format!("corrupt decrypted vault: {e}"))
             }
         }
@@ -422,10 +467,17 @@ impl StandaloneVault {
 
     pub fn save(&self, dir: &Path, passphrase: Option<&str>) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))?;
+        }
         let path = Self::vault_path(dir);
         let stored = match passphrase {
             Some(pass) => {
-                let plaintext = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+                let plaintext =
+                    Zeroizing::new(serde_json::to_vec(self).map_err(|e| e.to_string())?);
                 let blob = encrypt_with_passphrase(&plaintext, pass).map_err(|e| e.to_string())?;
                 StoredVaultFile::Encrypted { blob }
             }
@@ -433,24 +485,49 @@ impl StandaloneVault {
                 vault: self.clone(),
             },
         };
-        let json_str = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json_str).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        let json_str = Zeroizing::new(
+            serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?,
+        );
+        let mut suffix = [0u8; 8];
+        OsRng.fill_bytes(&mut suffix);
+        let tmp = dir.join(format!("wallet_vault.json.tmp.{}", hex::encode(suffix)));
+
+        let write_res: Result<(), String> = (|| {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp)
+                .map_err(|e| format!("create temp vault {}: {e}", tmp.display()))?;
+            file.write_all(json_str.as_bytes())
+                .map_err(|e| format!("write temp vault: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("sync temp vault: {e}"))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
+
         if let Err(_err) = fs::rename(&tmp, &path) {
             #[cfg(windows)]
             {
                 if path.exists() {
                     let _ = fs::remove_file(&path);
                 }
-                fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+                if let Err(e) = fs::rename(&tmp, &path) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.to_string());
+                }
             }
             #[cfg(not(windows))]
             {
+                let _ = fs::remove_file(&tmp);
                 return Err(_err.to_string());
             }
         }
@@ -1168,7 +1245,15 @@ pub fn create_psbt_for_account(
             .raw_tx_hex
             .as_deref()
             .and_then(|h| hex::decode(h).ok())
-            .and_then(|b| btc_deserialize::<BtcTransaction>(&b).ok());
+            .and_then(|b| btc_deserialize::<BtcTransaction>(&b).ok())
+            .filter(|tx| {
+                use bitcoin::hashes::Hash;
+                tx.compute_txid().to_byte_array() == txid_bytes
+                    || crate::transaction::Transaction::from_bitcoin_tx(tx)
+                        .ok()
+                        .map(|native| native.txid() == txid_bytes)
+                        .unwrap_or(false)
+            });
 
         let mut bip32_derivations = Vec::new();
         let mut tap_internal_key = None;
@@ -1208,23 +1293,18 @@ pub fn create_psbt_for_account(
                 if let Ok(wpk) = WalletPubKey::from_str(key_str) {
                     if let Some((fpr, acct_path)) = wpk.source {
                         let xpub = wpk.inner;
+                        let change_cn = ChildNumber::from_normal_idx(change_step)
+                            .map_err(|e| format!("invalid change index {change_step}: {e}"))?;
+                        let idx_cn = ChildNumber::from_normal_idx(u.index)
+                            .map_err(|e| format!("invalid UTXO index {}: {e}", u.index))?;
                         let full_steps: Vec<ChildNumber> = acct_path
                             .into_iter()
                             .copied()
-                            .chain([
-                                ChildNumber::from_normal_idx(change_step).unwrap(),
-                                ChildNumber::from_normal_idx(u.index).unwrap(),
-                            ])
+                            .chain([change_cn, idx_cn])
                             .collect();
                         let full_path = DerivationPath::from(full_steps);
                         let child = xpub
-                            .derive_pub(
-                                &secp,
-                                &[
-                                    ChildNumber::from_normal_idx(change_step).unwrap(),
-                                    ChildNumber::from_normal_idx(u.index).unwrap(),
-                                ],
-                            )
+                            .derive_pub(&secp, &[change_cn, idx_cn])
                             .map_err(|e| e.to_string())?;
                         if account.scheme == AccountScheme::TaprootBip86 {
                             let xpk = child.to_x_only_pub();
@@ -1282,23 +1362,18 @@ pub fn create_psbt_for_account(
                     let xpub = wpk.inner;
                     global_xpubs.push((xpub, (fpr, acct_path.clone())));
                     if global_xpubs.len() == 1 {
+                        let change_cn = ChildNumber::from_normal_idx(1)
+                            .map_err(|e| format!("invalid change step: {e}"))?;
+                        let idx_cn = ChildNumber::from_normal_idx(account.next_change_index)
+                            .map_err(|e| format!("invalid change index {}: {e}", account.next_change_index))?;
                         let full_steps: Vec<ChildNumber> = acct_path
                             .into_iter()
                             .copied()
-                            .chain([
-                                ChildNumber::from_normal_idx(1).unwrap(),
-                                ChildNumber::from_normal_idx(account.next_change_index).unwrap(),
-                            ])
+                            .chain([change_cn, idx_cn])
                             .collect();
                         let full_path = DerivationPath::from(full_steps);
                         let child = xpub
-                            .derive_pub(
-                                &secp,
-                                &[
-                                    ChildNumber::from_normal_idx(1).unwrap(),
-                                    ChildNumber::from_normal_idx(account.next_change_index).unwrap(),
-                                ],
-                            )
+                            .derive_pub(&secp, &[change_cn, idx_cn])
                             .map_err(|e| e.to_string())?;
                         if account.scheme == AccountScheme::TaprootBip86 {
                             change_tap = Some((child.to_x_only_pub(), (fpr, full_path)));
@@ -1326,6 +1401,41 @@ pub fn create_psbt_for_account(
         strategy,
         account.network,
     )
+}
+
+/// Build an unsigned BIP-174 / BIP-370 PSBT and advance `account.next_change_index`
+/// whenever a change output is created (preventing change address reuse).
+/// Returns `(psbt, fee_units, change_used)`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_psbt_for_account_mut(
+    account: &mut WalletAccount,
+    recipient_address: &str,
+    amount_units: u64,
+    fee_rate_sat_per_vb: u64,
+    rbf: bool,
+    lock_time: u32,
+    op_return_memo: Option<Vec<u8>>,
+    strategy: PickingStrategy,
+) -> Result<(BitcoinPsbt, u64, bool), String> {
+    let non_change_outputs = if op_return_memo.is_some() { 2 } else { 1 };
+    let (psbt, fee) = create_psbt_for_account(
+        account,
+        recipient_address,
+        amount_units,
+        fee_rate_sat_per_vb,
+        rbf,
+        lock_time,
+        op_return_memo,
+        strategy,
+    )?;
+    let change_used = psbt.unsigned_tx.output.len() > non_change_outputs;
+    if change_used && account.keystore != KeystoreKind::ImportedWif {
+        account.next_change_index = account
+            .next_change_index
+            .checked_add(1)
+            .ok_or_else(|| "change address index overflow".to_string())?;
+    }
+    Ok((psbt, fee, change_used))
 }
 
 /// Sign a PSBT using `ledger_bitcoin_client::BitcoinClient` over ANY `Transport`
@@ -1459,6 +1569,9 @@ fn ledger_import_with_client<T: ledger_bitcoin_client::client::Transport>(
     client: &BitcoinClient<T>,
     register_on_device: bool,
 ) -> Result<WalletAccount, String> {
+    if vault.accounts.contains_key(name) {
+        return Err(format!("account '{name}' already exists"));
+    }
     let fpr = client.get_master_fingerprint().map_err(|e| e.to_string())?;
     let path_str = scheme.default_account_path(network, account_index);
     let path = DerivationPath::from_str(&path_str).map_err(|e| e.to_string())?;
@@ -1574,5 +1687,155 @@ pub fn combine_and_finalize_psbts(
             Ok((combined, Some(raw_hex), Some(coin_tx.txid_hex())))
         }
         Err(_) => Ok((combined, None, None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_and_account_debug_redact_secrets() {
+        let mut vault = StandaloneVault::default();
+        let phrase = vault.init_mnemonic(None, 12, "", Network::Regtest).unwrap();
+        let priv_hex = "11".repeat(32);
+        let acct = vault
+            .import_wif_or_hex("wif-acct", &priv_hex, AccountScheme::NativeSegwitBip84, Network::Regtest)
+            .unwrap();
+
+        let acct_dbg = format!("{acct:?}");
+        assert!(acct_dbg.contains("<redacted>"));
+        assert!(!acct_dbg.contains(&priv_hex));
+
+        let vault_dbg = format!("{vault:?}");
+        assert!(vault_dbg.contains("<redacted>"));
+        assert!(!vault_dbg.contains(&phrase));
+        assert!(!vault_dbg.contains(&priv_hex));
+    }
+
+    #[test]
+    fn derive_address_rejects_hardened_index_without_panicking() {
+        let mut vault = StandaloneVault::default();
+        vault.init_mnemonic(None, 12, "", Network::Regtest).unwrap();
+        let acct = vault
+            .create_hd_account("main", AccountScheme::NativeSegwitBip84, 0, "", Network::Regtest)
+            .unwrap();
+        assert!(acct.derive_address(false, 0x8000_0000).is_err());
+        assert!(acct.derive_address(true, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn create_psbt_for_account_mut_advances_change_index() {
+        let mut vault = StandaloneVault::default();
+        vault.init_mnemonic(None, 12, "", Network::Regtest).unwrap();
+        let mut acct = vault
+            .create_hd_account("main", AccountScheme::NativeSegwitBip84, 0, "", Network::Regtest)
+            .unwrap();
+        let recv0 = acct.derive_address(false, 0).unwrap();
+        let chg0 = acct.derive_address(true, 0).unwrap();
+        let chg1 = acct.derive_address(true, 1).unwrap();
+
+        acct.utxo_cache.push(DiscoveredUtxo {
+            txid: "22".repeat(32),
+            vout: 0,
+            value: 500_000,
+            height: 1,
+            is_coinbase: false,
+            spendable: true,
+            address: recv0.address.clone(),
+            is_change: false,
+            index: 0,
+            raw_tx_hex: None,
+        });
+
+        assert_eq!(acct.next_change_index, 0);
+        let (psbt1, _, change_used1) = create_psbt_for_account_mut(
+            &mut acct,
+            &recv0.address,
+            100_000,
+            2,
+            true,
+            0,
+            None,
+            PickingStrategy::Merge,
+        )
+        .unwrap();
+        assert!(change_used1);
+        assert_eq!(acct.next_change_index, 1);
+        assert_eq!(psbt1.unsigned_tx.output[1].script_pubkey, chg0.script_pubkey);
+
+        let (psbt2, _, change_used2) = create_psbt_for_account_mut(
+            &mut acct,
+            &recv0.address,
+            100_000,
+            2,
+            true,
+            0,
+            None,
+            PickingStrategy::Merge,
+        )
+        .unwrap();
+        assert!(change_used2);
+        assert_eq!(acct.next_change_index, 2);
+        assert_eq!(psbt2.unsigned_tx.output[1].script_pubkey, chg1.script_pubkey);
+    }
+
+    #[test]
+    fn ledger_import_rejects_duplicate_account_names() {
+        let mut vault = StandaloneVault::default();
+        vault.init_mnemonic(None, 12, "", Network::Mainnet).unwrap();
+        let xprv = vault.master_xpriv("", Network::Mainnet).unwrap();
+        let dev = SoftwareLedgerDevice::from_xprv(xprv);
+        let client = BitcoinClient::new(dev);
+
+        ledger_import_with_client(
+            &mut vault,
+            "ledger-main",
+            AccountScheme::NativeSegwitBip84,
+            0,
+            Network::Mainnet,
+            &client,
+            true,
+        )
+        .unwrap();
+
+        let dup = ledger_import_with_client(
+            &mut vault,
+            "ledger-main",
+            AccountScheme::NativeSegwitBip84,
+            0,
+            Network::Mainnet,
+            &client,
+            true,
+        );
+        assert!(dup.is_err());
+        assert!(dup.unwrap_err().contains("already exists"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_save_sets_0700_dir_and_0600_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "the-coin-vault-perms-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut vault = StandaloneVault::default();
+        vault.init_mnemonic(None, 12, "", Network::Regtest).unwrap();
+        vault.save(&dir, Some("passphrase123")).unwrap();
+
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(StandaloneVault::vault_path(&dir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::crypto::{hash_to_hex, sha256d, Hash256};
 use crate::difficulty::{block_work, hash_meets_target, U256};
-use crate::merkle::{compute_witness_commitment, merkle_root_from_txs};
+use crate::merkle::{compute_merkle_root_checked, compute_witness_commitment, merkle_root_from_txs};
 use crate::transaction::Transaction;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +124,9 @@ impl Block {
     }
 
     pub fn has_valid_merkle_root(&self) -> bool {
-        merkle_root_from_txs(&self.transactions) == self.header.merkle_root
+        let txids: Vec<Hash256> = self.transactions.iter().map(Transaction::txid).collect();
+        let (root, mutated) = compute_merkle_root_checked(&txids);
+        !mutated && root == self.header.merkle_root
     }
 
     /// Verify BIP141 witness commitment if any non-coinbase transaction contains SegWit/Taproot witness data.
@@ -136,18 +138,35 @@ impl Block {
         let Some(coinbase) = self.transactions.first() else {
             return false;
         };
-        let expected = compute_witness_commitment(&self.transactions);
-        let mut expected_payload = Vec::with_capacity(36);
-        expected_payload.extend_from_slice(&[0xaa, 0x21, 0xa9, 0xed]);
-        expected_payload.extend_from_slice(&expected);
+        let Some(cb_input) = coinbase.inputs.first() else {
+            return false;
+        };
+        // Match `compute_witness_commitment()` which hashes with a 32-byte zero witness reserved value.
+        let valid_witness_nonce = cb_input.witness.is_empty()
+            || (cb_input.witness.len() == 1 && cb_input.witness[0] == [0u8; 32]);
+        if !valid_witness_nonce {
+            return false;
+        }
 
-        coinbase.outputs.iter().any(|out| {
-            out.script_pubkey.is_op_return()
-                && matches!(
-                    out.script_pubkey.ops.get(1),
-                    Some(crate::script::Opcode::PushBytes(b)) if *b == expected_payload
-                )
-        })
+        let expected = compute_witness_commitment(&self.transactions);
+        // Per BIP141, if multiple outputs match the 0xaa21a9ed prefix, the LAST one is authoritative.
+        let last_commitment = coinbase.outputs.iter().rev().find_map(|out| {
+            if !out.script_pubkey.is_op_return() {
+                return None;
+            }
+            match out.script_pubkey.ops.get(1) {
+                Some(crate::script::Opcode::PushBytes(b))
+                    if b.len() >= 36 && b[..4] == [0xaa, 0x21, 0xa9, 0xed] =>
+                {
+                    Some(b.as_slice())
+                }
+                _ => None,
+            }
+        });
+        match last_commitment {
+            Some(payload) => payload[4..36] == expected,
+            None => false,
+        }
     }
 }
 
@@ -156,4 +175,52 @@ pub fn current_unix_timestamp() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod witness_commitment_tests {
+    use super::*;
+    use crate::constants::Network;
+    use crate::crypto::AddressType;
+    use crate::transaction::TxOutput;
+    use crate::wallet::Wallet;
+
+    #[test]
+    fn witness_commitment_checks_last_matching_output_and_coinbase_nonce() {
+        let net = Network::Regtest;
+        let w = Wallet::generate(None, AddressType::Segwit, net);
+        let mut segwit_tx = Transaction::new_coinbase(&w.address, 1000, 1, "dummy", None, net).unwrap();
+        segwit_tx.inputs[0].prev_txid = [1u8; 32];
+        segwit_tx.inputs[0].prev_vout = 0;
+        segwit_tx.inputs[0].witness = vec![vec![0x01], vec![0x02]];
+
+        let dummy_cb = Transaction::new_coinbase(&w.address, 1000, 1, "cb", Some([0u8; 32]), net).unwrap();
+        let commitment = compute_witness_commitment(&[dummy_cb, segwit_tx.clone()]);
+        let cb = Transaction::new_coinbase(&w.address, 1000, 1, "cb", Some(commitment), net).unwrap();
+
+        let valid_block = Block::new(1, [0u8; 32], vec![cb.clone(), segwit_tx.clone()], 0x207fffff, 1);
+        assert!(valid_block.has_valid_witness_commitment());
+
+        // Appending a second 0xaa21a9ed OP_RETURN with a wrong hash must fail (last matching output wins).
+        let mut trailing_bad = valid_block.clone();
+        let mut bogus = vec![0xaa, 0x21, 0xa9, 0xed];
+        bogus.extend_from_slice(&[0xffu8; 32]);
+        trailing_bad.transactions[0].outputs.push(TxOutput::op_return(bogus));
+        assert!(!trailing_bad.has_valid_witness_commitment());
+
+        // Non-zero coinbase witness nonce must fail.
+        let mut bad_nonce = valid_block.clone();
+        bad_nonce.transactions[0].inputs[0].witness = vec![vec![1u8; 32]];
+        assert!(!bad_nonce.has_valid_witness_commitment());
+
+        // Multi-element coinbase witness must fail.
+        let mut multi_witness = valid_block.clone();
+        multi_witness.transactions[0].inputs[0].witness = vec![vec![0u8; 32], vec![0u8; 32]];
+        assert!(!multi_witness.has_valid_witness_commitment());
+
+        // Empty coinbase witness is accepted.
+        let mut empty_witness = valid_block;
+        empty_witness.transactions[0].inputs[0].witness.clear();
+        assert!(empty_witness.has_valid_witness_commitment());
+    }
 }

@@ -39,6 +39,7 @@ data class ExtendedKey(val key32: ByteArray, val chainCode32: ByteArray) {
         for (seg in parts) {
             val hardened = seg.endsWith("'") || seg.endsWith("h") || seg.endsWith("H")
             val num = seg.trimEnd('\'', 'h', 'H').toLong()
+            require(num in 0L..0x7FFF_FFFFL) { "BIP32 path index out of range: $num" }
             val idx = if (hardened) num or 0x8000_0000L else num
             cur = cur.deriveChild(idx)
         }
@@ -48,7 +49,12 @@ data class ExtendedKey(val key32: ByteArray, val chainCode32: ByteArray) {
     companion object {
         fun fromSeed(seed: ByteArray): ExtendedKey {
             val i = CryptoUtils.hmacSha512("Bitcoin seed".toByteArray(Charsets.UTF_8), seed)
-            return ExtendedKey(i.copyOfRange(0, 32), i.copyOfRange(32, 64))
+            val ilBytes = i.copyOfRange(0, 32)
+            val il = BigInteger(1, ilBytes)
+            require(il > BigInteger.ZERO && il < CryptoUtils.curveOrder) {
+                "Invalid BIP32 master key (IL == 0 or IL >= n)"
+            }
+            return ExtendedKey(ilBytes, i.copyOfRange(32, 64))
         }
     }
 }

@@ -21,9 +21,11 @@ use crate::difficulty::{
 };
 use crate::genesis::canonical_genesis_block;
 use crate::mempool::{Mempool, MempoolError};
-use crate::merkle::{build_merkle_proof, compute_witness_commitment, MerkleProof};
+use crate::merkle::{
+    build_merkle_proof, compute_merkle_root_checked, compute_witness_commitment, MerkleProof,
+};
 use crate::transaction::{Transaction, TxError};
-use crate::utxo::UtxoSet;
+use crate::utxo::{UtxoError, UtxoSet};
 use crate::wallet::Wallet;
 
 #[derive(Debug, Error)]
@@ -32,6 +34,8 @@ pub enum ChainError {
     Tx(#[from] TxError),
     #[error("mempool error: {0}")]
     Mempool(#[from] MempoolError),
+    #[error("UTXO error: {0}")]
+    Utxo(#[from] UtxoError),
     #[error("blockchain is empty")]
     EmptyChain,
     #[error("invalid block height {got}, expected {expected}")]
@@ -50,6 +54,8 @@ pub enum ChainError {
     BlockTooHeavy(u64),
     #[error("invalid Merkle root at height {0}")]
     InvalidMerkleRoot(u64),
+    #[error("duplicate transaction in block {0}")]
+    DuplicateTransaction(u64),
     #[error("invalid BIP141 SegWit witness commitment at height {0}")]
     InvalidWitnessCommitment(u64),
     #[error("block at height {0} has no transactions")]
@@ -103,7 +109,9 @@ impl Blockchain {
         let genesis = canonical_genesis_block(network);
         let mut utxo_set = UtxoSet::new();
         for tx in &genesis.transactions {
-            utxo_set.apply_transaction(tx, 0);
+            utxo_set
+                .apply_transaction(tx, 0)
+                .expect("canonical genesis outputs are unique");
         }
         utxo_set.median_time_past = genesis.header.timestamp;
         Self {
@@ -126,7 +134,7 @@ impl Blockchain {
 
         let mut utxo_set = UtxoSet::new();
         for tx in &genesis.transactions {
-            utxo_set.apply_transaction(tx, 0);
+            utxo_set.apply_transaction(tx, 0)?;
         }
 
         utxo_set.median_time_past = genesis.header.timestamp;
@@ -536,7 +544,7 @@ impl Blockchain {
                     let hash = hdr.hash();
                     if hash_meets_target(&hash, hdr.bits) {
                         if !found.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                            *winner.lock().unwrap() = Some(hdr);
+                            *winner.lock().unwrap_or_else(|e| e.into_inner()) = Some(hdr);
                         }
                         break;
                     }
@@ -558,7 +566,7 @@ impl Blockchain {
 
         template.header = winner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or(ChainError::InvalidPow(height))?;
         let attempts = total_hashes.load(std::sync::atomic::Ordering::Relaxed);
@@ -713,7 +721,7 @@ impl Blockchain {
             });
         }
         let max_future = now.saturating_add(MAX_FUTURE_BLOCK_TIME_SECS);
-        if header.timestamp > max_future {
+        if height > 0 && header.timestamp > max_future {
             return Err(ChainError::TimestampTooFarFuture {
                 height: height,
                 got: header.timestamp,
@@ -742,14 +750,22 @@ impl Blockchain {
         if block.weight() > MAX_BLOCK_WEIGHT {
             return Err(ChainError::BlockTooHeavy(block.height));
         }
-        if !block.has_valid_merkle_root() {
+        if block.transactions.is_empty() {
+            return Err(ChainError::EmptyBlock(block.height));
+        }
+        let txids: Vec<Hash256> = block.transactions.iter().map(Transaction::txid).collect();
+        let (computed_root, merkle_mutated) = compute_merkle_root_checked(&txids);
+        if merkle_mutated || computed_root != block.header.merkle_root {
             return Err(ChainError::InvalidMerkleRoot(block.height));
+        }
+        let mut seen_txids = HashSet::with_capacity(txids.len());
+        for txid in &txids {
+            if !seen_txids.insert(*txid) {
+                return Err(ChainError::DuplicateTransaction(block.height));
+            }
         }
         if !block.has_valid_witness_commitment() {
             return Err(ChainError::InvalidWitnessCommitment(block.height));
-        }
-        if block.transactions.is_empty() {
-            return Err(ChainError::EmptyBlock(block.height));
         }
         if !block.transactions[0].is_coinbase() {
             return Err(ChainError::MissingCoinbase(block.height));
@@ -763,7 +779,7 @@ impl Blockchain {
             }
             let fee = utxo_set.validate_in_block(tx, block.height, network, now)?;
             total_fees = total_fees.saturating_add(fee);
-            utxo_set.apply_transaction(tx, block.height);
+            utxo_set.apply_transaction(tx, block.height)?;
         }
 
         let coinbase = &block.transactions[0];
@@ -785,7 +801,7 @@ impl Blockchain {
             });
         }
 
-        utxo_set.apply_transaction(coinbase, block.height);
+        utxo_set.apply_transaction(coinbase, block.height)?;
         Ok(())
     }
 }
@@ -869,7 +885,38 @@ mod protocol_tests {
         assert!(check(&h, mtp).is_ok());
         assert!(matches!(check(&h, h.timestamp), Err(ChainError::TimestampBelowMtp{..})));
         h.timestamp += 1;
+        while !h.has_valid_pow() { h.nonce += 1; }
         assert!(matches!(check(&h, mtp), Err(ChainError::TimestampTooFarFuture{..})));
+        // Genesis (height == 0) is exempt from the future-time check.
+        assert!(Blockchain::check_header(&h, 0, h.prev_block_hash, h.bits, 0, now).is_ok());
+    }
+
+    #[test]
+    fn block_validation_rejects_mutated_merkle_root_and_bip30_duplicate_coinbase() {
+        let net = Network::Regtest;
+        let w = Wallet::generate(None, AddressType::Segwit, net);
+        let (mut chain, _) = Blockchain::init_genesis(&w.address, net).unwrap();
+        let tip = chain.tip().unwrap().clone();
+        let bits = chain.next_bits();
+        let min_ts = Blockchain::median_time_past(&chain.blocks) + 1;
+
+        // Mutated Merkle tree: duplicate coinbase tx -> same root as 1-tx block, must be rejected.
+        let cb = Transaction::new_coinbase(&w.address, block_subsidy(1, net.params().halving_interval), 1, "m", None, net).unwrap();
+        let mut mutated_block = Block::new(1, tip.hash(), vec![cb.clone(), cb], bits, min_ts);
+        mutated_block.mine();
+        assert!(matches!(
+            chain.append_block(mutated_block),
+            Err(ChainError::InvalidMerkleRoot(1))
+        ));
+
+        // BIP30: reusing the exact same coinbase txid as genesis (unspent) must be rejected.
+        let dup_cb = chain.blocks[0].transactions[0].clone();
+        let mut bip30_block = Block::new(1, tip.hash(), vec![dup_cb], bits, min_ts);
+        bip30_block.mine();
+        assert!(matches!(
+            chain.append_block(bip30_block),
+            Err(ChainError::Utxo(UtxoError::DuplicateOutPoint(_, 0)))
+        ));
     }
 
     #[test]

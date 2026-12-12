@@ -19,7 +19,8 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use zeroize::Zeroize;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,7 +45,7 @@ use the_coin::merkle::compute_witness_commitment;
 use the_coin::network::{broadcast_block, broadcast_tx, sync_from_peer, sync_mempool_from_peer};
 use the_coin::script::Script;
 use the_coin::standalone_wallet::{
-    combine_and_finalize_psbts, create_psbt_for_account, encode_wif, ledger_device_info,
+    combine_and_finalize_psbts, create_psbt_for_account_mut, encode_wif, ledger_device_info,
     ledger_import_hd_account, ledger_sign_psbt, sign_psbt_for_account, sync_account,
     AccountScheme, ChainBackend, KeystoreKind, LedgerTarget, StandaloneVault, DEFAULT_GAP_LIMIT,
 };
@@ -53,6 +54,7 @@ use the_coin::transaction::Transaction;
 
 const APP_HTML: &str = include_str!("studio.html");
 const DEFAULT_EXPLORER_URL: &str = "https://the-coin-mainnet-production.up.railway.app";
+const MAX_CONCURRENT_HTTP: usize = 32;
 
 #[derive(Parser)]
 #[command(
@@ -583,11 +585,11 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
                 no_rbf,
                 memo,
             } => {
-                let vault = StandaloneVault::load(&wallet_dir, pass)?;
-                let acct = vault.resolve_account(&account)?;
+                let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let acct = vault.resolve_account_mut(&account)?;
                 let amount_units = parse_coins(&amount)?;
                 let strat = parse_strategy(&strategy)?;
-                let (psbt, fee) = create_psbt_for_account(
+                let (psbt, fee, change_used) = create_psbt_for_account_mut(
                     acct,
                     &to,
                     amount_units,
@@ -597,6 +599,9 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
                     memo.map(|m| m.into_bytes()),
                     strat,
                 )?;
+                if change_used {
+                    vault.save(&wallet_dir, pass)?;
+                }
                 let v2 = PsbtV2::from_bitcoin_psbt(&psbt).map_err(|e| e.to_string())?;
                 let v2_b64 = base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
@@ -665,7 +670,7 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
             }
             let amount_units = parse_coins(&amount)?;
             let strat = parse_strategy(&strategy)?;
-            let (mut psbt, fee) = create_psbt_for_account(
+            let (mut psbt, fee, _change_used) = create_psbt_for_account_mut(
                 acct,
                 &to,
                 amount_units,
@@ -993,11 +998,10 @@ fn default_speculos() -> String {
 }
 
 fn main() {
-    let cli = Cli::parse();
-    if let Some(cmd) = cli.command.as_ref() {
+    let mut cli = Cli::parse();
+    if let Some(cmd) = cli.command.take() {
         if !matches!(cmd, WalletCliCommand::Ui) {
-            let cmd_owned = Cli::parse().command.unwrap();
-            if let Err(e) = run_cli_command(cli, cmd_owned) {
+            if let Err(e) = run_cli_command(cli, cmd) {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             }
@@ -1100,6 +1104,14 @@ fn main() {
     println!("  Vault Dir: {}", ctx.wallet_dir.display());
     println!("================================================================");
 
+    struct ActiveConnGuard(Arc<AtomicUsize>);
+    impl Drop for ActiveConnGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    let active_http = Arc::new(AtomicUsize::new(0));
     let server_ctx = Arc::clone(&ctx);
     let server_handle = thread::spawn(move || {
         let _ = listener.set_nonblocking(true);
@@ -1107,8 +1119,29 @@ fn main() {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
+                    let acquired = active_http
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            if cur < MAX_CONCURRENT_HTTP {
+                                Some(cur + 1)
+                            } else {
+                                None
+                            }
+                        })
+                        .is_ok();
+                    if !acquired {
+                        send_json(
+                            &mut stream,
+                            "503 Service Unavailable",
+                            &json!({ "error": "Too many concurrent HTTP requests" }),
+                        );
+                        continue;
+                    }
+                    let guard = ActiveConnGuard(Arc::clone(&active_http));
                     let c = Arc::clone(&server_ctx);
-                    thread::spawn(move || handle_http(&mut stream, &c));
+                    thread::spawn(move || {
+                        let _guard = guard;
+                        handle_http(&mut stream, &c);
+                    });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(20));
@@ -1220,7 +1253,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     }
                     match vault.init_mnemonic(req.mnemonic, req.words, &b39, ctx.network) {
                         Ok(phrase) => {
-                            let _ = vault.save(&ctx.wallet_dir, pass.as_deref());
+                            if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                                send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
+                                return;
+                            }
                             send_json(
                                 stream,
                                 "200 OK",
@@ -1258,7 +1294,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 ) {
                     Ok(acct) => {
                         let addr0 = acct.derive_address(false, 0).map(|d| d.address).unwrap_or_default();
-                        let _ = vault.save(&ctx.wallet_dir, pass.as_deref());
+                        if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                            send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
+                            return;
+                        }
                         send_json(
                             stream,
                             "200 OK",
@@ -1294,7 +1333,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 ) {
                     Ok(acct) => {
                         let addr0 = acct.derive_address(false, 0).map(|d| d.address).unwrap_or_default();
-                        let _ = vault.save(&ctx.wallet_dir, pass.as_deref());
+                        if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                            send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
+                            return;
+                        }
                         send_json(
                             stream,
                             "200 OK",
@@ -1335,7 +1377,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                             }
                         }
                     }
-                    let _ = vault.save(&ctx.wallet_dir, pass.as_deref());
+                    if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                        send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
+                        return;
+                    }
                     send_json(stream, "200 OK", &json!({ "synced": summaries }));
                 }
                 Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
@@ -1352,8 +1397,8 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 parse_strategy(&req.strategy),
                 StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()),
             ) {
-                (Ok(amt), Ok(strat), Ok(vault)) => match vault.resolve_account(&req.account) {
-                    Ok(acct) => match create_psbt_for_account(
+                (Ok(amt), Ok(strat), Ok(mut vault)) => match vault.resolve_account_mut(&req.account) {
+                    Ok(acct) => match create_psbt_for_account_mut(
                         acct,
                         req.to.trim(),
                         amt,
@@ -1363,7 +1408,13 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         req.memo.filter(|m| !m.trim().is_empty()).map(|m| m.into_bytes()),
                         strat,
                     ) {
-                        Ok((psbt, fee)) => {
+                        Ok((psbt, fee, change_used)) => {
+                            if change_used {
+                                if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                                    send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
+                                    return;
+                                }
+                            }
                             let mut info = decode_psbt_json(&psbt, ctx.network);
                             if let Some(obj) = info.as_object_mut() {
                                 obj.insert("fee_formatted".into(), json!(format_coins(fee)));
@@ -1503,7 +1554,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     ) {
                         Ok(acct) => {
                             let addr0 = acct.derive_address(false, 0).map(|d| d.address).unwrap_or_default();
-                            let _ = vault.save(&ctx.wallet_dir, pass.as_deref());
+                            if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                                send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
+                                return;
+                            }
                             send_json(
                                 stream,
                                 "200 OK",
@@ -1563,7 +1617,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             let legacy_ok = !ctx.storage.is_wallet_encrypted()
                 || ctx.storage.load_wallets(Some(&req.passphrase)).is_ok();
             if vault_ok && legacy_ok {
-                *ctx.passphrase.lock().unwrap() = Some(req.passphrase);
+                if let Some(mut old) = ctx.passphrase.lock().unwrap().replace(req.passphrase) { old.zeroize(); }
                 send_json(stream, "200 OK", &json!({ "unlocked": true }));
             } else {
                 send_json(stream, "401 Unauthorized", &json!({ "error": "Wrong passphrase — please try again" }));
@@ -1580,7 +1634,9 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 );
                 return;
             }
-            *ctx.passphrase.lock().unwrap() = None;
+            if let Some(mut old_pass) = ctx.passphrase.lock().unwrap().take() {
+                old_pass.zeroize();
+            }
             send_json(stream, "200 OK", &json!({ "locked": true }));
         }
         ("POST", "/api/wallets/encrypt") => {
@@ -1593,13 +1649,22 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 return;
             }
             let cur_pass = ctx.passphrase.lock().unwrap().clone();
-            if let Ok(vault) = StandaloneVault::load(&ctx.wallet_dir, cur_pass.as_deref()) {
-                let _ = vault.save(&ctx.wallet_dir, Some(&req.passphrase));
+            match StandaloneVault::load(&ctx.wallet_dir, cur_pass.as_deref()) {
+                Ok(vault) => {
+                    if let Err(e) = vault.save(&ctx.wallet_dir, Some(&req.passphrase)) {
+                        send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save encrypted vault: {e}") }));
+                        return;
+                    }
+                }
+                Err(e) => {
+                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                    return;
+                }
             }
             match ctx.storage.load_wallets(cur_pass.as_deref()) {
                 Ok(store) => match ctx.storage.save_wallets(&store, Some(&req.passphrase)) {
                     Ok(()) => {
-                        *ctx.passphrase.lock().unwrap() = Some(req.passphrase);
+                        if let Some(mut old) = ctx.passphrase.lock().unwrap().replace(req.passphrase) { old.zeroize(); }
                         send_json(stream, "200 OK", &json!({ "encrypted": true }));
                     }
                     Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
@@ -1617,7 +1682,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     }
                     match store.init_hd_seed(None, 12) {
                         Ok(phrase) => {
-                            let _ = ctx.storage.save_wallets(&store, pass.as_deref());
+                            if let Err(e) = ctx.storage.save_wallets(&store, pass.as_deref()) {
+                                send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save wallets: {e}") }));
+                                return;
+                            }
                             send_json(stream, "200 OK", &json!({ "mnemonic": phrase, "existing": false }));
                         }
                         Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
@@ -1646,7 +1714,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             match ctx.storage.load_wallets(pass.as_deref()) {
                 Ok(mut store) => {
                     let w = store.create_wallet(label, addr_type, ctx.network);
-                    let _ = ctx.storage.save_wallets(&store, pass.as_deref());
+                    if let Err(e) = ctx.storage.save_wallets(&store, pass.as_deref()) {
+                        send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save wallets: {e}") }));
+                        return;
+                    }
                     send_json(stream, "200 OK", &json!({ "address": w.address, "label": w.label }));
                 }
                 Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
@@ -1673,7 +1744,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 Ok(mut store) => {
                     match store.import_private_key_hex(&req.private_key_hex, label, addr_type, ctx.network) {
                         Ok(w) => {
-                            let _ = ctx.storage.save_wallets(&store, pass.as_deref());
+                            if let Err(e) = ctx.storage.save_wallets(&store, pass.as_deref()) {
+                                send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save wallets: {e}") }));
+                                return;
+                            }
                             send_json(stream, "200 OK", &json!({ "address": w.address, "label": w.label }));
                         }
                         Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),

@@ -52,6 +52,17 @@ export async function broadcast(c:Config,tx:{hex:string;txid:string}){
 export async function inspectTx(c:Config,txid:string){
   const tx=await api(c,'tx/'+id(txid));
   if(tx.txid!==txid)throw new Error('Explorer returned another transaction.');
+  let txHex:string|null=null;
+  try{
+    const fetched=await request(endpoint(c.explorer)+'/api/tx/'+txid+'/hex',undefined,true);
+    if(typeof fetched==='string'&&/^([a-f0-9]{2})+$/i.test(fetched))txHex=fetched;
+  }catch{
+    // Fall back gracefully if the hex endpoint is unavailable
+  }
+  if(txHex!==null){
+    const local=await engine<{txid:string;spent:string[]}>('transaction',{hex:txHex});
+    if(local.txid!==txid)throw new Error('Transaction hex does not match expected COIN transaction ID.');
+  }
   let proof:boolean|null=null;
   let confirmations=integer(tx.confirmations);
   let proofMessage='No inclusion proof yet';
@@ -121,4 +132,3 @@ export async function discover(c:Config,account:Account,fixed:boolean,active:()=
   check();
   return {rate,height,utxos:[...all.values()],receive:cursors[0],change:cursors[1],usedReceive:usedCursors[0],usedChange:usedCursors[1],activity:[...activity.values()].sort((a,b)=>(b.timestamp||0)-(a.timestamp||0))};
 }
-

@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint, Xpriv, Xpub};
 use bitcoin::consensus::encode::Encodable;
-use bitcoin::hashes::{sha256, Hash};
+use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::Network as BtcNetwork;
 use hmac::{Hmac, Mac};
@@ -220,6 +220,57 @@ fn decode_varint(data: &mut &[u8]) -> Result<u64, String> {
     }
 }
 
+const MAX_PREIMAGE_BYTES: usize = 1024 * 1024; // 1 MiB cap on APDU preimage buffers
+
+fn largest_power_of_2_less_than_u64(n: u64) -> u64 {
+    debug_assert!(n >= 2);
+    1u64 << (63 - (n - 1).leading_zeros())
+}
+
+/// Verify a Ledger Bitcoin Merkle tree leaf inclusion proof (SHA256 with `0x01` internal node prefix).
+fn verify_merkle_proof(
+    root: &[u8; 32],
+    tree_size: u64,
+    index: u64,
+    leaf_hash: &[u8; 32],
+    proof: &[[u8; 32]],
+) -> bool {
+    if tree_size == 0 || index >= tree_size {
+        return false;
+    }
+    let mut directions_top_down = Vec::new();
+    let mut size = tree_size;
+    let mut idx = index;
+    while size > 1 {
+        let left_size = largest_power_of_2_less_than_u64(size);
+        if idx < left_size {
+            directions_top_down.push(true);
+            size = left_size;
+        } else {
+            directions_top_down.push(false);
+            idx -= left_size;
+            size -= left_size;
+        }
+    }
+    if directions_top_down.len() != proof.len() {
+        return false;
+    }
+    let mut current = *leaf_hash;
+    for (&is_left, sibling) in directions_top_down.iter().rev().zip(proof.iter()) {
+        let mut engine = sha256::Hash::engine();
+        engine.input(&[0x01]);
+        if is_left {
+            engine.input(&current);
+            engine.input(sibling);
+        } else {
+            engine.input(sibling);
+            engine.input(&current);
+        }
+        current = sha256::Hash::from_engine(engine).to_byte_array();
+    }
+    &current == root
+}
+
 #[derive(Debug, Clone)]
 enum FetchKind {
     Preimage {
@@ -232,6 +283,9 @@ enum FetchKind {
         root: [u8; 32],
         tree_size: u64,
         index: u64,
+        leaf_hash: Option<[u8; 32]>,
+        proof: Vec<[u8; 32]>,
+        expected_proof_len: Option<usize>,
     },
 }
 
@@ -309,6 +363,9 @@ impl ActivePsbtSession {
             root,
             tree_size,
             index,
+            leaf_hash: None,
+            proof: Vec::new(),
+            expected_proof_len: None,
         };
         (fk, cmd)
     }
@@ -454,7 +511,7 @@ impl SoftwareLedgerDevice {
             let mut sess = sess;
             sess.target_count = if change { 1 } else { 0 };
             sess.global_n = address_index as usize;
-            *self.session.lock().unwrap() = Some(sess);
+            *self.session.lock().map_err(|_| "software ledger session lock poisoned".to_string())? = Some(sess);
             return Ok((StatusWord::InterruptedExecution, ccmd));
         }
 
@@ -507,7 +564,7 @@ impl SoftwareLedgerDevice {
             };
             let target_count = if global_n > 0 { global_n } else { n_inputs };
 
-            *self.session.lock().unwrap() = Some(ActivePsbtSession {
+            *self.session.lock().map_err(|_| "software ledger session lock poisoned".to_string())? = Some(ActivePsbtSession {
                 phase,
                 current_fetch: Some(fk),
                 pending_list_items: Vec::new(),
@@ -539,7 +596,10 @@ impl SoftwareLedgerDevice {
     }
 
     fn step_session(&self, data: &[u8]) -> Result<(StatusWord, Vec<u8>), String> {
-        let mut guard = self.session.lock().unwrap();
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| "software ledger session lock poisoned".to_string())?;
         let Some(sess) = guard.as_mut() else {
             return Ok((StatusWord::BadState, Vec::new()));
         };
@@ -564,16 +624,77 @@ impl SoftwareLedgerDevice {
                 root,
                 tree_size,
                 index,
+                mut leaf_hash,
+                mut proof,
+                mut expected_proof_len,
             } => {
-                if data.len() < 34 {
+                if leaf_hash.is_none() {
+                    if data.len() < 34 {
+                        *guard = None;
+                        return Ok((StatusWord::IncorrectData, Vec::new()));
+                    }
+                    let mut lh = [0u8; 32];
+                    lh.copy_from_slice(&data[..32]);
+                    let total_proof_len = data[32] as usize;
+                    let n_resp = data[33] as usize;
+                    if n_resp > total_proof_len || data.len() != 34 + n_resp * 32 {
+                        *guard = None;
+                        return Ok((StatusWord::IncorrectData, Vec::new()));
+                    }
+                    for chunk in data[34..].chunks_exact(32) {
+                        let mut node = [0u8; 32];
+                        node.copy_from_slice(chunk);
+                        proof.push(node);
+                    }
+                    leaf_hash = Some(lh);
+                    expected_proof_len = Some(total_proof_len);
+                } else {
+                    if data.len() < 2 {
+                        *guard = None;
+                        return Ok((StatusWord::IncorrectData, Vec::new()));
+                    }
+                    let n_elems = data[0] as usize;
+                    let elem_len = data[1] as usize;
+                    let payload = &data[2..];
+                    let expected_total = expected_proof_len.unwrap_or(0);
+                    if elem_len != 32
+                        || n_elems.checked_mul(32) != Some(payload.len())
+                        || proof.len().saturating_add(n_elems) > expected_total
+                    {
+                        *guard = None;
+                        return Ok((StatusWord::IncorrectData, Vec::new()));
+                    }
+                    for chunk in payload.chunks_exact(32) {
+                        let mut node = [0u8; 32];
+                        node.copy_from_slice(chunk);
+                        proof.push(node);
+                    }
+                }
+
+                let total_proof_len = expected_proof_len.unwrap_or(0);
+                if proof.len() < total_proof_len {
+                    sess.current_fetch = Some(FetchKind::MerkleLeaf {
+                        root,
+                        tree_size,
+                        index,
+                        leaf_hash,
+                        proof,
+                        expected_proof_len,
+                    });
+                    return Ok((
+                        StatusWord::InterruptedExecution,
+                        vec![ClientCommandCode::GetMoreElements as u8],
+                    ));
+                }
+
+                let lh = leaf_hash.unwrap();
+                if !verify_merkle_proof(&root, tree_size, index, &lh, &proof) {
+                    *guard = None;
                     return Ok((StatusWord::IncorrectData, Vec::new()));
                 }
-                let mut leaf_hash = [0u8; 32];
-                leaf_hash.copy_from_slice(&data[..32]);
-                let (fk, ccmd) = ActivePsbtSession::start_preimage(leaf_hash, true);
+
+                let (fk, ccmd) = ActivePsbtSession::start_preimage(lh, true);
                 sess.current_fetch = Some(fk);
-                // Preserve root/tree_size/index context in phase fields already held in sess.
-                let _ = (root, tree_size, index);
                 return Ok((StatusWord::InterruptedExecution, ccmd));
             }
             FetchKind::Preimage {
@@ -584,25 +705,34 @@ impl SoftwareLedgerDevice {
             } => {
                 if expected_len.is_none() {
                     let mut s = data;
-                    let total_len = decode_varint(&mut s)? as usize;
-                    if s.is_empty() {
+                    let total_len_u64 = decode_varint(&mut s)?;
+                    let total_len = usize::try_from(total_len_u64).unwrap_or(usize::MAX);
+                    if total_len > MAX_PREIMAGE_BYTES || s.is_empty() {
+                        *guard = None;
                         return Ok((StatusWord::IncorrectData, Vec::new()));
                     }
                     let chunk_len = s[0] as usize;
                     let chunk = &s[1..];
-                    if chunk.len() != chunk_len {
+                    if chunk.len() != chunk_len || chunk.len() > total_len {
+                        *guard = None;
                         return Ok((StatusWord::IncorrectData, Vec::new()));
                     }
                     buf.extend_from_slice(chunk);
                     expected_len = Some(total_len);
                 } else {
                     if data.len() < 2 {
+                        *guard = None;
                         return Ok((StatusWord::IncorrectData, Vec::new()));
                     }
                     let n_elems = data[0] as usize;
                     let elem_len = data[1] as usize;
                     let payload = &data[2..];
-                    if payload.len() != n_elems * elem_len {
+                    let total_len = expected_len.unwrap_or(0);
+                    if n_elems.checked_mul(elem_len) != Some(payload.len())
+                        || buf.len().saturating_add(payload.len()) > total_len
+                        || buf.len().saturating_add(payload.len()) > MAX_PREIMAGE_BYTES
+                    {
+                        *guard = None;
                         return Ok((StatusWord::IncorrectData, Vec::new()));
                     }
                     buf.extend_from_slice(payload);
@@ -622,7 +752,17 @@ impl SoftwareLedgerDevice {
                     ));
                 }
 
-                let actual_bytes = if strip_leaf_prefix && !buf.is_empty() {
+                // Verify cryptographic commitment: sha256(buf) == requested hash.
+                if buf.len() != total_len || sha256::Hash::hash(&buf).to_byte_array() != hash {
+                    *guard = None;
+                    return Ok((StatusWord::IncorrectData, Vec::new()));
+                }
+
+                let actual_bytes = if strip_leaf_prefix {
+                    if buf.is_empty() || buf[0] != 0x00 {
+                        *guard = None;
+                        return Ok((StatusWord::IncorrectData, Vec::new()));
+                    }
                     buf[1..].to_vec()
                 } else {
                     buf
@@ -634,8 +774,13 @@ impl SoftwareLedgerDevice {
     }
 
     fn on_item_fetched(&self, item: Vec<u8>) -> Result<(StatusWord, Vec<u8>), String> {
-        let mut guard = self.session.lock().unwrap();
-        let sess = guard.as_mut().unwrap();
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| "software ledger session lock poisoned".to_string())?;
+        let Some(sess) = guard.as_mut() else {
+            return Ok((StatusWord::BadState, Vec::new()));
+        };
 
         match &mut sess.phase {
             SessionPhase::GetWalletPolicyBytes => {
@@ -658,6 +803,9 @@ impl SoftwareLedgerDevice {
                     rest = &rest[32..];
                     let _ = desc_len;
                     let n_keys = decode_varint(&mut rest)? as usize;
+                    if n_keys == 0 {
+                        return Err("wallet policy has 0 keys".into());
+                    }
                     if rest.len() != 32 {
                         return Err("missing keys root".into());
                     }
@@ -724,8 +872,17 @@ impl SoftwareLedgerDevice {
                     .map_err(|e| e.to_string())?;
                 let mut rest = &raw_policy[2 + name_len..];
                 let _ = decode_varint(&mut rest)?;
+                if rest.len() < 32 {
+                    return Err("truncated V2 descriptor hash".into());
+                }
                 rest = &rest[32..];
                 let n_keys = decode_varint(&mut rest)? as usize;
+                if n_keys == 0 {
+                    return Err("wallet policy has 0 keys".into());
+                }
+                if rest.len() != 32 {
+                    return Err("missing keys root".into());
+                }
                 let mut keys_root = [0u8; 32];
                 keys_root.copy_from_slice(rest);
 
@@ -998,8 +1155,13 @@ impl SoftwareLedgerDevice {
     }
 
     fn finish_psbt_signing(&self) -> Result<(StatusWord, Vec<u8>), String> {
-        let mut guard = self.session.lock().unwrap();
-        let sess = guard.as_mut().unwrap();
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| "software ledger session lock poisoned".to_string())?;
+        let Some(sess) = guard.as_mut() else {
+            return Ok((StatusWord::BadState, Vec::new()));
+        };
 
         let mut global = V2Map::default();
         for (k, v) in sess.global_keys.drain(..).zip(sess.global_vals.drain(..)) {
@@ -1031,6 +1193,9 @@ impl SoftwareLedgerDevice {
                     .as_ref()
                     .map(|u| &u.script_pubkey)
                     .ok_or("missing witness_utxo for taproot key sig")?;
+                if !spk.is_p2tr() || spk.as_bytes().len() != 34 {
+                    return Err("invalid Taproot scriptPubKey for taproot key sig".into());
+                }
                 let xpk_bytes = &spk.as_bytes()[2..34];
                 let mut payload = encode_varint(idx as u64);
                 payload.push(32u8);
@@ -1086,5 +1251,139 @@ impl AsyncTransport for SoftwareLedgerDevice {
     type Error = String;
     async fn exchange(&self, command: &APDUCommand) -> Result<(StatusWord, Vec<u8>), Self::Error> {
         self.handle_exchange(command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_device() -> SoftwareLedgerDevice {
+        let master = Xpriv::new_master(BtcNetwork::Testnet, &[0x77u8; 32]).unwrap();
+        SoftwareLedgerDevice::from_xprv(master)
+    }
+
+    #[test]
+    fn verify_merkle_proof_accepts_valid_and_rejects_forged() {
+        // 3 leaves: L0, L1, L2 -> Node(Node(L0, L1), L2)
+        let l0 = sha256::Hash::hash(b"\x00leaf0").to_byte_array();
+        let l1 = sha256::Hash::hash(b"\x00leaf1").to_byte_array();
+        let l2 = sha256::Hash::hash(b"\x00leaf2").to_byte_array();
+
+        let hash_node = |a: &[u8; 32], b: &[u8; 32]| -> [u8; 32] {
+            let mut e = sha256::Hash::engine();
+            e.input(&[0x01]);
+            e.input(a);
+            e.input(b);
+            sha256::Hash::from_engine(e).to_byte_array()
+        };
+        let left = hash_node(&l0, &l1);
+        let root = hash_node(&left, &l2);
+
+        assert!(verify_merkle_proof(&root, 3, 0, &l0, &[l1, l2]));
+        assert!(verify_merkle_proof(&root, 3, 1, &l1, &[l0, l2]));
+        assert!(verify_merkle_proof(&root, 3, 2, &l2, &[left]));
+
+        // Forged leaf or wrong index or wrong proof must fail
+        assert!(!verify_merkle_proof(&root, 3, 0, &l1, &[l1, l2]));
+        assert!(!verify_merkle_proof(&root, 3, 1, &l0, &[l1, l2]));
+        assert!(!verify_merkle_proof(&root, 3, 3, &l0, &[l1, l2]));
+        assert!(!verify_merkle_proof(&root, 0, 0, &l0, &[]));
+    }
+
+    #[test]
+    fn software_ledger_rejects_mismatched_preimage_and_oversized_preimage() {
+        let dev = test_device();
+        let expected_preimage = b"hello-policy";
+        let wallet_id = sha256::Hash::hash(expected_preimage).to_byte_array();
+
+        // Start GetWalletAddress session (requests preimage of wallet_id)
+        let mut init_data = vec![0u8];
+        init_data.extend_from_slice(&wallet_id);
+        init_data.extend_from_slice(&[0u8; 32]); // zero hmac
+        init_data.push(0u8); // change = false
+        init_data.extend_from_slice(&0u32.to_be_bytes());
+        let cmd = APDUCommand {
+            cla: Cla::Bitcoin as u8,
+            ins: BitcoinCommandCode::GetWalletAddress as u8,
+            p1: 0,
+            p2: 0,
+            data: init_data.clone(),
+        };
+        let (sw, _) = dev.handle_exchange(&cmd).unwrap();
+        assert_eq!(sw, StatusWord::InterruptedExecution);
+
+        // Respond with wrong preimage bytes (sha256 mismatch)
+        let wrong = b"wrong-policy";
+        let mut resp = encode_varint(wrong.len() as u64);
+        resp.push(wrong.len() as u8);
+        resp.extend_from_slice(wrong);
+        let cont = APDUCommand {
+            cla: Cla::Framework as u8,
+            ins: FrameworkCommandCode::ContinueInterrupted as u8,
+            p1: 0,
+            p2: 0,
+            data: resp,
+        };
+        let (sw2, _) = dev.handle_exchange(&cont).unwrap();
+        assert_eq!(sw2, StatusWord::IncorrectData);
+
+        // Restart session and send an oversized preimage length (> 1 MiB)
+        let (sw3, _) = dev.handle_exchange(&cmd).unwrap();
+        assert_eq!(sw3, StatusWord::InterruptedExecution);
+        let mut huge_resp = encode_varint((MAX_PREIMAGE_BYTES + 1) as u64);
+        huge_resp.push(1);
+        huge_resp.push(0xaa);
+        let cont_huge = APDUCommand {
+            cla: Cla::Framework as u8,
+            ins: FrameworkCommandCode::ContinueInterrupted as u8,
+            p1: 0,
+            p2: 0,
+            data: huge_resp,
+        };
+        let (sw4, _) = dev.handle_exchange(&cont_huge).unwrap();
+        assert_eq!(sw4, StatusWord::IncorrectData);
+    }
+
+    #[test]
+    fn software_ledger_rejects_v2_policy_with_zero_keys() {
+        let dev = test_device();
+        // Construct a serialized V2 WalletPolicy with n_keys = 0
+        let mut policy_bytes = Vec::new();
+        policy_bytes.push(2u8); // version = 2
+        policy_bytes.push(4u8); // name len = 4
+        policy_bytes.extend_from_slice(b"test");
+        policy_bytes.extend(encode_varint(10)); // desc_len
+        policy_bytes.extend_from_slice(&[0x11u8; 32]); // desc_hash
+        policy_bytes.extend(encode_varint(0)); // n_keys = 0
+        policy_bytes.extend_from_slice(&[0x22u8; 32]); // keys_root
+
+        let wallet_id = sha256::Hash::hash(&policy_bytes).to_byte_array();
+        let mut init_data = vec![0u8];
+        init_data.extend_from_slice(&wallet_id);
+        init_data.extend_from_slice(&[0u8; 32]);
+        init_data.push(0u8);
+        init_data.extend_from_slice(&0u32.to_be_bytes());
+        let cmd = APDUCommand {
+            cla: Cla::Bitcoin as u8,
+            ins: BitcoinCommandCode::GetWalletAddress as u8,
+            p1: 0,
+            p2: 0,
+            data: init_data,
+        };
+        let (sw, _) = dev.handle_exchange(&cmd).unwrap();
+        assert_eq!(sw, StatusWord::InterruptedExecution);
+
+        let mut resp = encode_varint(policy_bytes.len() as u64);
+        resp.push(policy_bytes.len() as u8);
+        resp.extend_from_slice(&policy_bytes);
+        let cont = APDUCommand {
+            cla: Cla::Framework as u8,
+            ins: FrameworkCommandCode::ContinueInterrupted as u8,
+            p1: 0,
+            p2: 0,
+            data: resp,
+        };
+        assert!(dev.handle_exchange(&cont).is_err());
     }
 }

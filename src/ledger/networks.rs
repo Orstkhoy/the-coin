@@ -101,13 +101,22 @@ pub fn bitcoin_script_from_address(address: &str, network: Network) -> Result<Sc
 }
 
 /// Convert a `bitcoin::Address<NetworkUnchecked>` (for example, returned by `ledger_bitcoin_client`)
-/// into The Coin's native address string via its canonical `scriptPubKey`.
+/// into The Coin's native address string via its canonical `scriptPubKey`, validating that the
+/// address network matches `network`.
 pub fn convert_bitcoin_address_to_coin(
     addr: &bitcoin::Address<bitcoin::address::NetworkUnchecked>,
     network: Network,
 ) -> Result<String, String> {
-    let spk = addr.clone().assume_checked().script_pubkey();
-    address_from_bitcoin_script(&spk, network)
+    let expected = to_bitcoin_network(network);
+    let checked = match addr.clone().require_network(expected) {
+        Ok(c) => c,
+        Err(_) if network == Network::Regtest => addr
+            .clone()
+            .require_network(bitcoin::Network::Testnet)
+            .map_err(|e| format!("bitcoin address network mismatch for {network:?}: {e}"))?,
+        Err(e) => return Err(format!("bitcoin address network mismatch for {network:?}: {e}")),
+    };
+    address_from_bitcoin_script(&checked.script_pubkey(), network)
 }
 
 /// Derive a `bitcoin::bip32::Xpub` + `Fingerprint` for an account derivation path from a BIP-39 seed.
@@ -239,4 +248,22 @@ pub fn currency_spec_json(network: Network) -> Value {
             "additionalBIPs": ["bech32", "bech32m", "taproot", "bip388"]
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn convert_bitcoin_address_rejects_wrong_network() {
+        let spk = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([0x11; 20]));
+        let mainnet_addr = bitcoin::Address::from_script(&spk, BtcNetwork::Bitcoin).unwrap();
+        let unchecked: bitcoin::Address<bitcoin::address::NetworkUnchecked> =
+            bitcoin::Address::from_str(&mainnet_addr.to_string()).unwrap();
+
+        assert!(convert_bitcoin_address_to_coin(&unchecked, Network::Mainnet).is_ok());
+        assert!(convert_bitcoin_address_to_coin(&unchecked, Network::Testnet).is_err());
+        assert!(convert_bitcoin_address_to_coin(&unchecked, Network::Regtest).is_err());
+    }
 }

@@ -99,13 +99,29 @@ impl Storage {
         Ok(())
     }
 
+    fn db_pool_key(&self) -> PathBuf {
+        let path = self.db_path();
+        fs::canonicalize(&self.data_dir)
+            .map(|d| d.join("chain.redb"))
+            .unwrap_or(path)
+    }
+
+    fn evict_db_from_pool(&self) -> Result<(), StorageError> {
+        let key = self.db_pool_key();
+        let mut pool = db_pool()
+            .lock()
+            .map_err(|_| StorageError::Db("database pool mutex poisoned".into()))?;
+        pool.remove(&key);
+        Ok(())
+    }
+
     fn open_db(&self) -> Result<Arc<Database>, StorageError> {
         self.ensure_dir()?;
         let path = self.db_path();
-        let key = fs::canonicalize(&self.data_dir)
-            .map(|d| d.join("chain.redb"))
-            .unwrap_or_else(|_| path.clone());
-        let mut pool = db_pool().lock().unwrap();
+        let key = self.db_pool_key();
+        let mut pool = db_pool()
+            .lock()
+            .map_err(|_| StorageError::Db("database pool mutex poisoned".into()))?;
         if let Some(existing) = pool.get(&key) {
             return Ok(Arc::clone(existing));
         }
@@ -117,14 +133,25 @@ impl Storage {
     }
 
     fn write_atomic(&self, path: &Path, contents: &str) -> Result<(), StorageError> {
+        use std::io::Write;
         self.ensure_dir()?;
         let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, contents)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         if let Err(_err) = fs::rename(&tmp_path, path) {
             #[cfg(windows)]
             {
@@ -182,8 +209,11 @@ impl Storage {
             let stale_heights: Vec<u64> = blocks_tbl
                 .range(new_len..)
                 .map_err(|e| StorageError::Db(e.to_string()))?
-                .filter_map(|res| res.ok().map(|(k, _)| k.value()))
-                .collect();
+                .map(|res| {
+                    res.map(|(k, _)| k.value())
+                        .map_err(|e| StorageError::Db(e.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             for h in stale_heights {
                 blocks_tbl
                     .remove(h)
@@ -215,8 +245,11 @@ impl Storage {
             let old_keys: Vec<Vec<u8>> = mp_tbl
                 .iter()
                 .map_err(|e| StorageError::Db(e.to_string()))?
-                .filter_map(|res| res.ok().map(|(k, _)| k.value().to_vec()))
-                .collect();
+                .map(|res| {
+                    res.map(|(k, _)| k.value().to_vec())
+                        .map_err(|e| StorageError::Db(e.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             for k in old_keys {
                 mp_tbl
                     .remove(k.as_slice())
@@ -238,17 +271,29 @@ impl Storage {
     }
 
     /// Load the stored chain if it exists and matches `network`'s canonical genesis & consensus rules;
-    /// otherwise atomically reset to a fresh canonical Genesis #0 (preserving wallets.json untouched).
+    /// otherwise reset to a fresh canonical Genesis #0 ONLY when uninitialized, on `GenesisMismatch`,
+    /// or when `chain.network != network` (backing up `chain.redb` to `chain.redb.bak` first).
+    /// All other I/O, lock, or database errors are propagated without wiping chain data.
     /// Returns `(blockchain, was_reset)`.
     pub fn load_or_reset_canonical_chain(
         &self,
         network: Network,
     ) -> Result<(Blockchain, bool), StorageError> {
         if self.chain_exists() {
-            if let Ok(chain) = self.load_chain() {
-                if chain.network == network {
-                    return Ok((chain, false));
+            match self.load_chain() {
+                Ok(chain) if chain.network == network => return Ok((chain, false)),
+                Ok(_) | Err(StorageError::Chain(ChainError::GenesisMismatch)) => {
+                    self.evict_db_from_pool()?;
+                    let db_path = self.db_path();
+                    if db_path.exists() {
+                        let bak_path = self.data_dir.join("chain.redb.bak");
+                        if bak_path.exists() {
+                            let _ = fs::remove_file(&bak_path);
+                        }
+                        fs::rename(&db_path, &bak_path)?;
+                    }
                 }
+                Err(err) => return Err(err),
             }
         }
         let fresh = Blockchain::init_canonical_genesis(network);
@@ -391,5 +436,59 @@ impl Storage {
                 Ok(serde_json::from_slice(&plain)?)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod storage_security_tests {
+    use super::*;
+
+    #[test]
+    fn load_or_reset_backs_up_on_network_mismatch_and_propagates_db_errors() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "the-coin-storage-sec-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let storage = Storage::new(&tmp_dir);
+
+        // 1. Network mismatch resets and backs up chain.redb -> chain.redb.bak.
+        let reg = Blockchain::init_canonical_genesis(Network::Regtest);
+        storage.save_chain(&reg).unwrap();
+        let (main, was_reset) = storage.load_or_reset_canonical_chain(Network::Mainnet).unwrap();
+        assert!(was_reset);
+        assert_eq!(main.network, Network::Mainnet);
+        assert!(tmp_dir.join("chain.redb.bak").exists());
+
+        // 2. Corrupt/unreadable DB error must propagate instead of silently wiping chain.redb.
+        let corrupt_dir = std::env::temp_dir().join(format!(
+            "the-coin-storage-corrupt-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&corrupt_dir);
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join("chain.redb"), b"not-a-valid-redb-file").unwrap();
+        let corrupt_storage = Storage::new(&corrupt_dir);
+        assert!(corrupt_storage.load_or_reset_canonical_chain(Network::Mainnet).is_err());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let _ = fs::remove_dir_all(&corrupt_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_creates_files_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "the-coin-atomic-perm-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let storage = Storage::new(&tmp_dir);
+        let target = tmp_dir.join("wallets.json");
+        storage.write_atomic(&target, r#"{"format":"plain"}"#).unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

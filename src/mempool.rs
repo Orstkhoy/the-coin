@@ -17,8 +17,10 @@ pub enum MempoolError {
     DuplicateTx(String),
     #[error("double-spend conflict with non-RBF mempool transaction {0}")]
     NonRbfConflict(String),
-    #[error("RBF replacement fee ({new_fee}) must exceed conflicted fee ({old_fee}) and fee rate")]
+    #[error("RBF replacement fee ({new_fee}) must exceed conflicted fee ({old_fee}) plus minimum relay fee and fee rate")]
     InsufficientRbfFee { new_fee: u64, old_fee: u64 },
+    #[error("RBF replacement would evict {count} transactions (BIP125 max {max})")]
+    TooManyRbfEvictions { count: usize, max: usize },
     #[error("transaction exceeds relay weight budget")]
     WeightBudget,
     #[error("mempool is full ({max_entries} entries) and transaction fee rate is too low")]
@@ -27,6 +29,8 @@ pub enum MempoolError {
 
 /// Upper bound on in-memory mempool entries to prevent unbounded memory DoS.
 pub const MAX_MEMPOOL_TXS: usize = 5_000;
+/// BIP125 Rule 5: maximum number of transactions (conflicts + descendants) evicted by a single RBF replacement.
+pub const MAX_RBF_EVICTIONS: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct MempoolEntry {
@@ -227,17 +231,29 @@ impl Mempool {
         let new_rate = Rate(fee, vsize);
         if weight > MAX_BLOCK_WEIGHT { return Err(MempoolError::WeightBudget); }
 
-        // Enforce BIP125 RBF fee bump rules if replacing conflicted transaction(s) + descendants.
-
+        // Enforce BIP125 RBF fee bump (Rule 4) and eviction cap (Rule 5) on replacements.
         if !evicted_set.is_empty() {
+            if evicted_set.len() > MAX_RBF_EVICTIONS {
+                return Err(MempoolError::TooManyRbfEvictions {
+                    count: evicted_set.len(),
+                    max: MAX_RBF_EVICTIONS,
+                });
+            }
             let old_fee_sum: u64 = evicted_set
                 .iter()
                 .filter_map(|id| self.entries.get(id).map(|e| e.fee))
                 .fold(0u64, u64::saturating_add);
             let max_old_rate = evicted_set
                 .iter()
-                .map(|id| { let e = &self.entries[id]; Rate(e.fee, e.vsize) }).max().unwrap();
-            if fee <= old_fee_sum || new_rate <= max_old_rate {
+                .map(|id| {
+                    let e = &self.entries[id];
+                    Rate(e.fee, e.vsize)
+                })
+                .max()
+                .unwrap();
+            let min_relay_fee = vsize as u64; // 1 sat/vB incremental relay fee (BIP125 Rule 4)
+            let required_fee = old_fee_sum.saturating_add(min_relay_fee);
+            if fee < required_fee || new_rate <= max_old_rate {
                 return Err(MempoolError::InsufficientRbfFee {
                     new_fee: fee,
                     old_fee: old_fee_sum,
@@ -245,20 +261,50 @@ impl Mempool {
             }
         }
 
-        if self.entries.len() - evicted_set.len() >= entry_limit {
-            let (id, worst) = self.entries.iter()
-                .min_by_key(|(id, e)| (Rate(e.fee, e.vsize), **id)).unwrap();
+        if entry_limit == 0 {
+            return Err(MempoolError::MempoolFull { max_entries: entry_limit });
+        }
+        if weight > weight_limit {
+            return Err(MempoolError::WeightBudget);
+        }
+
+        // Evict lowest-fee-rate remaining entries whenever either entry_limit or weight_limit would be exceeded.
+        loop {
+            let retained_count = self.entries.len() - evicted_set.len();
+            let retained_weight: usize = self
+                .entries
+                .iter()
+                .filter(|(id, _)| !evicted_set.contains(*id))
+                .map(|(_, e)| e.weight)
+                .sum();
+            let over_entries = retained_count >= entry_limit;
+            let over_weight = retained_weight.saturating_add(weight) > weight_limit;
+            if !over_entries && !over_weight {
+                break;
+            }
+            let Some((id, worst)) = self
+                .entries
+                .iter()
+                .filter(|(id, _)| !evicted_set.contains(*id))
+                .min_by_key(|(id, e)| (Rate(e.fee, e.vsize), **id))
+            else {
+                return Err(if over_entries {
+                    MempoolError::MempoolFull { max_entries: entry_limit }
+                } else {
+                    MempoolError::WeightBudget
+                });
+            };
             let drop = self.collect_descendants(&[*id]);
-            if new_rate <= Rate(worst.fee, worst.vsize) || tx.inputs.iter().any(|i| drop.contains(&i.prev_txid)) {
-                return Err(MempoolError::MempoolFull { max_entries: entry_limit });
+            if new_rate <= Rate(worst.fee, worst.vsize)
+                || tx.inputs.iter().any(|i| drop.contains(&i.prev_txid))
+            {
+                return Err(if over_entries {
+                    MempoolError::MempoolFull { max_entries: entry_limit }
+                } else {
+                    MempoolError::WeightBudget
+                });
             }
             evicted_set.extend(drop);
-        }
-        // Bytes as well as entry count are bounded. Finish every admission check before eviction.
-        let retained: usize = self.entries.iter().filter(|(id, _)| !evicted_set.contains(*id))
-            .map(|(_, e)| e.weight).sum();
-        if retained.saturating_add(weight) > weight_limit {
-            return Err(MempoolError::WeightBudget);
         }
         let mut evicted_list: Vec<_> = evicted_set.into_iter().collect();
         evicted_list.sort_unstable();
@@ -324,11 +370,12 @@ impl Mempool {
                 }
                 match working_utxos.validate_transaction(&entry.tx, next_height, network) {
                     Ok(fee) => {
-                        working_utxos.apply_transaction(&entry.tx, next_height);
-                        total_fees = total_fees.saturating_add(fee);
-                        total_weight += entry.weight;
-                        selected.push(entry.tx);
-                        progress = true;
+                        if working_utxos.apply_transaction(&entry.tx, next_height).is_ok() {
+                            total_fees = total_fees.saturating_add(fee);
+                            total_weight += entry.weight;
+                            selected.push(entry.tx);
+                            progress = true;
+                        }
                     }
                     Err(TxError::MissingUtxo(_, _)) => {
                         deferred.push(entry);
@@ -389,7 +436,7 @@ mod admission_tests {
         let (mut chain,_) = Blockchain::init_genesis(&a.address,net).unwrap();
         let parent=chain.create_and_queue_tx(&a,&b.address,20000,100,true,0,None).unwrap();
         let mut view=chain.utxo_set.clone();
-        view.apply_transaction(&parent,1);
+        view.apply_transaction(&parent,1).unwrap();
         let child=view.create_signed_transaction(&b,&a.address,12000,5000,true,0,None,&HashSet::new(),1,net).unwrap();
         let pool=&mut chain.mempool;
         assert!(matches!(pool.admit(child.clone(),&chain.utxo_set,1,net,1,usize::MAX),Err(MempoolError::MempoolFull{..})));
@@ -397,5 +444,55 @@ mod admission_tests {
         assert_eq!(pool.transactions(), vec![parent.clone()]);
         pool.add_transaction(child.clone(),&chain.utxo_set,1,net).unwrap();
         assert_eq!(pool.transactions(), vec![parent,child]);
+    }
+
+    #[test]
+    fn weight_limit_eviction_breaks_zero_fee_deadlock_and_bip125_rules_hold() {
+        let net = Network::Regtest;
+        let a = Wallet::generate(None, AddressType::Segwit, net);
+        let b = Wallet::generate(None, AddressType::Segwit, net);
+        let (mut chain, _) = Blockchain::init_genesis(&a.address, net).unwrap();
+        chain.mine_block(&a.address).unwrap();
+        chain.mine_block(&a.address).unwrap();
+
+        // Fill mempool weight budget with a zero-fee tx, then admit a higher-fee tx on a different UTXO.
+        let spent = HashSet::new();
+        let zero_fee = chain
+            .utxo_set
+            .create_signed_transaction(&a, &b.address, 50_000, 0, true, 0, None, &spent, chain.height() + 1, net)
+            .unwrap();
+        let mut spent2 = HashSet::new();
+        for inp in &zero_fee.inputs {
+            spent2.insert(OutPoint::new(inp.prev_txid, inp.prev_vout));
+        }
+        let high_fee = chain
+            .utxo_set
+            .create_signed_transaction(&a, &b.address, 50_000, 5_000, true, 0, None, &spent2, chain.height() + 1, net)
+            .unwrap();
+
+        let weight_cap = zero_fee.weight().max(high_fee.weight());
+        let h = chain.height() + 1;
+        chain.mempool.admit(zero_fee.clone(), &chain.utxo_set, h, net, 10, weight_cap).unwrap();
+        let (_, evicted) = chain.mempool.admit(high_fee.clone(), &chain.utxo_set, h, net, 10, weight_cap).unwrap();
+        assert_eq!(evicted, vec![zero_fee.txid()]);
+        assert_eq!(chain.mempool.len(), 1);
+
+        // BIP125 Rule 4: replacing high_fee with only +1 sat (< vsize min relay fee) must be rejected.
+        let tiny_bump = chain
+            .utxo_set
+            .create_signed_transaction(&a, &b.address, 50_000, 5_001, true, 0, None, &spent2, h, net)
+            .unwrap();
+        assert!(matches!(
+            chain.mempool.admit(tiny_bump, &chain.utxo_set, h, net, 10, usize::MAX),
+            Err(MempoolError::InsufficientRbfFee { .. })
+        ));
+
+        // Paying >= old_fee + vsize succeeds.
+        let good_bump = chain
+            .utxo_set
+            .create_signed_transaction(&a, &b.address, 50_000, 5_000 + high_fee.vsize() as u64 + 50, true, 0, None, &spent2, h, net)
+            .unwrap();
+        let (_, rbf_evicted) = chain.mempool.admit(good_bump, &chain.utxo_set, h, net, 10, usize::MAX).unwrap();
+        assert_eq!(rbf_evicted, vec![high_fee.txid()]);
     }
 }

@@ -18,10 +18,9 @@ export async function store(profile:Profile,secret:Secret,biometric:boolean){
   if(!await Keychain.isPasscodeAuthAvailable())throw new Error('Set a device passcode or PIN before creating this wallet.');
   const result=await Keychain.setGenericPassword('wallet',JSON.stringify({profile,secret}),{
     service:service(profile.account.network), accessible:Keychain.ACCESSIBLE.WHEN_PASSCODE_SET_THIS_DEVICE_ONLY,
-    accessControl:biometric?Keychain.ACCESS_CONTROL.BIOMETRY_ANY_OR_DEVICE_PASSCODE:Keychain.ACCESS_CONTROL.DEVICE_PASSCODE,
+    accessControl:biometric?Keychain.ACCESS_CONTROL.BIOMETRY_CURRENT_SET_OR_DEVICE_PASSCODE:Keychain.ACCESS_CONTROL.DEVICE_PASSCODE,
     storage:Keychain.STORAGE_TYPE.AES_GCM,authenticationPrompt:{title:'Protect COIN wallet'}
   });
   if(!result)throw new Error('Could not protect this wallet in device storage.');
 }
 export const keyFor=(p:Profile)=>'wallet:'+p.account.network+':'+p.account.policy_template+':'+p.account.policy_keys.join(',');
-

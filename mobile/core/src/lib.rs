@@ -82,8 +82,15 @@ fn respond(input:&str)->String {
 #[no_mangle]
 pub unsafe extern "C" fn coin_call(request:*const c_char)->*mut c_char {
     if request.is_null(){return std::ptr::null_mut();}
-    let result=respond(CStr::from_ptr(request).to_str().unwrap_or(""));
-    CString::new(result).unwrap().into_raw()
+    std::panic::catch_unwind(||{
+        let result=zeroize::Zeroizing::new(respond(CStr::from_ptr(request).to_str().unwrap_or("")));
+        match CString::new(result.as_str()) {
+            Ok(cs) => cs.into_raw(),
+            Err(_) => CString::new(r#"{"error":"Response contains interior NUL byte"}"#)
+                .map(|cs| cs.into_raw())
+                .unwrap_or(std::ptr::null_mut()),
+        }
+    }).unwrap_or(std::ptr::null_mut())
 }
 /// # Safety
 /// Pass a pointer returned by coin_call exactly once.
@@ -94,9 +101,10 @@ pub unsafe extern "C" fn coin_free(ptr:*mut c_char){
 #[cfg(target_os="android")]
 #[no_mangle]
 pub extern "system" fn Java_org_thecoin_engine_CoinEngineModule_dispatch(mut env:jni::JNIEnv, _this:jni::objects::JObject, input:jni::objects::JString)->jni::sys::jstring{
-    let request:String=match env.get_string(&input){Ok(s)=>s.into(),Err(_)=>return std::ptr::null_mut()};
-    let request=zeroize::Zeroizing::new(request);
-    let response=zeroize::Zeroizing::new(respond(&request));
-    env.new_string(response.as_str()).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut())
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        let request:String=match env.get_string(&input){Ok(s)=>s.into(),Err(_)=>return std::ptr::null_mut()};
+        let request=zeroize::Zeroizing::new(request);
+        let response=zeroize::Zeroizing::new(respond(&request));
+        env.new_string(response.as_str()).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut())
+    })).unwrap_or(std::ptr::null_mut())
 }
-

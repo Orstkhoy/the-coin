@@ -277,7 +277,7 @@ mod tests {
 
         // 3. CPFP: Bob spends his UNCONFIRMED output from tx_high to Carol before tx_high is mined!
         let mut temp_utxos = chain.utxo_set.clone();
-        temp_utxos.apply_transaction(&tx_high, chain.height() + 1);
+        temp_utxos.apply_transaction(&tx_high, chain.height() + 1).unwrap();
         let child_tx = temp_utxos
             .create_signed_transaction(
                 &bob,
