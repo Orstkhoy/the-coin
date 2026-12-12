@@ -10,11 +10,12 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
-use crate::block::{current_unix_timestamp, Block, BlockHeader};
+use crate::block::{current_unix_timestamp, Block, BlockHeader, MAX_BLOCK_SIGOPS_COST};
 use crate::constants::{
     block_subsidy, daily_ceiling_units, total_mined_supply, Network, GENESIS_MESSAGE,
-    MAX_BLOCK_WEIGHT, MAX_FUTURE_BLOCK_TIME_SECS, MEDIAN_TIME_SPAN,
+    MAX_BLOCK_WEIGHT, MAX_FUTURE_BLOCK_TIME_SECS, MAX_SCRIPT_SIZE, MEDIAN_TIME_SPAN,
 };
+use crate::script::{Opcode, ScriptError};
 use crate::crypto::Hash256;
 use crate::difficulty::{
     bits_to_target, calculate_next_bits, hash_meets_target, target_to_bits, U256,
@@ -52,6 +53,10 @@ pub enum ChainError {
     TimestampTooFarFuture { height: u64, got: u64 },
     #[error("block at height {0} exceeds MAX_BLOCK_WEIGHT ({MAX_BLOCK_WEIGHT})")]
     BlockTooHeavy(u64),
+    #[error("block at height {height} exceeds MAX_BLOCK_SIGOPS_COST ({cost} > {max})")]
+    ExcessiveSigops { height: u64, cost: usize, max: usize },
+    #[error("invalid coinbase at height {height}: {reason}")]
+    InvalidCoinbase { height: u64, reason: String },
     #[error("invalid Merkle root at height {0}")]
     InvalidMerkleRoot(u64),
     #[error("duplicate transaction in block {0}")]
@@ -155,7 +160,7 @@ impl Blockchain {
         let coinbase =
             Transaction::new_coinbase(miner_address, subsidy, 0, GENESIS_MESSAGE, None, network)?;
         let mut genesis = Block::new(0, [0u8; 32], vec![coinbase], params.genesis_bits, 0);
-        let (_, attempts) = genesis.mine();
+        let (_, attempts) = genesis.mine().map_err(|_| ChainError::InvalidPow(0))?;
 
         let mut utxo_set = UtxoSet::new();
         for tx in &genesis.transactions {
@@ -216,8 +221,24 @@ impl Blockchain {
         {
             return Err(ChainError::GenesisMismatch);
         }
+        let mut block_hash_index = HashMap::with_capacity(blocks.len());
+        let mut expected_prev = [0u8; 32];
+        for (i, block) in blocks.iter().enumerate() {
+            let expected_height = i as u64;
+            if block.height != expected_height {
+                return Err(ChainError::InvalidHeight {
+                    got: block.height,
+                    expected: expected_height,
+                });
+            }
+            if block.header.prev_block_hash != expected_prev {
+                return Err(ChainError::InvalidPrevHash(expected_height));
+            }
+            let bh = block.hash();
+            block_hash_index.insert(bh, i);
+            expected_prev = bh;
+        }
         utxo_set.median_time_past = Self::median_time_past(&blocks);
-        let block_hash_index = Self::build_block_hash_index(&blocks);
         let max_timestamp_prefix = Self::build_max_timestamp_prefix(&blocks);
         Ok(Self {
             network,
@@ -354,10 +375,13 @@ impl Blockchain {
                 time.saturating_add(window) > ref_ts
             };
             if inside {
-                mined_24h_units += block_subsidy(height as u64, params.halving_interval);
+                mined_24h_units = mined_24h_units
+                    .saturating_add(block_subsidy(height as u64, params.halving_interval));
                 blocks_in_24h += 1;
                 oldest_ts_in_window = Some(oldest_ts_in_window.map_or(time, |old| old.min(time)));
-            } else if !exact && time.saturating_add(window + MAX_FUTURE_BLOCK_TIME_SECS) < ref_ts {
+            } else if !exact
+                && time.saturating_add(window.saturating_add(MAX_FUTURE_BLOCK_TIME_SECS)) < ref_ts
+            {
                 break;
             }
         }
@@ -564,7 +588,7 @@ impl Blockchain {
         all_txs.extend(included_txs);
 
         let mut block = Block::new(height, prev_hash, all_txs, bits, min_ts);
-        let (_, attempts) = block.mine();
+        let (_, attempts) = block.mine().map_err(|_| ChainError::InvalidPow(height))?;
 
         self.append_block(block.clone())?;
         Ok((block, attempts))
@@ -625,6 +649,9 @@ impl Blockchain {
         all_txs.extend(included_txs);
 
         let mut template = Block::new(height, prev_hash, all_txs, bits, min_ts);
+        if bits_to_target(template.header.bits).is_zero() {
+            return Err(ChainError::InvalidPow(height));
+        }
         let found = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let total_hashes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let winner = std::sync::Arc::new(std::sync::Mutex::new(None::<BlockHeader>));
@@ -649,7 +676,12 @@ impl Blockchain {
                         }
                         break;
                     }
-                    hdr.nonce = hdr.nonce.wrapping_add(stride);
+                    let next_nonce = hdr.nonce.wrapping_add(stride);
+                    if next_nonce < hdr.nonce {
+                        hdr.timestamp =
+                            current_unix_timestamp().max(hdr.timestamp.saturating_add(1));
+                    }
+                    hdr.nonce = next_nonce;
                     if local_attempts % 4096 == 0 {
                         total_hashes.fetch_add(4096, std::sync::atomic::Ordering::Relaxed);
                         local_attempts = 0;
@@ -744,22 +776,43 @@ impl Blockchain {
     }
 
     pub(crate) fn adopt_verified(&mut self, candidate_blocks: Vec<Block>, new_utxos: UtxoSet) {
-        // Collect non-coinbase transactions from disconnected blocks so they can be re-queued.
-        let new_txids: HashSet<Hash256> = candidate_blocks
-            .iter()
-            .flat_map(|b| b.transactions.iter().map(Transaction::txid))
-            .collect();
-        let mut displaced_txs: Vec<Transaction> = self
+        let fork_height = self
             .blocks
             .iter()
-            .flat_map(|b| b.transactions.iter().skip(1))
-            .filter(|tx| !new_txids.contains(&tx.txid()))
-            .cloned()
-            .collect();
+            .zip(candidate_blocks.iter())
+            .take_while(|(old, new)| old.height == new.height && old.header == new.header)
+            .count();
+
+        // Collect non-coinbase transactions from disconnected blocks above the fork point only.
+        let mut displaced_txs: Vec<Transaction> = if fork_height < self.blocks.len() {
+            let new_txids: HashSet<Hash256> = candidate_blocks[fork_height..]
+                .iter()
+                .flat_map(|b| b.transactions.iter().skip(1).map(Transaction::txid))
+                .collect();
+            self.blocks[fork_height..]
+                .iter()
+                .flat_map(|b| b.transactions.iter().skip(1))
+                .filter(|tx| !new_txids.contains(&tx.txid()))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         displaced_txs.extend(self.mempool.transactions());
 
-        self.block_hash_index = Self::build_block_hash_index(&candidate_blocks);
-        self.max_timestamp_prefix = Self::build_max_timestamp_prefix(&candidate_blocks);
+        // Incrementally update hash index and max_timestamp_prefix from fork_height.
+        for old_block in &self.blocks[fork_height..] {
+            self.block_hash_index.remove(&old_block.hash());
+        }
+        self.max_timestamp_prefix.truncate(fork_height);
+        let mut running_max = self.max_timestamp_prefix.last().copied().unwrap_or(0);
+        for (offset, new_block) in candidate_blocks[fork_height..].iter().enumerate() {
+            let height = fork_height + offset;
+            self.block_hash_index.insert(new_block.hash(), height);
+            running_max = running_max.max(new_block.header.timestamp);
+            self.max_timestamp_prefix.push(running_max);
+        }
+
         self.blocks = candidate_blocks;
         self.utxo_set = new_utxos;
         self.mempool = Mempool::new();
@@ -812,11 +865,12 @@ impl Blockchain {
         Ok(utxo_set)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn incremental_bits(len: usize, times: &impl Fn(usize) -> u64, network: Network, base: &mut u32) -> u32 {
         Self::incremental_bits_with_prefix(len, times, None, network, base)
     }
 
-    fn incremental_bits_with_prefix(
+    pub(crate) fn incremental_bits_with_prefix(
         len: usize,
         times: &impl Fn(usize) -> u64,
         max_timestamp_prefix: Option<&[u64]>,
@@ -899,6 +953,53 @@ impl Blockchain {
             return Err(ChainError::MissingCoinbase(block.height));
         }
 
+        let sigops_cost = block.sigops_cost_with_prevouts(utxo_set);
+        if sigops_cost > MAX_BLOCK_SIGOPS_COST {
+            return Err(ChainError::ExcessiveSigops {
+                height: block.height,
+                cost: sigops_cost,
+                max: MAX_BLOCK_SIGOPS_COST,
+            });
+        }
+
+        let coinbase = &block.transactions[0];
+        if coinbase.outputs.is_empty() {
+            return Err(ChainError::Tx(TxError::EmptyOutputs));
+        }
+        if network.audit_rules_active(block.height) {
+            let script_sig = &coinbase.inputs[0].script_sig;
+            let script_sig_len = script_sig.to_bytes().len();
+            if !(2..=100).contains(&script_sig_len) {
+                return Err(ChainError::InvalidCoinbase {
+                    height: block.height,
+                    reason: format!(
+                        "coinbase script_sig length {script_sig_len} outside 2..=100 bytes"
+                    ),
+                });
+            }
+            let height_ok = match script_sig.ops.first() {
+                Some(Opcode::PushBytes(data)) if data.len() >= 8 => {
+                    data[..8] == block.height.to_le_bytes()
+                }
+                _ => false,
+            };
+            if !height_ok {
+                return Err(ChainError::InvalidCoinbase {
+                    height: block.height,
+                    reason: "missing or mismatched BIP-34 block height in coinbase script_sig"
+                        .into(),
+                });
+            }
+            for out in &coinbase.outputs {
+                if out.value == 0 && !out.script_pubkey.is_op_return() {
+                    return Err(ChainError::Tx(TxError::ZeroOutput));
+                }
+                if out.script_pubkey.to_bytes().len() > MAX_SCRIPT_SIZE {
+                    return Err(ChainError::Tx(TxError::Script(ScriptError::ScriptTooLarge)));
+                }
+            }
+        }
+
         utxo_set.median_time_past = mtp;
         let mut total_fees: u64 = 0;
         for tx in &block.transactions[1..] {
@@ -908,11 +1009,6 @@ impl Blockchain {
             let fee = utxo_set.validate_in_block(tx, block.height, network, now)?;
             total_fees = total_fees.saturating_add(fee);
             utxo_set.apply_transaction(tx, block.height)?;
-        }
-
-        let coinbase = &block.transactions[0];
-        if coinbase.outputs.is_empty() {
-            return Err(ChainError::Tx(TxError::EmptyOutputs));
         }
         let coinbase_out: u64 = coinbase
             .outputs
@@ -995,7 +1091,7 @@ mod protocol_tests {
             b.header.bits = expected;
             blocks.push(b);
         }
-        assert_eq!(net.audit_rules_height(), None);
+        assert_eq!(net.audit_rules_height(), Some(100_000));
         assert!(matches!(Blockchain::init_genesis("",net), Err(ChainError::GenesisMismatch)));
     }
 
@@ -1031,16 +1127,34 @@ mod protocol_tests {
         // Mutated Merkle tree: duplicate coinbase tx -> same root as 1-tx block, must be rejected.
         let cb = Transaction::new_coinbase(&w.address, block_subsidy(1, net.params().halving_interval), 1, "m", None, net).unwrap();
         let mut mutated_block = Block::new(1, tip.hash(), vec![cb.clone(), cb], bits, min_ts);
-        mutated_block.mine();
+        mutated_block.mine().unwrap();
         assert!(matches!(
             chain.append_block(mutated_block),
             Err(ChainError::InvalidMerkleRoot(1))
         ));
 
-        // BIP30: reusing the exact same coinbase txid as genesis (unspent) must be rejected.
+        // BIP34: reusing genesis coinbase (height 0) at height 1 must be rejected.
         let dup_cb = chain.blocks[0].transactions[0].clone();
-        let mut bip30_block = Block::new(1, tip.hash(), vec![dup_cb], bits, min_ts);
-        bip30_block.mine();
+        let mut bip34_block = Block::new(1, tip.hash(), vec![dup_cb], bits, min_ts);
+        bip34_block.mine().unwrap();
+        assert!(matches!(
+            chain.append_block(bip34_block),
+            Err(ChainError::InvalidCoinbase { height: 1, .. })
+        ));
+
+        // BIP30: a BIP34-valid height-1 coinbase whose outpoint already exists unspent must be rejected.
+        let cb_h1 = Transaction::new_coinbase(
+            &w.address,
+            block_subsidy(1, net.params().halving_interval),
+            1,
+            "bip30",
+            None,
+            net,
+        )
+        .unwrap();
+        chain.utxo_set.apply_transaction(&cb_h1, 0).unwrap();
+        let mut bip30_block = Block::new(1, tip.hash(), vec![cb_h1], bits, min_ts);
+        bip30_block.mine().unwrap();
         assert!(matches!(
             chain.append_block(bip30_block),
             Err(ChainError::Utxo(UtxoError::DuplicateOutPoint(_, 0)))

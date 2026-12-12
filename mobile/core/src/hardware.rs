@@ -11,7 +11,8 @@ pub(super) fn run(v:&Value)->Result<Value>{
     match string(v,"op")?{
         "ledgerCancel"=>{*session=None;Ok(Value::Null)}
         "ledgerStart"=>{
-            if session.is_some(){return Err("Another Ledger command is active".into());}
+            // Safely clear any stale session left behind by an aborted or timed-out BLE exchange.
+            *session=None;
             let(req,step)=match string(v,"command")?{
                 "fingerprint"=>(protocol::prepare_get_master_fingerprint(),Operation::Fingerprint),
                 "xpub"=>(protocol::prepare_get_extended_pubkey(&DerivationPath::from_str(string(v,"path")?).map_err(|e|e.to_string())?,true),Operation::Xpub),
@@ -68,4 +69,3 @@ pub(super) fn run(v:&Value)->Result<Value>{
         }
     }
 }
-

@@ -11,11 +11,28 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ScriptFormat {
-    Legacy,       // P2PKH (~148 vB in, 34 vB out)
-    NestedSegwit, // P2SH-P2WPKH (~91 vB in, 32 vB out)
+    Legacy,        // P2PKH (~148 vB in, 34 vB out)
+    NestedSegwit,  // P2SH-P2WPKH (~91 vB in, 32 vB out)
     #[default]
-    NativeSegwit, // P2WPKH (~68 vB in, 31 vB out)
-    Taproot,      // P2TR key-path (~58 vB in, 43 vB out)
+    NativeSegwit,  // P2WPKH (~68 vB in, 31 vB out)
+    Taproot,       // P2TR key-path (~58 vB in, 43 vB out)
+    P2wshMultisig, // P2WSH 2-of-3 multisig (~105 vB in, 43 vB out)
+}
+
+/// Accurate signed input virtual bytes for an `m`-of-`n` P2WSH multisig input.
+/// For 2-of-3 P2WSH this returns 105 vB.
+pub fn p2wsh_multisig_input_vbytes(m: usize, n: usize) -> u64 {
+    let witness_script_len = 3u64.saturating_add((n as u64).saturating_mul(34));
+    let ws_varint: u64 = if witness_script_len <= 0xFC { 1 } else { 3 };
+    let witness_bytes = 2u64
+        .saturating_add((m as u64).saturating_mul(73))
+        .saturating_add(ws_varint)
+        .saturating_add(witness_script_len);
+    // Non-witness input = 41 bytes = 164 weight units
+    164u64
+        .saturating_add(witness_bytes)
+        .saturating_add(3)
+        / 4
 }
 
 impl ScriptFormat {
@@ -26,6 +43,7 @@ impl ScriptFormat {
             Self::NestedSegwit => 91,
             Self::NativeSegwit => 68,
             Self::Taproot => 58,
+            Self::P2wshMultisig => p2wsh_multisig_input_vbytes(2, 3),
         }
     }
 
@@ -36,6 +54,7 @@ impl ScriptFormat {
             Self::NestedSegwit => 32,
             Self::NativeSegwit => 31,
             Self::Taproot => 43,
+            Self::P2wshMultisig => 43,
         }
     }
 
@@ -43,7 +62,7 @@ impl ScriptFormat {
     pub fn fixed_overhead_vbytes(self) -> u64 {
         match self {
             Self::Legacy => 10,
-            Self::NestedSegwit | Self::NativeSegwit | Self::Taproot => 11,
+            Self::NestedSegwit | Self::NativeSegwit | Self::Taproot | Self::P2wshMultisig => 11,
         }
     }
 }
@@ -371,13 +390,6 @@ fn select_coins_ordered(
     change_format: ScriptFormat,
     by_height: bool,
 ) -> Result<CoinSelectionResult, String> {
-    let mut ordered = candidates.to_vec();
-    if by_height {
-        ordered.sort_by_key(|c| c.height);
-    } else {
-        ordered.sort_by_key(|c| c.value);
-    }
-
     let fixed = input_format.fixed_overhead_vbytes();
     let per_in = input_format.input_vbytes();
     let per_out = change_format.output_vbytes();
@@ -394,6 +406,19 @@ fn select_coins_ordered(
     let per_out_fee = per_out
         .checked_mul(fee_per_vb)
         .ok_or_else(|| "fee calculation overflow".to_string())?;
+
+    // Exclude uneconomical/dust UTXOs whose value does not strictly exceed their own input fee,
+    // preventing DeepFirst, BnB fallback, and Merge from burning net value.
+    let mut ordered: Vec<CoinCandidate> = candidates
+        .iter()
+        .filter(|c| c.value > per_in_fee)
+        .cloned()
+        .collect();
+    if by_height {
+        ordered.sort_by_key(|c| c.height);
+    } else {
+        ordered.sort_by_key(|c| c.value);
+    }
 
     let mut total: u64 = 0;
     let mut selected = Vec::new();
@@ -526,5 +551,60 @@ mod tests {
         .unwrap();
         assert_eq!(with_memo.estimated_vbytes - small.estimated_vbytes, (43 + 92) - 31);
         assert_eq!(with_memo.fee - small.fee, ((43 + 92) - 31) * 10);
+    }
+
+    #[test]
+    fn filters_uneconomical_dust_utxos_across_all_strategies() {
+        // At 10 sat/vB, a NativeSegwit input (68 vB) costs 680 sat.
+        // The 500-sat and 680-sat UTXOs are uneconomical and must never be selected.
+        let candidates = vec![
+            CoinCandidate {
+                txid: [1u8; 32],
+                vout: 0,
+                value: 500,
+                height: 1,
+                script_format: ScriptFormat::NativeSegwit,
+            },
+            CoinCandidate {
+                txid: [2u8; 32],
+                vout: 0,
+                value: 680,
+                height: 2,
+                script_format: ScriptFormat::NativeSegwit,
+            },
+            CoinCandidate {
+                txid: [3u8; 32],
+                vout: 0,
+                value: 20_000,
+                height: 10,
+                script_format: ScriptFormat::NativeSegwit,
+            },
+        ];
+        for strat in [
+            PickingStrategy::CoinSelectBnb,
+            PickingStrategy::DeepFirst,
+            PickingStrategy::Merge,
+        ] {
+            let res = select_coins(
+                &candidates,
+                10_000,
+                10,
+                1,
+                ScriptFormat::NativeSegwit,
+                ScriptFormat::NativeSegwit,
+                strat,
+            )
+            .unwrap();
+            assert_eq!(res.selected.len(), 1, "strategy {strat:?} should skip dust");
+            assert_eq!(res.selected[0].value, 20_000);
+        }
+    }
+
+    #[test]
+    fn p2wsh_multisig_vbytes_estimates_are_accurate() {
+        assert_eq!(p2wsh_multisig_input_vbytes(2, 3), 105);
+        assert_eq!(ScriptFormat::P2wshMultisig.input_vbytes(), 105);
+        assert_eq!(ScriptFormat::P2wshMultisig.output_vbytes(), 43);
+        assert_eq!(ScriptFormat::P2wshMultisig.fixed_overhead_vbytes(), 11);
     }
 }

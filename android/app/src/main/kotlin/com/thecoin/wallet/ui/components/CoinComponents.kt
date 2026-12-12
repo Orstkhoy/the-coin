@@ -309,7 +309,7 @@ fun VaultPassphraseDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    if (isEncryptMode) "Protect your local keys with AES-256-GCM + PBKDF2 (100,000 rounds)."
+                    if (isEncryptMode) "Protect your local keys with AES-256-GCM + PBKDF2 (600,000 rounds)."
                     else "Enter your vault passphrase to unlock your addresses, balances, and signing keys.",
                     style = MaterialTheme.typography.bodySmall,
                     color = p.soft,
@@ -364,13 +364,15 @@ fun VaultPassphraseDialog(
 
 @Composable
 fun ImportRestoreDialog(
-    onRestoreSeed: (mnemonic: String, onError: (String) -> Unit) -> Unit,
+    onRestoreSeed: (mnemonic: String, bip39Passphrase: String, onError: (String) -> Unit) -> Unit,
     onImportKey: (hexKey: String, label: String, typePref: String, onError: (String) -> Unit) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val p = LocalCoinPalette.current
     var modeSeed by remember { mutableStateOf(true) }
     var mnemonic by remember { mutableStateOf("") }
+    var bip39Passphrase by remember { mutableStateOf("") }
+    var showPass by remember { mutableStateOf(false) }
     var privHex by remember { mutableStateOf("") }
     var label by remember { mutableStateOf("") }
     var typePref by remember { mutableStateOf("AUTO") }
@@ -425,6 +427,18 @@ fun ImportRestoreDialog(
                         minLines = 3,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    OutlinedTextField(
+                        value = bip39Passphrase,
+                        onValueChange = { bip39Passphrase = it; errorMsg = null },
+                        label = { Text("BIP-39 Passphrase (optional)") },
+                        placeholder = { Text("Leave blank if none was used") },
+                        singleLine = true,
+                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    TextButton(onClick = { showPass = !showPass }) {
+                        Text(if (showPass) "Hide Passphrase" else "Show Passphrase", color = p.sky, fontSize = 12.sp)
+                    }
                     Text(
                         "Automatically scans BIP84 SegWit & BIP44 Legacy addresses on Mainnet.",
                         style = MaterialTheme.typography.bodySmall,
@@ -462,7 +476,7 @@ fun ImportRestoreDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (modeSeed) onRestoreSeed(mnemonic) { errorMsg = it }
+                    if (modeSeed) onRestoreSeed(mnemonic, bip39Passphrase) { errorMsg = it }
                     else onImportKey(privHex, label, typePref) { errorMsg = it }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),

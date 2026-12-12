@@ -45,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -119,6 +120,13 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
     var showImportDialog by remember { mutableStateOf(false) }
     var vaultDialogMode by remember { mutableStateOf<String?>(null) } // "encrypt" or "unlock"
 
+    DisposableEffect(Unit) {
+        onDispose {
+            pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingClearRunnable = null
+        }
+    }
+
     val tabs = remember {
         listOf(
             NavTab("Mine", Icons.Rounded.Memory),
@@ -141,11 +149,15 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
         if (sensitive) {
             pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
             val clearRunnable = Runnable {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    cm.clearPrimaryClip()
-                } else {
-                    cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                val currentText = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+                if (currentText == text) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        cm.clearPrimaryClip()
+                    } else {
+                        cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                    }
                 }
+                pendingClearRunnable = null
             }
             pendingClearRunnable = clearRunnable
             mainHandler.postDelayed(clearRunnable, 45_000L)
@@ -171,8 +183,13 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
 
         if (showImportDialog) {
             ImportRestoreDialog(
-                onRestoreSeed = { mnemonic, onErr ->
-                    vm.restoreFromSeed(mnemonic, onError = onErr, onSuccess = { showImportDialog = false })
+                onRestoreSeed = { mnemonic, passphrase, onErr ->
+                    vm.restoreFromSeed(
+                        mnemonic = mnemonic,
+                        onError = onErr,
+                        onSuccess = { showImportDialog = false },
+                        bip39Passphrase = passphrase,
+                    )
                 },
                 onImportKey = { hex, lbl, pref, onErr ->
                     vm.importPrivateKey(hex, lbl, pref, onError = onErr, onSuccess = { showImportDialog = false })

@@ -1,7 +1,7 @@
 //! Bitcoin Core-compatible HTTP JSON-RPC server (`std::net::TcpListener`, zero external HTTP deps).
 //!
 //! Supported methods:
-//! - `getblockchaininfo`, `getblockcount`, `getbestblockhash`, `getblock`, `getblocktemplate`
+//! - `getblockchaininfo`, `getblockcount`, `getbestblockhash`, `getblock`, `getblocktemplate`, `submitblock`
 //! - `getmempoolinfo`, `getrawmempool`
 //! - `getbalance`, `getnewaddress`, `sendtoaddress`, `generatetoaddress`
 //! - `getmerkleproof`, `validateaddress`
@@ -24,6 +24,8 @@ const MAX_CONCURRENT_RPC: usize = 32;
 const MAX_RPC_REQ_PER_MIN: u32 = 120;
 const RPC_READ_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_GENERATE_BLOCKS: u64 = 100;
+const MAX_SCANTXOUTSET_TARGETS: usize = 1_000;
+const MAX_SUBMITBLOCK_TXS: u64 = 50_000;
 
 struct RpcConnGuard(Arc<AtomicUsize>);
 impl Drop for RpcConnGuard {
@@ -149,22 +151,18 @@ fn send_rpc_http_error(stream: &mut TcpStream, status: &str, extra_headers: &str
     })
     .to_string();
     let resp = format!(
-        "HTTP/1.1 {status}
-{extra_headers}Content-Type: application/json
-Content-Length: {}
-Connection: close
-
-{body}",
+        "HTTP/1.1 {status}\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
 
-use crate::block::{current_unix_timestamp, MAX_BLOCK_SIGOPS_COST};
+use crate::block::{current_unix_timestamp, Block, BlockHeader, MAX_BLOCK_SIGOPS_COST};
 use crate::blockchain::Blockchain;
 use crate::constants::{block_subsidy, format_coins, parse_coins, MAX_BLOCK_WEIGHT, UNITS_PER_COIN};
-use crate::crypto::{decode_address, hash_to_hex, AddressType, DecodedAddress};
+use crate::crypto::{decode_address, hash_to_hex, sha256d, AddressType, DecodedAddress};
+use crate::merkle::compute_merkle_root;
 use crate::difficulty::{bits_to_target, difficulty_ratio};
 use crate::ledger::networks::{
     address_from_bitcoin_script, bitcoin_script_from_address, currency_spec_json,
@@ -211,6 +209,8 @@ pub fn run_rpc_server(
     let active = Arc::new(AtomicUsize::new(0));
     let rate_map: Arc<Mutex<HashMap<String, (Instant, u32)>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let chain_lock = Arc::new(Mutex::new(()));
+    let wallet_lock = Arc::new(Mutex::new(()));
     let storage = Arc::new(storage);
     let passphrase = Arc::new(passphrase);
 
@@ -231,6 +231,8 @@ pub fn run_rpc_server(
         let auth = Arc::clone(&expected_auth);
         let bh = Arc::clone(&bind_host);
         let rm = Arc::clone(&rate_map);
+        let cl = Arc::clone(&chain_lock);
+        let wl = Arc::clone(&wallet_lock);
         thread::spawn(move || {
             let _guard = guard;
             handle_http_connection(
@@ -240,6 +242,8 @@ pub fn run_rpc_server(
                 &auth,
                 &bh,
                 &rm,
+                &cl,
+                &wl,
                 MAX_RPC_REQ_PER_MIN,
             );
         });
@@ -247,6 +251,7 @@ pub fn run_rpc_server(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_http_connection(
     stream: &mut TcpStream,
     storage: &Storage,
@@ -254,11 +259,36 @@ fn handle_http_connection(
     expected_auth: &str,
     bind_host: &str,
     rate_map: &Mutex<HashMap<String, (Instant, u32)>>,
+    chain_lock: &Mutex<()>,
+    wallet_lock: &Mutex<()>,
     max_req_per_min: u32,
 ) {
     let deadline = Instant::now() + RPC_READ_DEADLINE;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let peer_ip = stream
+        .peer_addr()
+        .ok()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    {
+        let mut guard = rate_map.lock().unwrap_or_else(|e| e.into_inner());
+        if !allow_rpc_ip(&mut guard, &peer_ip, max_req_per_min) {
+            send_rpc_http_error(
+                stream,
+                "429 Too Many Requests",
+                "",
+                -32000,
+                "RPC rate limit exceeded",
+            );
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut drain = [0u8; 4096];
+            let _ = stream.read(&mut drain);
+            return;
+        }
+    }
 
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -297,25 +327,6 @@ fn handle_http_connection(
             }
         }
     };
-
-    let peer_ip = stream
-        .peer_addr()
-        .ok()
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|| "unknown".into());
-    {
-        let mut guard = rate_map.lock().unwrap();
-        if !allow_rpc_ip(&mut guard, &peer_ip, max_req_per_min) {
-            send_rpc_http_error(
-                stream,
-                "429 Too Many Requests",
-                "",
-                -32000,
-                "RPC rate limit exceeded",
-            );
-            return;
-        }
-    }
 
     let headers_str = String::from_utf8_lossy(&raw[..header_end]);
     let mut lines = headers_str.lines();
@@ -495,7 +506,7 @@ fn handle_http_connection(
     let response = match serde_json::from_str::<RpcRequest>(&body) {
         Ok(rpc_req) => {
             let id = rpc_req.id.clone();
-            match dispatch_rpc(&rpc_req.method, &rpc_req.params, storage, passphrase) {
+            match dispatch_rpc_with_locks(&rpc_req.method, &rpc_req.params, storage, passphrase, Some(chain_lock), Some(wallet_lock)) {
                 Ok(result) => RpcResponse {
                     result,
                     error: None,
@@ -532,6 +543,17 @@ pub fn dispatch_rpc(
     storage: &Storage,
     passphrase: Option<&str>,
 ) -> Result<Value, String> {
+    dispatch_rpc_with_locks(method, params, storage, passphrase, None, None)
+}
+
+fn dispatch_rpc_with_locks(
+    method: &str,
+    params: &[Value],
+    storage: &Storage,
+    passphrase: Option<&str>,
+    chain_lock: Option<&Mutex<()>>,
+    wallet_lock: Option<&Mutex<()>>,
+) -> Result<Value, String> {
     match method {
         "getblockchaininfo" => {
             let chain = storage.load_chain().map_err(|e| e.to_string())?;
@@ -563,9 +585,12 @@ pub fn dispatch_rpc(
                 .first()
                 .ok_or("missing block hash or height parameter")?;
             let block = if let Some(h) = key.as_u64() {
-                chain.blocks.get(h as usize)
+                usize::try_from(h).ok().and_then(|idx| chain.blocks.get(idx))
             } else if let Some(hash_str) = key.as_str() {
-                chain.blocks.iter().find(|b| b.hash_hex() == hash_str)
+                hex::decode(hash_str)
+                    .ok()
+                    .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
+                    .and_then(|hash| chain.block_by_hash(&hash))
             } else {
                 None
             }
@@ -602,6 +627,18 @@ pub fn dispatch_rpc(
             let subsidy = block_subsidy(next_height, chain.network.params().halving_interval);
             let coinbasevalue = subsidy.saturating_add(total_selected_fees);
 
+            let mut wtxids = Vec::with_capacity(selected_txs.len() + 1);
+            wtxids.push([0u8; 32]); // coinbase wtxid per BIP141
+            for tx in &selected_txs {
+                wtxids.push(tx.wtxid());
+            }
+            let witness_root = compute_merkle_root(&wtxids);
+            let mut combined = [0u8; 64];
+            combined[..32].copy_from_slice(&witness_root);
+            let witness_commitment = sha256d(&combined);
+            let default_witness_commitment =
+                format!("6a24aa21a9ed{}", hex::encode(witness_commitment));
+
             let transactions: Vec<Value> = selected_txs
                 .iter()
                 .map(|tx| {
@@ -615,7 +652,9 @@ pub fn dispatch_rpc(
                     json!({
                         "data": tx.to_bitcoin_hex(),
                         "txid": tx.txid_hex(),
+                        "hash": hash_to_hex(&tx.wtxid()),
                         "fee": fee,
+                        "sigops": tx_sigops_cost(tx),
                         "weight": tx.weight(),
                     })
                 })
@@ -623,6 +662,7 @@ pub fn dispatch_rpc(
 
             Ok(json!({
                 "version": 0x2000_0000u32,
+                "rules": ["segwit"],
                 "previousblockhash": tip.hash_hex(),
                 "height": next_height,
                 "bits": format!("{:08x}", next_bits),
@@ -630,6 +670,7 @@ pub fn dispatch_rpc(
                 "curtime": curtime,
                 "mintime": mintime,
                 "coinbasevalue": coinbasevalue,
+                "default_witness_commitment": default_witness_commitment,
                 "weightlimit": MAX_BLOCK_WEIGHT,
                 "sigoplimit": MAX_BLOCK_SIGOPS_COST,
                 "transactions": transactions,
@@ -637,6 +678,22 @@ pub fn dispatch_rpc(
                 "emission_ceiling_units": emission.ceiling_24h_units,
                 "throttle_active": emission.throttled,
             }))
+        }
+        "submitblock" => {
+            let _chain_guard = chain_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let hex_data = params
+                .first()
+                .and_then(|v| v.as_str())
+                .ok_or("missing hex-encoded block parameter")?;
+            let block = decode_submitted_block(hex_data, chain.height() + 1)?;
+            match chain.append_block(block) {
+                Ok(()) => {
+                    storage.save_chain(&chain).map_err(|e| e.to_string())?;
+                    Ok(Value::Null)
+                }
+                Err(e) => Ok(json!(e.to_string())),
+            }
         }
         "getmempoolinfo" => {
             let chain = storage.load_chain().map_err(|e| e.to_string())?;
@@ -682,6 +739,7 @@ pub fn dispatch_rpc(
             }))
         }
         "getnewaddress" => {
+            let _wallet_guard = wallet_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
             let chain = storage.load_chain().map_err(|e| e.to_string())?;
             let mut wallets = storage.load_wallets(passphrase).map_err(|e| e.to_string())?;
             let label = params.first().and_then(|v| v.as_str()).map(String::from);
@@ -700,6 +758,8 @@ pub fn dispatch_rpc(
             }))
         }
         "sendtoaddress" => {
+            let _chain_guard = chain_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            let _wallet_guard = wallet_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
             let mut chain = storage.load_chain().map_err(|e| e.to_string())?;
             let wallets = storage.load_wallets(passphrase).map_err(|e| e.to_string())?;
             let from = params
@@ -741,6 +801,8 @@ pub fn dispatch_rpc(
             Ok(json!({ "txid": tx.txid_hex(), "vsize": tx.vsize() }))
         }
         "generatetoaddress" => {
+            let _chain_guard = chain_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            let _wallet_guard = wallet_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
             let mut chain = storage.load_chain().map_err(|e| e.to_string())?;
             let wallets = storage.load_wallets(passphrase).map_err(|e| e.to_string())?;
             let nblocks = params
@@ -806,7 +868,7 @@ pub fn dispatch_rpc(
             let spec = currency_spec_json(chain.network);
             Ok(json!({
                 "version": crate::constants::PROTOCOL_VERSION,
-                "subversion": "/TheCoin:0.5.1(LedgerHQ-PSBT)/",
+                "subversion": format!("/TheCoin:{}(LedgerHQ-PSBT)/", env!("CARGO_PKG_VERSION")),
                 "protocolversion": crate::constants::PROTOCOL_VERSION,
                 "chain": format!("{:?}", chain.network).to_lowercase(),
                 "currency_spec": spec,
@@ -886,6 +948,7 @@ pub fn dispatch_rpc(
             Ok(tx_to_rpc_json(&tx, chain.network, None, 0, raw_hex.to_string()))
         }
         "sendrawtransaction" => {
+            let _chain_guard = chain_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
             let mut chain = storage.load_chain().map_err(|e| e.to_string())?;
             let raw_hex = params
                 .first()
@@ -948,6 +1011,11 @@ pub fn dispatch_rpc(
                 .or_else(|| params.first())
                 .and_then(|v| v.as_array())
                 .ok_or("params: [\"start\", [address_or_descriptor...]]")?;
+            if targets_val.len() > MAX_SCANTXOUTSET_TARGETS {
+                return Err(format!(
+                    "scantxoutset target count cannot exceed {MAX_SCANTXOUTSET_TARGETS}"
+                ));
+            }
             let mut scripts = Vec::new();
             for t in targets_val {
                 if let Some(s) = t.as_str() {
@@ -1020,15 +1088,30 @@ pub fn dispatch_rpc(
                 .and_then(|v| v.as_str())
                 .ok_or("missing descriptor parameter")?;
             let (start, end) = match params.get(1) {
-                Some(Value::Array(arr)) if arr.len() == 2 => (
-                    arr[0].as_u64().unwrap_or(0) as u32,
-                    arr[1].as_u64().unwrap_or(0) as u32,
-                ),
+                Some(Value::Array(arr)) if arr.len() == 2 => {
+                    let s = arr[0]
+                        .as_u64()
+                        .ok_or("deriveaddresses start index must be a non-negative integer")?;
+                    let e = arr[1]
+                        .as_u64()
+                        .ok_or("deriveaddresses end index must be a non-negative integer")?;
+                    (
+                        u32::try_from(s)
+                            .map_err(|_| "deriveaddresses start index exceeds u32::MAX")?,
+                        u32::try_from(e)
+                            .map_err(|_| "deriveaddresses end index exceeds u32::MAX")?,
+                    )
+                }
                 Some(Value::Number(n)) => {
-                    let idx = n.as_u64().unwrap_or(0) as u32;
+                    let raw = n
+                        .as_u64()
+                        .ok_or("deriveaddresses index must be a non-negative integer")?;
+                    let idx = u32::try_from(raw)
+                        .map_err(|_| "deriveaddresses index exceeds u32::MAX")?;
                     (idx, idx)
                 }
-                _ => (0, 0),
+                None | Some(Value::Null) => (0, 0),
+                _ => return Err("deriveaddresses range must be an integer or [start, end]".into()),
             };
             if end < start || end - start > 500 {
                 return Err("deriveaddresses range must be <= 500 addresses".into());
@@ -1058,7 +1141,15 @@ pub fn dispatch_rpc(
                 .get(1)
                 .and_then(|v| v.as_object())
                 .ok_or("missing outputs object { address: amount_coin_or_str }")?;
-            let locktime = params.get(2).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let locktime = match params.get(2) {
+                Some(v) if !v.is_null() => {
+                    let raw = v
+                        .as_u64()
+                        .ok_or("locktime must be a non-negative integer")?;
+                    u32::try_from(raw).map_err(|_| "locktime exceeds u32::MAX")?
+                }
+                _ => 0,
+            };
 
             let mut tx_ins = Vec::new();
             let mut witness_utxos = Vec::new();
@@ -1067,14 +1158,21 @@ pub fn dispatch_rpc(
                     .get("txid")
                     .and_then(|v| v.as_str())
                     .ok_or("input missing txid")?;
-                let vout = item
+                let vout_raw = item
                     .get("vout")
                     .and_then(|v| v.as_u64())
-                    .ok_or("input missing vout")? as u32;
-                let seq = item
-                    .get("sequence")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0xffff_fffd) as u32;
+                    .ok_or("input missing vout")?;
+                let vout =
+                    u32::try_from(vout_raw).map_err(|_| "input vout exceeds u32::MAX")?;
+                let seq = match item.get("sequence") {
+                    Some(v) if !v.is_null() => {
+                        let raw = v
+                            .as_u64()
+                            .ok_or("input sequence must be a non-negative integer")?;
+                        u32::try_from(raw).map_err(|_| "input sequence exceeds u32::MAX")?
+                    }
+                    _ => 0xffff_fffd,
+                };
                 let raw_txid: [u8; 32] = hex::decode(txid_hex)
                     .map_err(|e| e.to_string())?
                     .try_into()
@@ -1204,6 +1302,63 @@ pub fn dispatch_rpc(
     }
 }
 
+fn tx_sigops_cost(tx: &Transaction) -> usize {
+    Block {
+        height: 0,
+        header: BlockHeader {
+            version: 0,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [0u8; 32],
+            timestamp: 0,
+            bits: 0,
+            nonce: 0,
+        },
+        transactions: vec![tx.clone()],
+    }
+    .sigops_cost()
+}
+
+fn decode_submitted_block(hex_data: &str, default_height: u64) -> Result<Block, String> {
+    use bitcoin::consensus::{encode::VarInt, Decodable};
+
+    let raw = hex::decode(hex_data.trim()).map_err(|e| format!("invalid block hex: {e}"))?;
+    if let Ok(block) = serde_json::from_slice::<Block>(&raw) {
+        return Ok(block);
+    }
+    // Fallback: 88-byte BlockHeader + Bitcoin CompactSize tx count + consensus-encoded Bitcoin txs
+    if raw.len() < 89 {
+        return Err(
+            "invalid block encoding: expected hex-encoded Block JSON or serialized block".into(),
+        );
+    }
+    let header_bytes: [u8; 88] = raw[..88]
+        .try_into()
+        .map_err(|_| "invalid block header length".to_string())?;
+    let header = BlockHeader::from_bytes(&header_bytes);
+    let mut slice: &[u8] = &raw[88..];
+    let tx_count = VarInt::consensus_decode(&mut slice)
+        .map_err(|e| format!("invalid block tx count: {e}"))?;
+    if tx_count.0 == 0 || tx_count.0 > MAX_SUBMITBLOCK_TXS {
+        return Err(format!("invalid block tx count: {}", tx_count.0));
+    }
+    let mut transactions = Vec::with_capacity(tx_count.0 as usize);
+    for _ in 0..tx_count.0 {
+        let btc_tx = bitcoin::Transaction::consensus_decode(&mut slice)
+            .map_err(|e| format!("invalid block transaction: {e}"))?;
+        let tx = Transaction::from_bitcoin_tx(&btc_tx)
+            .map_err(|e| format!("unsupported block transaction: {e}"))?;
+        transactions.push(tx);
+    }
+    if !slice.is_empty() {
+        return Err("trailing bytes after block transactions".into());
+    }
+    Ok(Block {
+        height: default_height,
+        header,
+        transactions,
+    })
+}
+
 fn tx_to_rpc_json(
     tx: &Transaction,
     network: crate::constants::Network,
@@ -1320,8 +1475,20 @@ mod tests {
         let bh = bind_host.to_string();
         let server = thread::spawn(move || {
             let rm = Mutex::new(HashMap::new());
+            let cl = Mutex::new(());
+            let wl = Mutex::new(());
             let (mut stream, _) = listener.accept().unwrap();
-            handle_http_connection(&mut stream, &storage, None, &auth, &bh, &rm, max_per_min);
+            handle_http_connection(
+                &mut stream,
+                &storage,
+                None,
+                &auth,
+                &bh,
+                &rm,
+                &cl,
+                &wl,
+                max_per_min,
+            );
         });
         let mut client = TcpStream::connect(addr).unwrap();
         client.write_all(raw_req.as_bytes()).unwrap();
@@ -1476,9 +1643,21 @@ mod tests {
         let auth_clone = auth.clone();
         let server = thread::spawn(move || {
             let rm = Mutex::new(HashMap::new());
+            let cl = Mutex::new(());
+            let wl = Mutex::new(());
             for _ in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
-                handle_http_connection(&mut stream, &storage, None, &auth_clone, "127.0.0.1:8332", &rm, 1);
+                handle_http_connection(
+                    &mut stream,
+                    &storage,
+                    None,
+                    &auth_clone,
+                    "127.0.0.1:8332",
+                    &rm,
+                    &cl,
+                    &wl,
+                    1,
+                );
             }
         });
 
@@ -1523,7 +1702,7 @@ mod tests {
         let w = Wallet::generate(None, AddressType::Segwit, Network::Regtest);
         let err = dispatch_rpc(
             "createpsbt",
-            &[json!([]), json!({ w.address: -0.5 })],
+            &[json!([]), json!({ w.address.clone(): -0.5 })],
             &storage,
             None,
         )
@@ -1571,11 +1750,82 @@ mod tests {
         );
         assert_eq!(tpl["throttle_active"], json!(emission.throttled));
 
+        assert_eq!(tpl["rules"], json!(["segwit"]));
+
+        let expected_wroot = compute_merkle_root(&[[0u8; 32], tx.wtxid()]);
+        let mut combined = [0u8; 64];
+        combined[..32].copy_from_slice(&expected_wroot);
+        let expected_commitment = format!("6a24aa21a9ed{}", hex::encode(sha256d(&combined)));
+        assert_eq!(tpl["default_witness_commitment"], json!(expected_commitment));
+
         let txs = tpl["transactions"].as_array().unwrap();
         assert_eq!(txs.len(), 1);
         assert_eq!(txs[0]["txid"], json!(tx.txid_hex()));
+        assert_eq!(txs[0]["hash"], json!(hash_to_hex(&tx.wtxid())));
         assert_eq!(txs[0]["data"], json!(tx.to_bitcoin_hex()));
         assert_eq!(txs[0]["fee"], json!(fee_units));
+        assert_eq!(txs[0]["sigops"], json!(tx_sigops_cost(&tx)));
         assert_eq!(txs[0]["weight"], json!(tx.weight()));
+    }
+
+    #[test]
+    fn rpc_error_response_uses_crlf_framing() {
+        let auth = expected_basic_auth_header("__cookie__:crlftest");
+        let body = r#"{"method":"getblockcount","params":[]}"#;
+        let resp = send_raw_rpc(
+            temp_rpc_storage("crlf"),
+            &auth,
+            "127.0.0.1:8332",
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1:8332\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            120,
+        );
+        let (headers, resp_body) = resp
+            .split_once("\r\n\r\n")
+            .expect("HTTP error response must use CRLF header/body separator");
+        assert!(headers.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(
+            !headers.replace("\r\n", "").contains('\n'),
+            "HTTP error response headers must not contain bare LF"
+        );
+        assert!(resp_body.contains("Unauthorized"));
+    }
+
+    #[test]
+    fn submitblock_accepts_valid_block_and_rejects_invalid_block() {
+        let storage = temp_rpc_storage("submitblock");
+        let miner = Wallet::generate(Some("miner".into()), AddressType::Segwit, Network::Regtest);
+
+        let mut candidate_chain = storage.load_chain().unwrap();
+        let (valid_block, _) = candidate_chain.mine_block(&miner.address).unwrap();
+        let valid_hex = hex::encode(serde_json::to_vec(&valid_block).unwrap());
+
+        let res = dispatch_rpc("submitblock", &[json!(valid_hex)], &storage, None).unwrap();
+        assert_eq!(res, Value::Null);
+        assert_eq!(
+            dispatch_rpc("getblockcount", &[], &storage, None).unwrap(),
+            json!(1)
+        );
+        assert_eq!(
+            dispatch_rpc("getbestblockhash", &[], &storage, None).unwrap(),
+            json!(valid_block.hash_hex())
+        );
+
+        // Submitting a block with an invalid prev_block_hash must return a rejection string.
+        let mut bad_block = valid_block;
+        bad_block.height = 2;
+        bad_block.header.prev_block_hash = [0xffu8; 32];
+        let bad_hex = hex::encode(serde_json::to_vec(&bad_block).unwrap());
+        let reject = dispatch_rpc("submitblock", &[json!(bad_hex)], &storage, None).unwrap();
+        assert!(
+            reject.as_str().is_some_and(|s| !s.is_empty()),
+            "expected rejection reason string, got {reject:?}"
+        );
+        assert_eq!(
+            dispatch_rpc("getblockcount", &[], &storage, None).unwrap(),
+            json!(1)
+        );
     }
 }

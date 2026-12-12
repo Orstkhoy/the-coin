@@ -373,7 +373,7 @@
             <div style="font-size:12px;color:var(--text-secondary);">Enter your ChaCha20-Poly1305 passphrase to unlock signing and account derivation.</div>
           </div>
           <form style="display:flex;gap:8px;align-items:center;" onsubmit="event.preventDefault(); unlockVault();">
-            <input type="password" id="unlock-pass" placeholder="Vault passphrase" autocomplete="current-password" style="width:210px;" required />
+            <input type="password" id="unlock-pass" placeholder="Vault passphrase" autocomplete="off" spellcheck="false" style="width:210px;" required />
             <button type="submit" class="btn btn-primary btn-sm">Unlock</button>
           </form>
         </div>
@@ -422,7 +422,7 @@
                 </div>
                 <div class="form-row">
                   <label>Restore Existing Mnemonic (optional)</label>
-                  <input id="ov-mnemonic" placeholder="Leave blank to generate fresh..." />
+                  <input id="ov-mnemonic" placeholder="Leave blank to generate fresh..." autocomplete="off" spellcheck="false" />
                 </div>
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -430,6 +430,11 @@
                 <button class="btn" onclick="syncStandalone()">Sync All Accounts</button>
               </div>
               <div class="code-out" id="ov-mnemonic-out" hidden></div>
+              <div id="ov-mnemonic-actions" hidden style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <button type="button" class="btn btn-sm" onclick="copyDisplayedMnemonic()">Copy Mnemonic (45s auto-clear)</button>
+                <button type="button" class="btn btn-sm btn-danger" onclick="clearMnemonicDisplay()">Hide &amp; Clear</button>
+                <span style="font-size:11.5px;color:var(--text-tertiary);">Auto-hides after 60s</span>
+              </div>
             </div>
 
             <div class="card">
@@ -442,7 +447,7 @@
               </div>
               <div class="form-row">
                 <label>New Passphrase (min 8 characters)</label>
-                <input type="password" id="enc-pass" placeholder="Enter strong passphrase..." />
+                <input type="password" id="enc-pass" placeholder="Enter strong passphrase..." autocomplete="off" spellcheck="false" />
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
                 <button class="btn" onclick="encryptVault()">Encrypt Vault at Rest</button>
@@ -736,7 +741,7 @@
               <div class="form-row" style="margin-top:6px;">
                 <label>Import Private Key (64-char hex)</label>
                 <div style="display:flex;gap:8px;">
-                  <input id="lw-import-hex" class="mono" placeholder="Hex private key..." />
+                  <input id="lw-import-hex" class="mono" placeholder="Hex private key..." autocomplete="off" spellcheck="false" />
                   <button class="btn btn-sm" onclick="importLocalKey()">Import</button>
                 </div>
               </div>
@@ -866,8 +871,48 @@
       return hps + ' H/s';
     }
 
-    function copyText(text) {
-      navigator.clipboard?.writeText(text).then(() => toast('Copied to clipboard', 'ok'));
+    let secretClipboardTimer = null;
+    let mnemonicHideTimer = null;
+    let lastDisplayedMnemonic = '';
+
+    function copyText(text, isSecret = false) {
+      if (!navigator.clipboard) return;
+      navigator.clipboard.writeText(text).then(() => {
+        if (isSecret) {
+          toast('Copied secret — clipboard will auto-clear in 45s', 'ok');
+          if (secretClipboardTimer) clearTimeout(secretClipboardTimer);
+          secretClipboardTimer = setTimeout(() => {
+            secretClipboardTimer = null;
+            navigator.clipboard?.writeText('').then(() => toast('Clipboard cleared')).catch(() => {});
+          }, 45000);
+        } else {
+          toast('Copied to clipboard', 'ok');
+        }
+      });
+    }
+
+    function copySecret(text) {
+      copyText(text, true);
+    }
+
+    function copyDisplayedMnemonic() {
+      if (!lastDisplayedMnemonic) return;
+      copySecret(lastDisplayedMnemonic);
+    }
+
+    function clearMnemonicDisplay() {
+      if (mnemonicHideTimer) {
+        clearTimeout(mnemonicHideTimer);
+        mnemonicHideTimer = null;
+      }
+      lastDisplayedMnemonic = '';
+      const out = document.getElementById('ov-mnemonic-out');
+      const actions = document.getElementById('ov-mnemonic-actions');
+      if (out) {
+        out.textContent = '';
+        out.hidden = true;
+      }
+      if (actions) actions.hidden = true;
     }
 
     async function refresh() {
@@ -1015,11 +1060,18 @@
     async function initStandaloneVault() {
       try {
         const words = Number(document.getElementById('ov-words').value);
-        const m = document.getElementById('ov-mnemonic').value.trim();
+        const mInput = document.getElementById('ov-mnemonic');
+        const m = mInput.value.trim();
         const res = await api('/api/standalone/init', 'POST', { words, mnemonic: m || null });
+        mInput.value = '';
         const out = document.getElementById('ov-mnemonic-out');
+        const actions = document.getElementById('ov-mnemonic-actions');
+        lastDisplayedMnemonic = res.mnemonic || '';
         out.hidden = false;
-        out.textContent = 'Master Fingerprint: ' + (res.fingerprint || '-') + '\nBIP-39 Mnemonic (BACK UP OFFLINE):\n' + (res.mnemonic || '');
+        out.textContent = 'Master Fingerprint: ' + (res.fingerprint || '-') + '\nBIP-39 Mnemonic (BACK UP OFFLINE):\n' + lastDisplayedMnemonic;
+        if (actions) actions.hidden = !lastDisplayedMnemonic;
+        if (mnemonicHideTimer) clearTimeout(mnemonicHideTimer);
+        mnemonicHideTimer = setTimeout(clearMnemonicDisplay, 60000);
         toast('Standalone BIP-39 vault ready', 'ok');
         refresh();
       } catch (e) { toast(e.message, 'err'); }
@@ -1144,6 +1196,7 @@
     async function lockVault() {
       try {
         await api('/api/wallets/lock', 'POST', {});
+        clearMnemonicDisplay();
         toast('Vault locked', 'ok');
         refresh();
       } catch (e) { toast(e.message, 'err'); }
@@ -1228,6 +1281,8 @@
     }
 
     document.addEventListener('click', (e) => {
+      const secretBtn = e.target.closest('[data-copy-secret]');
+      if (secretBtn) return copySecret(secretBtn.getAttribute('data-copy-secret'));
       const btn = e.target.closest('[data-copy]');
       if (btn) copyText(btn.getAttribute('data-copy'));
     });

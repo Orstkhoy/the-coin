@@ -44,7 +44,7 @@ use the_coin::ledger::psbt_signer::{
 };
 use the_coin::ledger::psbt_v2::PsbtV2;
 use the_coin::merkle::compute_witness_commitment;
-use the_coin::network::{broadcast_block, broadcast_tx, sync_from_peer, sync_mempool_from_peer};
+use the_coin::network::{broadcast_block, broadcast_tx, fetch_peer_tip, sync_from_peer, sync_mempool_from_peer};
 use the_coin::script::Script;
 use the_coin::standalone_wallet::{
     combine_and_finalize_psbts, create_batch_psbt_for_account, create_batch_psbt_for_account_mut,
@@ -55,10 +55,46 @@ use the_coin::standalone_wallet::{
 };
 use the_coin::storage::Storage;
 use the_coin::transaction::Transaction;
+use the_coin::wallet::WalletStore;
 
 const APP_HTML: &str = include_str!("studio.html");
 const DEFAULT_EXPLORER_URL: &str = "https://the-coin-mainnet-production.up.railway.app";
 const MAX_CONCURRENT_HTTP: usize = 32;
+
+fn env_wallet_passphrase() -> Option<String> {
+    std::env::var("THE_COIN_WALLET_PASSPHRASE")
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+fn is_loopback_host(host_header: &str) -> bool {
+    let trimmed = host_header.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((h, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        h
+    } else if let Some((h, port_str)) = trimmed.rsplit_once(':') {
+        if h.contains(':') || port_str.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        trimmed
+    };
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "::1"
+}
 
 #[derive(Parser)]
 #[command(
@@ -103,7 +139,7 @@ struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     offline: bool,
 
-    /// Passphrase for unlocking/saving encrypted wallet vault.
+    /// Passphrase for unlocking/saving encrypted wallet vault (or set THE_COIN_WALLET_PASSPHRASE).
     #[arg(long, global = true)]
     wallet_passphrase: Option<String>,
 
@@ -135,8 +171,9 @@ enum WalletCliCommand {
     },
     /// Encrypt `wallet_vault.json` at rest using ChaCha20-Poly1305 + PBKDF2.
     Encrypt {
+        /// New passphrase (or set THE_COIN_WALLET_PASSPHRASE).
         #[arg(long)]
-        passphrase: String,
+        passphrase: Option<String>,
     },
     /// Manage standalone vault security settings.
     Vault {
@@ -193,7 +230,7 @@ enum WalletCliCommand {
         #[arg(long)]
         amount: Option<String>,
         /// Sweep all spendable non-frozen UTXOs minus exact fee into `--to`.
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "amount")]
         all: bool,
         /// Build and print PSBT/fee preview without signing, broadcasting, or mutating vault.
         #[arg(long, default_value_t = false)]
@@ -269,8 +306,9 @@ enum WalletCliCommand {
 enum VaultCommand {
     /// Re-encrypt `wallet_vault.json` with a new passphrase.
     ChangePassphrase {
+        /// New passphrase (or set THE_COIN_WALLET_PASSPHRASE).
         #[arg(long)]
-        new_passphrase: String,
+        new_passphrase: Option<String>,
     },
 }
 
@@ -385,7 +423,7 @@ enum PsbtCommand {
         #[arg(long)]
         amount: Option<String>,
         /// Sweep all spendable non-frozen UTXOs minus exact fee into `--to`.
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "amount")]
         all: bool,
         /// Fee rate in sat/vB, or `auto` (default) to query backend estimate.
         #[arg(long)]
@@ -603,7 +641,8 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
     let wallet_dir = cli.wallet_dir.clone().unwrap_or_else(|| cli.data_dir.clone());
     let storage = Storage::new(&cli.data_dir);
     let backend = resolve_backend(&cli, network, &storage);
-    let pass = cli.wallet_passphrase.as_deref();
+    let effective_pass = cli.wallet_passphrase.clone().or_else(env_wallet_passphrase);
+    let pass = effective_pass.as_deref();
     let bip39_pass = &cli.bip39_passphrase;
 
     match cmd {
@@ -629,6 +668,9 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
             println!("  Words:       {}", phrase.split_whitespace().count());
         }
         WalletCliCommand::Encrypt { passphrase } => {
+            let passphrase = passphrase
+                .or_else(env_wallet_passphrase)
+                .ok_or_else(|| "provide --passphrase or set THE_COIN_WALLET_PASSPHRASE".to_string())?;
             if passphrase.len() < 8 {
                 return Err("passphrase must be at least 8 characters".into());
             }
@@ -638,6 +680,9 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
         }
         WalletCliCommand::Vault { action } => match action {
             VaultCommand::ChangePassphrase { new_passphrase } => {
+                let new_passphrase = new_passphrase
+                    .or_else(env_wallet_passphrase)
+                    .ok_or_else(|| "provide --new-passphrase or set THE_COIN_WALLET_PASSPHRASE".to_string())?;
                 if new_passphrase.len() < 8 {
                     return Err("new passphrase must be at least 8 characters".into());
                 }
@@ -1209,9 +1254,6 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
             let (mut bumped, new_fee, change_used) =
                 create_rbf_bump_psbt_mut(acct, &orig_psbt, rate)?;
             let acct_clone = acct.clone();
-            if change_used {
-                vault.save(&wallet_dir, pass)?;
-            }
             let sigs = if sign || broadcast {
                 Some(sign_psbt_for_account(&mut bumped, &acct_clone, &vault, bip39_pass)?)
             } else {
@@ -1230,6 +1272,9 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
             } else {
                 (None, None, None)
             };
+            if change_used {
+                vault.save(&wallet_dir, pass)?;
+            }
             println!("{}", serde_json::to_string_pretty(&json!({
                 "fee_rate_sat_per_vb": rate,
                 "fee_units": new_fee,
@@ -1353,6 +1398,8 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
 
 struct MinerState {
     running: Arc<AtomicBool>,
+    session_id: Arc<AtomicU64>,
+    current_stop_flag: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     threads: Arc<AtomicU64>,
     hashes_total: Arc<AtomicU64>,
     hashrate_hps: Arc<AtomicU64>,
@@ -1365,6 +1412,8 @@ impl MinerState {
     fn new() -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
+            session_id: Arc::new(AtomicU64::new(0)),
+            current_stop_flag: Arc::new(Mutex::new(None)),
             threads: Arc::new(AtomicU64::new(4)),
             hashes_total: Arc::new(AtomicU64::new(0)),
             hashrate_hps: Arc::new(AtomicU64::new(0)),
@@ -1375,12 +1424,59 @@ impl MinerState {
     }
 
     fn log(&self, msg: impl Into<String>) {
-        let mut logs = self.logs.lock().unwrap();
+        let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
         if logs.len() >= 100 {
             logs.pop_front();
         }
         logs.push_back(msg.into());
     }
+
+    /// Atomically start a new mining session with a monotonic `session_id` and dedicated `stop_flag`.
+    /// Returns `None` if a session is already marked running.
+    fn start_session(&self) -> Option<(u64, Arc<AtomicBool>)> {
+        let mut guard = self.current_stop_flag.lock().unwrap_or_else(|e| e.into_inner());
+        if self.running.load(Ordering::SeqCst) {
+            return None;
+        }
+        let sid = self.session_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        *guard = Some(Arc::clone(&stop_flag));
+        self.running.store(true, Ordering::SeqCst);
+        Some((sid, stop_flag))
+    }
+
+    /// Cancel only the currently active mining session (if any).
+    fn stop_session(&self) {
+        let mut guard = self.current_stop_flag.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = guard.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.running.store(false, Ordering::SeqCst);
+        self.hashrate_hps.store(0, Ordering::Relaxed);
+    }
+
+    /// Called when a mining loop exits. Clears `running` ONLY if no newer session has started.
+    fn finish_session(&self, sid: u64) {
+        let mut guard = self.current_stop_flag.lock().unwrap_or_else(|e| e.into_inner());
+        if self.session_id.load(Ordering::SeqCst) == sid {
+            *guard = None;
+            self.running.store(false, Ordering::SeqCst);
+            self.hashrate_hps.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+struct BalanceSnapshotCache {
+    chain_revision: u64,
+    wallets_revision: u64,
+    unlocked: bool,
+    height: u64,
+    difficulty: f64,
+    best_hash: String,
+    mempool_count: usize,
+    hd_enabled: bool,
+    wallets_json: Vec<Value>,
+    portfolio_json: Value,
 }
 
 struct AppContext {
@@ -1394,7 +1490,15 @@ struct AppContext {
     auth_token: String,
     passphrase: Mutex<Option<String>>,
     bip39_passphrase: Mutex<String>,
+    unlock_backoff: Mutex<(u32, Option<Instant>)>,
+    vault_lock: Mutex<()>,
+    wallets_lock: Mutex<()>,
     chain_lock: Mutex<()>,
+    cached_vault: Mutex<Option<StandaloneVault>>,
+    cached_wallets: Mutex<Option<WalletStore>>,
+    chain_revision: AtomicU64,
+    wallets_revision: AtomicU64,
+    balance_cache: Mutex<Option<BalanceSnapshotCache>>,
     miner: MinerState,
     shutdown: Arc<AtomicBool>,
     last_ui_activity_ms: Arc<AtomicU64>,
@@ -1417,6 +1521,80 @@ impl AppContext {
         } else {
             ChainBackend::LocalStorage(self.storage.clone())
         }
+    }
+
+    fn invalidate_chain_cache(&self) {
+        self.chain_revision.fetch_add(1, Ordering::AcqRel);
+        *self.balance_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn invalidate_wallets_cache(&self) {
+        self.wallets_revision.fetch_add(1, Ordering::AcqRel);
+        *self.balance_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn load_vault_locked(
+        &self,
+        _vlock: &std::sync::MutexGuard<'_, ()>,
+    ) -> Result<StandaloneVault, String> {
+        if let Some(ref cached) = *self.cached_vault.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Ok(cached.clone());
+        }
+        let pass = self.passphrase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let vault = StandaloneVault::load(&self.wallet_dir, pass.as_deref())?;
+        *self.cached_vault.lock().unwrap_or_else(|e| e.into_inner()) = Some(vault.clone());
+        Ok(vault)
+    }
+
+    fn save_vault_locked(
+        &self,
+        _vlock: &std::sync::MutexGuard<'_, ()>,
+        vault: &StandaloneVault,
+    ) -> Result<(), String> {
+        let pass = self.passphrase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        vault.save(&self.wallet_dir, pass.as_deref())?;
+        *self.cached_vault.lock().unwrap_or_else(|e| e.into_inner()) = Some(vault.clone());
+        Ok(())
+    }
+
+    fn get_unlocked_vault(&self) -> Result<StandaloneVault, String> {
+        let vlock = self.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_vault_locked(&vlock)
+    }
+
+    fn load_wallets_locked(
+        &self,
+        _wlock: &std::sync::MutexGuard<'_, ()>,
+    ) -> Result<WalletStore, String> {
+        if let Some(ref cached) = *self.cached_wallets.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Ok(cached.clone());
+        }
+        let pass = self.passphrase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let store = self
+            .storage
+            .load_wallets(pass.as_deref())
+            .map_err(|e| e.to_string())?;
+        *self.cached_wallets.lock().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
+        Ok(store)
+    }
+
+    fn save_wallets_locked(
+        &self,
+        _wlock: &std::sync::MutexGuard<'_, ()>,
+        store: &WalletStore,
+    ) -> Result<(), String> {
+        let pass = self.passphrase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.storage
+            .save_wallets(store, pass.as_deref())
+            .map_err(|e| e.to_string())?;
+        *self.cached_wallets.lock().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
+        self.invalidate_wallets_cache();
+        Ok(())
+    }
+
+    fn get_unlocked_wallets(&self) -> Result<WalletStore, String> {
+        let wlock = self.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_wallets_locked(&wlock)
     }
 }
 
@@ -1661,9 +1839,17 @@ fn main() {
         offline: cli.offline,
         peer: peer.clone(),
         auth_token: auth_token.clone(),
-        passphrase: Mutex::new(cli.wallet_passphrase),
+        passphrase: Mutex::new(cli.wallet_passphrase.or_else(env_wallet_passphrase)),
         bip39_passphrase: Mutex::new(cli.bip39_passphrase),
+        unlock_backoff: Mutex::new((0, None)),
+        vault_lock: Mutex::new(()),
+        wallets_lock: Mutex::new(()),
         chain_lock: Mutex::new(()),
+        cached_vault: Mutex::new(None),
+        cached_wallets: Mutex::new(None),
+        chain_revision: AtomicU64::new(0),
+        wallets_revision: AtomicU64::new(0),
+        balance_cache: Mutex::new(None),
         miner: MinerState::new(),
         shutdown: Arc::new(AtomicBool::new(false)),
         last_ui_activity_ms: Arc::new(AtomicU64::new(0)),
@@ -1672,11 +1858,12 @@ fn main() {
 
     if !cli.offline && explorer_url.is_none() && rpc_url.is_none() {
         if let Some(ref p) = peer {
-            let _lock = ctx.chain_lock.lock().unwrap();
+            let _lock = ctx.chain_lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Ok(mut chain) = ctx.storage.load_chain() {
                 match sync_from_peer(p, &mut chain) {
                     Ok(true) => {
                         let _ = ctx.storage.save_chain(&chain);
+                        ctx.invalidate_chain_cache();
                         ctx.miner.log(format!("Synced with seed {p} -> height #{}", chain.height()));
                     }
                     Ok(false) => {
@@ -1769,13 +1956,13 @@ fn main() {
             let now = now_ms();
             let closing = ctx.closing_since_ms.load(Ordering::Relaxed);
             if closing > 0 && now.saturating_sub(closing) >= 4_000 {
-                ctx.miner.running.store(false, Ordering::SeqCst);
+                ctx.miner.stop_session();
                 ctx.shutdown.store(true, Ordering::SeqCst);
                 break;
             }
             let last_seen = ctx.last_ui_activity_ms.load(Ordering::Relaxed);
             if last_seen > 0 && now.saturating_sub(last_seen) >= 120_000 {
-                ctx.miner.running.store(false, Ordering::SeqCst);
+                ctx.miner.stop_session();
                 ctx.shutdown.store(true, Ordering::SeqCst);
                 break;
             }
@@ -1786,7 +1973,7 @@ fn main() {
         }
     }
 
-    ctx.miner.running.store(false, Ordering::SeqCst);
+    ctx.miner.stop_session();
     ctx.shutdown.store(true, Ordering::SeqCst);
     let _ = server_handle.join();
 }
@@ -1800,6 +1987,20 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
     let query = req.query;
     let headers = req.headers;
     let body = req.body;
+
+    let mut host_headers = headers.iter().filter(|(k, _)| k == "host");
+    let valid_host = match (host_headers.next(), host_headers.next()) {
+        (Some((_, v)), None) => is_loopback_host(v),
+        _ => false,
+    };
+    if !valid_host {
+        send_json(
+            stream,
+            "403 Forbidden",
+            &json!({ "error": "Forbidden — invalid Host header" }),
+        );
+        return;
+    }
 
     if method == "GET" && (path == "/" || path == "/index.html") {
         ctx.last_ui_activity_ms.store(now_ms(), Ordering::Relaxed);
@@ -1844,9 +2045,9 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 mnemonic: None,
                 words: 12,
             });
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            let b39 = ctx.bip39_passphrase.lock().unwrap().clone();
-            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+            let vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let b39 = ctx.bip39_passphrase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match ctx.load_vault_locked(&vlock) {
                 Ok(mut vault) => {
                     if let Some(ref existing) = vault.master_mnemonic {
                         send_json(
@@ -1862,7 +2063,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     }
                     match vault.init_mnemonic(req.mnemonic, req.words, &b39, ctx.network) {
                         Ok(phrase) => {
-                            if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                            if let Err(e) = ctx.save_vault_locked(&vlock, &vault) {
                                 send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
                                 return;
                             }
@@ -1891,9 +2092,9 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid scheme" }));
                 return;
             };
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            let b39 = ctx.bip39_passphrase.lock().unwrap().clone();
-            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+            let vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let b39 = ctx.bip39_passphrase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match ctx.load_vault_locked(&vlock) {
                 Ok(mut vault) => match vault.create_hd_account(
                     req.name.trim(),
                     scheme,
@@ -1903,7 +2104,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 ) {
                     Ok(acct) => {
                         let addr0 = acct.derive_address(false, 0).map(|d| d.address).unwrap_or_default();
-                        if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                        let name_out = acct.name.clone();
+                        let desc_out = acct.multipath_descriptor();
+                        let xpub_out = acct.xpub.clone();
+                        if let Err(e) = ctx.save_vault_locked(&vlock, &vault) {
                             send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
                             return;
                         }
@@ -1911,10 +2115,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                             stream,
                             "200 OK",
                             &json!({
-                                "name": acct.name,
+                                "name": name_out,
                                 "address0": addr0,
-                                "descriptor": acct.multipath_descriptor(),
-                                "xpub": acct.xpub,
+                                "descriptor": desc_out,
+                                "xpub": xpub_out,
                             }),
                         );
                     }
@@ -1932,8 +2136,8 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid scheme" }));
                 return;
             };
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+            let vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match ctx.load_vault_locked(&vlock) {
                 Ok(mut vault) => match vault.import_watch_only_xpub(
                     req.name.trim(),
                     &req.xpub,
@@ -1942,14 +2146,16 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 ) {
                     Ok(acct) => {
                         let addr0 = acct.derive_address(false, 0).map(|d| d.address).unwrap_or_default();
-                        if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                        let name_out = acct.name.clone();
+                        let desc_out = acct.multipath_descriptor();
+                        if let Err(e) = ctx.save_vault_locked(&vlock, &vault) {
                             send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
                             return;
                         }
                         send_json(
                             stream,
                             "200 OK",
-                            &json!({ "name": acct.name, "address0": addr0, "descriptor": acct.multipath_descriptor() }),
+                            &json!({ "name": name_out, "address0": addr0, "descriptor": desc_out }),
                         );
                     }
                     Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
@@ -1962,9 +2168,9 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 account: None,
                 gap: DEFAULT_GAP_LIMIT,
             });
-            let pass = ctx.passphrase.lock().unwrap().clone();
+            let vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
             let backend = ctx.backend();
-            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+            match ctx.load_vault_locked(&vlock) {
                 Ok(mut vault) => {
                     let names: Vec<String> = match req.account {
                         Some(n) => vec![n],
@@ -1986,7 +2192,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                             }
                         }
                     }
-                    if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                    if let Err(e) = ctx.save_vault_locked(&vlock, &vault) {
                         send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
                         return;
                     }
@@ -2000,7 +2206,6 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
             };
-            let pass = ctx.passphrase.lock().unwrap().clone();
             let backend = ctx.backend();
             let fee_rate = match resolve_fee_rate_json(req.fee_rate.as_ref(), &backend) {
                 Ok(r) => r,
@@ -2009,10 +2214,11 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     return;
                 }
             };
+            let vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
             match (
                 parse_coins(&req.amount),
                 parse_strategy(&req.strategy),
-                StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()),
+                ctx.load_vault_locked(&vlock),
             ) {
                 (Ok(amt), Ok(strat), Ok(mut vault)) => match vault.resolve_account_mut(&req.account) {
                     Ok(acct) => match create_psbt_for_account_mut(
@@ -2027,7 +2233,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     ) {
                         Ok((psbt, fee, change_used)) => {
                             if change_used {
-                                if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                                if let Err(e) = ctx.save_vault_locked(&vlock, &vault) {
                                     send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
                                     return;
                                 }
@@ -2053,7 +2259,6 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
             };
-            let pass = ctx.passphrase.lock().unwrap().clone();
             let backend = ctx.backend();
             let fee_rate = match resolve_fee_rate_json(req.fee_rate.as_ref(), &backend) {
                 Ok(r) => r,
@@ -2088,7 +2293,8 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 };
                 recipients.push((r.to.trim().to_string(), units));
             }
-            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+            let vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match ctx.load_vault_locked(&vlock) {
                 Ok(mut vault) => match vault.resolve_account_mut(&req.account) {
                     Ok(acct) => match create_batch_psbt_for_account_mut(
                         acct,
@@ -2103,7 +2309,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     ) {
                         Ok((psbt, fee, change_used)) => {
                             if change_used {
-                                if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                                if let Err(e) = ctx.save_vault_locked(&vlock, &vault) {
                                     send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
                                     return;
                                 }
@@ -2127,8 +2333,8 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
             };
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+            let vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match ctx.load_vault_locked(&vlock) {
                 Ok(mut vault) => match vault.resolve_account_mut(&req.account) {
                     Ok(acct) => {
                         let res = if req.freeze {
@@ -2140,7 +2346,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                             Ok(changed) => {
                                 let frozen_list: Vec<String> =
                                     acct.frozen_outpoints.iter().cloned().collect();
-                                if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                                if let Err(e) = ctx.save_vault_locked(&vlock, &vault) {
                                     send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
                                     return;
                                 }
@@ -2166,8 +2372,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             }
         }
         ("GET", "/api/standalone/labels") => {
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+            match ctx.get_unlocked_vault() {
                 Ok(vault) => {
                     let jsonl = vault.export_bip329_jsonl();
                     send_json(
@@ -2188,8 +2393,8 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
             };
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+            let vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match ctx.load_vault_locked(&vlock) {
                 Ok(mut vault) => {
                     let imported = if let Some(ref jsonl) = req.jsonl {
                         match vault.import_bip329_jsonl(jsonl) {
@@ -2213,7 +2418,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         );
                         return;
                     };
-                    if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                    if let Err(e) = ctx.save_vault_locked(&vlock, &vault) {
                         send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
                         return;
                     }
@@ -2235,11 +2440,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
             };
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            let b39 = ctx.bip39_passphrase.lock().unwrap().clone();
+            let b39 = ctx.bip39_passphrase.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match (
                 parse_psbt_any(&req.psbt),
-                StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()),
+                ctx.get_unlocked_vault(),
             ) {
                 (Ok(mut psbt), Ok(vault)) => match vault.resolve_account(&req.account) {
                     Ok(acct) => {
@@ -2336,11 +2540,11 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
             };
-            let pass = ctx.passphrase.lock().unwrap().clone();
+            let vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
             match (
                 AccountScheme::parse(&req.scheme),
                 parse_ledger_target(&req.target),
-                StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()),
+                ctx.load_vault_locked(&vlock),
             ) {
                 (Ok(sch), Ok(target), Ok(mut vault)) => {
                     match ledger_import_hd_account(
@@ -2354,7 +2558,11 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     ) {
                         Ok(acct) => {
                             let addr0 = acct.derive_address(false, 0).map(|d| d.address).unwrap_or_default();
-                            if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                            let name_out = acct.name.clone();
+                            let fpr_out = acct.fingerprint.clone();
+                            let desc_out = acct.multipath_descriptor();
+                            let hmac_out = acct.ledger_hmac_hex.clone();
+                            if let Err(e) = ctx.save_vault_locked(&vlock, &vault) {
                                 send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
                                 return;
                             }
@@ -2362,11 +2570,11 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                                 stream,
                                 "200 OK",
                                 &json!({
-                                    "name": acct.name,
+                                    "name": name_out,
                                     "address0": addr0,
-                                    "fingerprint": acct.fingerprint,
-                                    "descriptor": acct.multipath_descriptor(),
-                                    "hmac": acct.ledger_hmac_hex,
+                                    "fingerprint": fpr_out,
+                                    "descriptor": desc_out,
+                                    "hmac": hmac_out,
                                 }),
                             );
                         }
@@ -2384,13 +2592,14 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 send_json(stream, "400 Bad Request", &json!({ "error": "No seed peer configured" }));
                 return;
             };
-            let _lock = ctx.chain_lock.lock().unwrap();
+            let _lock = ctx.chain_lock.lock().unwrap_or_else(|e| e.into_inner());
             match ctx.storage.load_chain() {
                 Ok(mut chain) => match sync_from_peer(peer, &mut chain) {
                     Ok(updated) => {
                         let mp_added = sync_mempool_from_peer(peer, &mut chain).unwrap_or(0);
                         if updated || mp_added > 0 {
                             let _ = ctx.storage.save_chain(&chain);
+                            ctx.invalidate_chain_cache();
                         }
                         let msg = if updated {
                             format!("Synced new blocks from {peer} -> height #{} (+{mp_added} pending tx)", chain.height())
@@ -2408,22 +2617,71 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             }
         }
         ("POST", "/api/wallets/unlock") => {
-            let Ok(req) = serde_json::from_str::<PassphraseReq>(&body) else {
+            let Ok(mut req) = serde_json::from_str::<PassphraseReq>(&body) else {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
             };
-            let vault_ok = !StandaloneVault::is_encrypted(&ctx.wallet_dir)
-                || StandaloneVault::load(&ctx.wallet_dir, Some(&req.passphrase)).is_ok();
-            let legacy_ok = !ctx.storage.is_wallet_encrypted()
-                || ctx.storage.load_wallets(Some(&req.passphrase)).is_ok();
-            if vault_ok && legacy_ok {
-                if let Some(mut old) = ctx.passphrase.lock().unwrap().replace(req.passphrase) { old.zeroize(); }
-                send_json(stream, "200 OK", &json!({ "unlocked": true }));
-            } else {
-                send_json(stream, "401 Unauthorized", &json!({ "error": "Wrong passphrase — please try again" }));
+            if req.passphrase.is_empty() {
+                send_json(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "error": "Please enter your vault passphrase" }),
+                );
+                return;
+            }
+            {
+                let backoff = ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(until) = backoff.1 {
+                    let now = Instant::now();
+                    if now < until {
+                        let wait_secs = until.duration_since(now).as_secs().max(1);
+                        req.passphrase.zeroize();
+                        send_json(
+                            stream,
+                            "429 Too Many Requests",
+                            &json!({ "error": format!("Too many failed unlock attempts — wait {wait_secs}s") }),
+                        );
+                        return;
+                    }
+                }
+            }
+            let _vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _wlock = ctx.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let vault_res = StandaloneVault::load(&ctx.wallet_dir, Some(&req.passphrase));
+            let legacy_res = ctx.storage.load_wallets(Some(&req.passphrase));
+            match (vault_res, legacy_res) {
+                (Ok(vault), Ok(store)) => {
+                    *ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner()) = (0, None);
+                    if let Some(mut old) = ctx
+                        .passphrase
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .replace(req.passphrase)
+                    {
+                        old.zeroize();
+                    }
+                    *ctx.cached_vault.lock().unwrap_or_else(|e| e.into_inner()) = Some(vault);
+                    *ctx.cached_wallets.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
+                    ctx.invalidate_wallets_cache();
+                    send_json(stream, "200 OK", &json!({ "unlocked": true }));
+                }
+                _ => {
+                    req.passphrase.zeroize();
+                    let mut backoff = ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner());
+                    backoff.0 = backoff.0.saturating_add(1);
+                    let delay_secs = 1u64 << backoff.0.min(6);
+                    backoff.1 = Some(Instant::now() + Duration::from_secs(delay_secs));
+                    send_json(
+                        stream,
+                        "401 Unauthorized",
+                        &json!({ "error": "Wrong passphrase — please check and try again" }),
+                    );
+                }
             }
         }
         ("POST", "/api/wallets/lock") => {
+            let _vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _wlock = ctx.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
             let encrypted =
                 ctx.storage.is_wallet_encrypted() || StandaloneVault::is_encrypted(&ctx.wallet_dir);
             if !encrypted {
@@ -2434,47 +2692,104 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 );
                 return;
             }
-            if let Some(mut old_pass) = ctx.passphrase.lock().unwrap().take() {
+            if let Some(mut old_pass) = ctx.passphrase.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 old_pass.zeroize();
             }
+            *ctx.cached_vault.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *ctx.cached_wallets.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            ctx.invalidate_wallets_cache();
             send_json(stream, "200 OK", &json!({ "locked": true }));
         }
         ("POST", "/api/wallets/encrypt") => {
-            let Ok(req) = serde_json::from_str::<PassphraseReq>(&body) else {
+            let Ok(mut req) = serde_json::from_str::<PassphraseReq>(&body) else {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
             };
             if req.passphrase.len() < 8 {
+                req.passphrase.zeroize();
                 send_json(stream, "400 Bad Request", &json!({ "error": "Passphrase must be at least 8 characters" }));
                 return;
             }
-            let cur_pass = ctx.passphrase.lock().unwrap().clone();
-            match StandaloneVault::load(&ctx.wallet_dir, cur_pass.as_deref()) {
-                Ok(vault) => {
-                    if let Err(e) = vault.save(&ctx.wallet_dir, Some(&req.passphrase)) {
-                        send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save encrypted vault: {e}") }));
-                        return;
-                    }
-                }
+            let _vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _wlock = ctx.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let cur_pass = ctx.passphrase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            // Verify and decrypt BOTH files before writing either.
+            let vault = match StandaloneVault::load(&ctx.wallet_dir, cur_pass.as_deref()) {
+                Ok(v) => v,
                 Err(e) => {
+                    req.passphrase.zeroize();
                     send_json(stream, "400 Bad Request", &json!({ "error": e }));
                     return;
                 }
-            }
-            match ctx.storage.load_wallets(cur_pass.as_deref()) {
-                Ok(store) => match ctx.storage.save_wallets(&store, Some(&req.passphrase)) {
-                    Ok(()) => {
-                        if let Some(mut old) = ctx.passphrase.lock().unwrap().replace(req.passphrase) { old.zeroize(); }
-                        send_json(stream, "200 OK", &json!({ "encrypted": true }));
+            };
+            let store = match ctx.storage.load_wallets(cur_pass.as_deref()) {
+                Ok(s) => s,
+                Err(e) => {
+                    req.passphrase.zeroize();
+                    send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() }));
+                    return;
+                }
+            };
+            let vault_path = StandaloneVault::vault_path(&ctx.wallet_dir);
+            let prior_vault_bytes: Option<Vec<u8>> = if vault_path.exists() {
+                match fs::read(&vault_path) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        req.passphrase.zeroize();
+                        send_json(
+                            stream,
+                            "500 Internal Server Error",
+                            &json!({ "error": format!("failed to snapshot existing vault: {e}") }),
+                        );
+                        return;
                     }
-                    Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
-                },
-                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                }
+            } else {
+                None
+            };
+            if let Err(e) = vault.save(&ctx.wallet_dir, Some(&req.passphrase)) {
+                req.passphrase.zeroize();
+                send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": format!("failed to save encrypted vault: {e}") }),
+                );
+                return;
             }
+            if let Err(e) = ctx.storage.save_wallets(&store, Some(&req.passphrase)) {
+                // Roll back wallet_vault.json so both files remain under the prior passphrase.
+                match prior_vault_bytes {
+                    Some(bytes) => {
+                        let _ = fs::write(&vault_path, bytes);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&vault_path);
+                    }
+                }
+                req.passphrase.zeroize();
+                send_json(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({ "error": format!("failed to save encrypted wallets (rolled back vault): {e}") }),
+                );
+                return;
+            }
+            if let Some(mut old) = ctx
+                .passphrase
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(req.passphrase)
+            {
+                old.zeroize();
+            }
+            *ctx.cached_vault.lock().unwrap_or_else(|e| e.into_inner()) = Some(vault);
+            *ctx.cached_wallets.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
+            ctx.invalidate_wallets_cache();
+            send_json(stream, "200 OK", &json!({ "encrypted": true }));
         }
         ("POST", "/api/wallets/init-hd") => {
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            match ctx.storage.load_wallets(pass.as_deref()) {
+            let wlock = ctx.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match ctx.load_wallets_locked(&wlock) {
                 Ok(mut store) => {
                     if let Some(ref existing) = store.hd_mnemonic {
                         send_json(stream, "200 OK", &json!({ "mnemonic": existing, "existing": true }));
@@ -2482,7 +2797,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     }
                     match store.init_hd_seed(None, 12) {
                         Ok(phrase) => {
-                            if let Err(e) = ctx.storage.save_wallets(&store, pass.as_deref()) {
+                            if let Err(e) = ctx.save_wallets_locked(&wlock, &store) {
                                 send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save wallets: {e}") }));
                                 return;
                             }
@@ -2491,7 +2806,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
                     }
                 }
-                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
             }
         }
         ("POST", "/api/wallets/new") => {
@@ -2510,17 +2825,17 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 let t = s.trim().to_string();
                 if t.is_empty() { None } else { Some(t) }
             });
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            match ctx.storage.load_wallets(pass.as_deref()) {
+            let wlock = ctx.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match ctx.load_wallets_locked(&wlock) {
                 Ok(mut store) => {
                     let w = store.create_wallet(label, addr_type, ctx.network);
-                    if let Err(e) = ctx.storage.save_wallets(&store, pass.as_deref()) {
+                    if let Err(e) = ctx.save_wallets_locked(&wlock, &store) {
                         send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save wallets: {e}") }));
                         return;
                     }
                     send_json(stream, "200 OK", &json!({ "address": w.address, "label": w.label }));
                 }
-                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
             }
         }
         ("POST", "/api/wallets/import") => {
@@ -2539,12 +2854,12 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 let t = s.trim().to_string();
                 if t.is_empty() { None } else { Some(t) }
             });
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            match ctx.storage.load_wallets(pass.as_deref()) {
+            let wlock = ctx.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match ctx.load_wallets_locked(&wlock) {
                 Ok(mut store) => {
                     match store.import_private_key_hex(&req.private_key_hex, label, addr_type, ctx.network) {
                         Ok(w) => {
-                            if let Err(e) = ctx.storage.save_wallets(&store, pass.as_deref()) {
+                            if let Err(e) = ctx.save_wallets_locked(&wlock, &store) {
                                 send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save wallets: {e}") }));
                                 return;
                             }
@@ -2553,7 +2868,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
                     }
                 }
-                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
             }
         }
         ("POST", "/api/send") => {
@@ -2575,10 +2890,16 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     return;
                 }
             };
-            let pass = ctx.passphrase.lock().unwrap().clone();
-            let _lock = ctx.chain_lock.lock().unwrap();
-            match (ctx.storage.load_chain(), ctx.storage.load_wallets(pass.as_deref())) {
-                (Ok(mut chain), Ok(store)) => {
+            let store = match ctx.get_unlocked_wallets() {
+                Ok(s) => s,
+                Err(e) => {
+                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                    return;
+                }
+            };
+            let _lock = ctx.chain_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match ctx.storage.load_chain() {
+                Ok(mut chain) => {
                     let Some(sender) = store.resolve(req.from.trim()) else {
                         send_json(stream, "400 Bad Request", &json!({ "error": "Sender wallet not found" }));
                         return;
@@ -2598,6 +2919,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     match chain.create_and_queue_tx(sender, &recipient, amount_units, fee_units, req.rbf, 0, memo) {
                         Ok(tx) => {
                             let _ = ctx.storage.save_chain(&chain);
+                            ctx.invalidate_chain_cache();
                             let peer_ack = ctx.peer.as_deref().map(|p| {
                                 broadcast_tx(p, &tx, ctx.network).unwrap_or_else(|e| format!("peer err: {e}"))
                             });
@@ -2621,7 +2943,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
                     }
                 }
-                (Err(e), _) | (_, Err(e)) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
             }
         }
         ("POST", "/api/miner/start") => {
@@ -2633,25 +2955,25 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid payout address for this network" }));
                 return;
             }
-            if ctx.miner.running.swap(true, Ordering::SeqCst) {
+            let Some((session_id, stop_flag)) = ctx.miner.start_session() else {
                 send_json(stream, "200 OK", &json!({ "status": "already_running" }));
                 return;
-            }
+            };
             let threads = req.threads.clamp(1, 16);
             ctx.miner.threads.store(threads as u64, Ordering::Relaxed);
-            *ctx.miner.payout_address.lock().unwrap() = req.to.trim().to_string();
+            *ctx.miner.payout_address.lock().unwrap_or_else(|e| e.into_inner()) =
+                req.to.trim().to_string();
             ctx.miner.log(format!(
                 "Started {threads}-thread CPU miner -> {}",
                 req.to.trim()
             ));
 
             let ctx_bg = Arc::clone(ctx);
-            thread::spawn(move || run_miner_loop(ctx_bg));
+            thread::spawn(move || run_miner_loop(ctx_bg, session_id, stop_flag));
             send_json(stream, "200 OK", &json!({ "status": "started", "threads": threads }));
         }
         ("POST", "/api/miner/stop") => {
-            ctx.miner.running.store(false, Ordering::SeqCst);
-            ctx.miner.hashrate_hps.store(0, Ordering::Relaxed);
+            ctx.miner.stop_session();
             ctx.miner.log("Miner stop requested.");
             send_json(stream, "200 OK", &json!({ "status": "stopping" }));
         }
@@ -2659,33 +2981,72 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
     }
 }
 
-fn run_miner_loop(ctx: Arc<AppContext>) {
-    while ctx.miner.running.load(Ordering::Relaxed) {
-        let threads = ctx.miner.threads.load(Ordering::Relaxed).clamp(1, 16) as usize;
-        let payout = ctx.miner.payout_address.lock().unwrap().clone();
+fn run_miner_loop(ctx: Arc<AppContext>, session_id: u64, stop_flag: Arc<AtomicBool>) {
+    // Spawn a 500ms periodic hashrate sampler tied to this session so UI updates live during mining.
+    let loop_done = Arc::new(AtomicBool::new(false));
+    let sampler_stop = Arc::clone(&stop_flag);
+    let sampler_done = Arc::clone(&loop_done);
+    let sampler_ctx = Arc::clone(&ctx);
+    let sampler_handle = thread::spawn(move || {
+        let mut last_hashes = sampler_ctx.miner.hashes_total.load(Ordering::Relaxed);
+        let mut last_time = Instant::now();
+        while !sampler_stop.load(Ordering::Relaxed) && !sampler_done.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(500));
+            if sampler_stop.load(Ordering::Relaxed) || sampler_done.load(Ordering::Relaxed) {
+                break;
+            }
+            let now = Instant::now();
+            let cur_hashes = sampler_ctx.miner.hashes_total.load(Ordering::Relaxed);
+            let dt = now.duration_since(last_time).as_secs_f64();
+            if dt > 0.05 && sampler_ctx.miner.session_id.load(Ordering::SeqCst) == session_id {
+                let delta = cur_hashes.saturating_sub(last_hashes);
+                let hps = (delta as f64 / dt) as u64;
+                sampler_ctx.miner.hashrate_hps.store(hps, Ordering::Relaxed);
+                last_hashes = cur_hashes;
+                last_time = now;
+            }
+        }
+    });
 
-        let chain = {
-            let _lock = ctx.chain_lock.lock().unwrap();
+    while !stop_flag.load(Ordering::Relaxed) {
+        let threads = ctx.miner.threads.load(Ordering::Relaxed).clamp(1, 16) as usize;
+        let payout = ctx
+            .miner
+            .payout_address
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let (chain, template_chain_rev) = {
+            let _lock = ctx.chain_lock.lock().unwrap_or_else(|e| e.into_inner());
             let Ok(mut c) = ctx.storage.load_chain() else {
                 thread::sleep(Duration::from_secs(1));
                 continue;
             };
+            let mut chain_dirty = false;
             if let Some(ref peer) = ctx.peer {
                 if let Ok(true) = sync_from_peer(peer, &mut c) {
                     let _ = ctx.storage.save_chain(&c);
+                    chain_dirty = true;
                     ctx.miner.log(format!("Synced newer tip #{} from {peer}", c.height()));
                 }
                 if let Ok(n) = sync_mempool_from_peer(peer, &mut c) {
                     if n > 0 {
                         let _ = ctx.storage.save_chain(&c);
+                        chain_dirty = true;
                         ctx.miner.log(format!("Pulled {n} pending tx(s) from {peer} mempool"));
                     }
                 }
             }
-            c
+            if chain_dirty {
+                ctx.invalidate_chain_cache();
+            }
+            let rev = ctx.chain_revision.load(Ordering::Acquire);
+            (c, rev)
         };
 
         let Ok(tip) = chain.tip() else { break };
+        let local_work = chain.total_chainwork();
         let height = tip.height + 1;
         let prev_hash = tip.hash();
         let bits = chain.next_bits();
@@ -2733,15 +3094,51 @@ fn run_miner_loop(ctx: Arc<AppContext>) {
 
         let started = Instant::now();
         let round_done = Arc::new(AtomicBool::new(false));
+        let stale_tip = Arc::new(AtomicBool::new(false));
         let round_hashes = Arc::new(AtomicU64::new(0));
         let winner = Arc::new(Mutex::new(None::<BlockHeader>));
+
+        // Background stale-tip watcher: aborts the current template if local chain advances or peer tip has heavier work.
+        let watcher_handle = {
+            let w_ctx = Arc::clone(&ctx);
+            let w_stop = Arc::clone(&stop_flag);
+            let w_done = Arc::clone(&round_done);
+            let w_stale = Arc::clone(&stale_tip);
+            thread::spawn(move || {
+                let mut ticks: u32 = 0;
+                while !w_stop.load(Ordering::Relaxed) && !w_done.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(250));
+                    if w_stop.load(Ordering::Relaxed) || w_done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if w_ctx.chain_revision.load(Ordering::Acquire) != template_chain_rev {
+                        w_stale.store(true, Ordering::SeqCst);
+                        w_done.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    ticks = ticks.wrapping_add(1);
+                    if ticks % 20 == 0 {
+                        if let Some(ref peer) = w_ctx.peer {
+                            if let Ok(pt) = fetch_peer_tip(peer, w_ctx.network) {
+                                if pt.work > local_work {
+                                    w_stale.store(true, Ordering::SeqCst);
+                                    w_done.store(true, Ordering::SeqCst);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
         let mut handles = Vec::with_capacity(threads);
 
         for tid in 0..threads {
             let mut hdr = template.header.clone();
             hdr.nonce = tid as u64;
             let stride = threads as u64;
-            let running = Arc::clone(&ctx.miner.running);
+            let stop = Arc::clone(&stop_flag);
             let round_done = Arc::clone(&round_done);
             let round_hashes = Arc::clone(&round_hashes);
             let total_hashes = Arc::clone(&ctx.miner.hashes_total);
@@ -2749,12 +3146,12 @@ fn run_miner_loop(ctx: Arc<AppContext>) {
 
             handles.push(thread::spawn(move || {
                 let mut batch: u64 = 0;
-                while running.load(Ordering::Relaxed) && !round_done.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) && !round_done.load(Ordering::Relaxed) {
                     batch += 1;
                     let h = hdr.hash();
                     if hash_meets_target(&h, hdr.bits) {
                         if !round_done.swap(true, Ordering::SeqCst) {
-                            *winner.lock().unwrap() = Some(hdr);
+                            *winner.lock().unwrap_or_else(|e| e.into_inner()) = Some(hdr);
                         }
                         break;
                     }
@@ -2775,22 +3172,31 @@ fn run_miner_loop(ctx: Arc<AppContext>) {
         for h in handles {
             let _ = h.join();
         }
+        round_done.store(true, Ordering::SeqCst);
+        let _ = watcher_handle.join();
 
         let elapsed = started.elapsed().as_secs_f64().max(1e-4);
         let rh = round_hashes.load(Ordering::Relaxed);
-        ctx.miner
-            .hashrate_hps
-            .store((rh as f64 / elapsed) as u64, Ordering::Relaxed);
+        if ctx.miner.session_id.load(Ordering::SeqCst) == session_id {
+            ctx.miner
+                .hashrate_hps
+                .store((rh as f64 / elapsed) as u64, Ordering::Relaxed);
+        }
 
-        let Some(winning_hdr) = winner.lock().unwrap().take() else {
+        let Some(winning_hdr) = winner.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            if stale_tip.load(Ordering::SeqCst) && !stop_flag.load(Ordering::Relaxed) {
+                ctx.miner.log("Tip advanced — refreshing block template...");
+                continue;
+            }
             break;
         };
         template.header = winning_hdr;
 
-        let _lock = ctx.chain_lock.lock().unwrap();
+        let _lock = ctx.chain_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(mut latest_chain) = ctx.storage.load_chain() {
             if latest_chain.append_block(template.clone()).is_ok() {
                 let _ = ctx.storage.save_chain(&latest_chain);
+                ctx.invalidate_chain_cache();
                 ctx.miner.blocks_found.fetch_add(1, Ordering::Relaxed);
                 let peer_msg = match ctx.peer.as_deref() {
                     Some(p) => match broadcast_block(p, &template, ctx.network) {
@@ -2810,101 +3216,162 @@ fn run_miner_loop(ctx: Arc<AppContext>) {
             }
         }
     }
-    ctx.miner.running.store(false, Ordering::SeqCst);
-    ctx.miner.hashrate_hps.store(0, Ordering::Relaxed);
+
+    loop_done.store(true, Ordering::SeqCst);
+    let _ = sampler_handle.join();
+    ctx.miner.finish_session(session_id);
 }
 
 fn build_state(ctx: &AppContext) -> Value {
     let encrypted =
         ctx.storage.is_wallet_encrypted() || StandaloneVault::is_encrypted(&ctx.wallet_dir);
-    let pass = ctx.passphrase.lock().unwrap().clone();
-    let unlocked = !encrypted || pass.is_some();
+    let unlocked = !encrypted
+        || ctx
+            .passphrase
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
 
-    let chain = ctx.storage.load_chain().ok();
-    let (height, difficulty, best_hash, mempool_count) = match &chain {
-        Some(c) => {
-            let tip = c.tip().ok();
-            let diff = tip
-                .map(|b| difficulty_ratio(b.header.bits, c.network.params().pow_limit_bits))
-                .unwrap_or(1.0);
-            (
-                c.height(),
-                diff,
-                tip.map(Block::hash_hex).unwrap_or_default(),
-                c.mempool.len(),
-            )
-        }
-        None => (0, 1.0, String::new(), 0),
-    };
+    let chain_rev = ctx.chain_revision.load(Ordering::Acquire);
+    let wallets_rev = ctx.wallets_revision.load(Ordering::Acquire);
 
-    let (hd_enabled, wallets_json, portfolio_json) = if unlocked {
-        match ctx.storage.load_wallets(pass.as_deref()) {
-            Ok(store) => {
-                let wallets_vec: Vec<_> = store.wallets.values().collect();
-                let scripts: Vec<Script> = wallets_vec
-                    .iter()
-                    .map(|w| w.script_pubkey().unwrap_or_default())
-                    .collect();
-                let breakdowns = match &chain {
-                    Some(c) => wallet_balances(c, &scripts),
-                    None => vec![Default::default(); wallets_vec.len()],
-                };
-                let portfolio = sum_balances(&breakdowns);
-                let list: Vec<Value> = wallets_vec
-                    .iter()
-                    .zip(breakdowns.iter())
-                    .map(|(w, b)| {
-                        json!({
-                            "label": w.label.clone().unwrap_or_else(|| "unnamed".into()),
-                            "address": w.address,
-                            "address_type": format!("{:?}", w.address_type),
-                            "derivation_path": w.derivation_path,
-                            "total_units": b.confirmed,
-                            "confirmed_units": b.confirmed,
-                            "spendable_units": b.spendable,
-                            "available_units": b.available,
-                            "immature_units": b.immature,
-                            "pending_in_units": b.pending_in,
-                            "pending_out_units": b.pending_out,
-                            "projected_units": b.projected,
-                            "total_formatted": format_coins(b.confirmed),
-                            "confirmed_formatted": format_coins(b.confirmed),
-                            "spendable_formatted": format_coins(b.spendable),
-                            "available_formatted": format_coins(b.available),
-                            "immature_formatted": format_coins(b.immature),
-                            "pending_in_formatted": format_coins(b.pending_in),
-                            "pending_out_formatted": format_coins(b.pending_out),
-                            "projected_formatted": format_coins(b.projected),
-                            "next_maturity_blocks": b.next_maturity_blocks,
-                            "utxo_count": b.utxo_count,
-                        })
-                    })
-                    .collect();
-                let pjson = json!({
-                    "confirmed_units": portfolio.confirmed,
-                    "confirmed_formatted": format_coins(portfolio.confirmed),
-                    "available_units": portfolio.available,
-                    "available_formatted": format_coins(portfolio.available),
-                    "immature_units": portfolio.immature,
-                    "immature_formatted": format_coins(portfolio.immature),
-                    "pending_in_units": portfolio.pending_in,
-                    "pending_in_formatted": format_coins(portfolio.pending_in),
-                    "pending_out_units": portfolio.pending_out,
-                    "pending_out_formatted": format_coins(portfolio.pending_out),
-                    "projected_units": portfolio.projected,
-                    "projected_formatted": format_coins(portfolio.projected),
-                    "next_maturity_blocks": portfolio.next_maturity_blocks,
-                });
-                (store.hd_mnemonic.is_some(), list, pjson)
+    let cached_snapshot = {
+        let guard = ctx.balance_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|c| {
+            if c.chain_revision == chain_rev
+                && c.wallets_revision == wallets_rev
+                && c.unlocked == unlocked
+            {
+                Some((
+                    c.height,
+                    c.difficulty,
+                    c.best_hash.clone(),
+                    c.mempool_count,
+                    c.hd_enabled,
+                    c.wallets_json.clone(),
+                    c.portfolio_json.clone(),
+                ))
+            } else {
+                None
             }
-            Err(_) => (false, Vec::new(), json!({})),
-        }
-    } else {
-        (false, Vec::new(), json!({}))
+        })
     };
+
+    let (height, difficulty, best_hash, mempool_count, hd_enabled, wallets_json, portfolio_json) =
+        if let Some(hit) = cached_snapshot {
+            hit
+        } else {
+            let store_opt = if unlocked {
+                ctx.get_unlocked_wallets().ok()
+            } else {
+                None
+            };
+            let chain = {
+                let _clock = ctx.chain_lock.lock().unwrap_or_else(|e| e.into_inner());
+                ctx.storage.load_chain().ok()
+            };
+            let (height, difficulty, best_hash, mempool_count) = match &chain {
+                Some(c) => {
+                    let tip = c.tip().ok();
+                    let diff = tip
+                        .map(|b| difficulty_ratio(b.header.bits, c.network.params().pow_limit_bits))
+                        .unwrap_or(1.0);
+                    (
+                        c.height(),
+                        diff,
+                        tip.map(Block::hash_hex).unwrap_or_default(),
+                        c.mempool.len(),
+                    )
+                }
+                None => (0, 1.0, String::new(), 0),
+            };
+            let (hd_enabled, wallets_json, portfolio_json) = match &store_opt {
+                Some(store) => {
+                    let wallets_vec: Vec<_> = store.wallets.values().collect();
+                    let scripts: Vec<Script> = wallets_vec
+                        .iter()
+                        .map(|w| w.script_pubkey().unwrap_or_default())
+                        .collect();
+                    let breakdowns = match &chain {
+                        Some(c) => wallet_balances(c, &scripts),
+                        None => vec![Default::default(); wallets_vec.len()],
+                    };
+                    let portfolio = sum_balances(&breakdowns);
+                    let list: Vec<Value> = wallets_vec
+                        .iter()
+                        .zip(breakdowns.iter())
+                        .map(|(w, b)| {
+                            json!({
+                                "label": w.label.clone().unwrap_or_else(|| "unnamed".into()),
+                                "address": w.address,
+                                "address_type": format!("{:?}", w.address_type),
+                                "derivation_path": w.derivation_path,
+                                "total_units": b.confirmed,
+                                "confirmed_units": b.confirmed,
+                                "spendable_units": b.spendable,
+                                "available_units": b.available,
+                                "immature_units": b.immature,
+                                "pending_in_units": b.pending_in,
+                                "pending_out_units": b.pending_out,
+                                "projected_units": b.projected,
+                                "total_formatted": format_coins(b.confirmed),
+                                "confirmed_formatted": format_coins(b.confirmed),
+                                "spendable_formatted": format_coins(b.spendable),
+                                "available_formatted": format_coins(b.available),
+                                "immature_formatted": format_coins(b.immature),
+                                "pending_in_formatted": format_coins(b.pending_in),
+                                "pending_out_formatted": format_coins(b.pending_out),
+                                "projected_formatted": format_coins(b.projected),
+                                "next_maturity_blocks": b.next_maturity_blocks,
+                                "utxo_count": b.utxo_count,
+                            })
+                        })
+                        .collect();
+                    let pjson = json!({
+                        "confirmed_units": portfolio.confirmed,
+                        "confirmed_formatted": format_coins(portfolio.confirmed),
+                        "available_units": portfolio.available,
+                        "available_formatted": format_coins(portfolio.available),
+                        "immature_units": portfolio.immature,
+                        "immature_formatted": format_coins(portfolio.immature),
+                        "pending_in_units": portfolio.pending_in,
+                        "pending_in_formatted": format_coins(portfolio.pending_in),
+                        "pending_out_units": portfolio.pending_out,
+                        "pending_out_formatted": format_coins(portfolio.pending_out),
+                        "projected_units": portfolio.projected,
+                        "projected_formatted": format_coins(portfolio.projected),
+                        "next_maturity_blocks": portfolio.next_maturity_blocks,
+                    });
+                    (store.hd_mnemonic.is_some(), list, pjson)
+                }
+                None => (false, Vec::new(), json!({})),
+            };
+            *ctx.balance_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(BalanceSnapshotCache {
+                    chain_revision: chain_rev,
+                    wallets_revision: wallets_rev,
+                    unlocked,
+                    height,
+                    difficulty,
+                    best_hash: best_hash.clone(),
+                    mempool_count,
+                    hd_enabled,
+                    wallets_json: wallets_json.clone(),
+                    portfolio_json: portfolio_json.clone(),
+                });
+            (
+                height,
+                difficulty,
+                best_hash,
+                mempool_count,
+                hd_enabled,
+                wallets_json,
+                portfolio_json,
+            )
+        };
 
     let (standalone_hd, standalone_fpr, standalone_accounts) = if unlocked {
-        match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+        match ctx.get_unlocked_vault() {
             Ok(v) => {
                 let list: Vec<Value> = v
                     .accounts
@@ -2927,7 +3394,7 @@ fn build_state(ctx: &AppContext) -> Value {
                         })
                     })
                     .collect();
-                (v.master_mnemonic.is_some(), v.master_fingerprint, list)
+                (v.master_mnemonic.is_some(), v.master_fingerprint.clone(), list)
             }
             Err(_) => (false, None, Vec::new()),
         }
@@ -2935,7 +3402,14 @@ fn build_state(ctx: &AppContext) -> Value {
         (false, None, Vec::new())
     };
 
-    let logs: Vec<String> = ctx.miner.logs.lock().unwrap().iter().cloned().collect();
+    let logs: Vec<String> = ctx
+        .miner
+        .logs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect();
 
     json!({
         "network": format!("{:?}", ctx.network),
@@ -2963,7 +3437,7 @@ fn build_state(ctx: &AppContext) -> Value {
             "hashes_total": ctx.miner.hashes_total.load(Ordering::Relaxed),
             "hashrate_hps": ctx.miner.hashrate_hps.load(Ordering::Relaxed),
             "blocks_found": ctx.miner.blocks_found.load(Ordering::Relaxed),
-            "payout_address": ctx.miner.payout_address.lock().unwrap().clone(),
+            "payout_address": ctx.miner.payout_address.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             "logs": logs,
         }
     })

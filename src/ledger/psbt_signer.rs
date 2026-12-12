@@ -235,6 +235,8 @@ pub fn build_unsigned_batch_psbt(
         let change_spk = bitcoin_script_from_address(change_address, network)?;
         let change_format = if change_spk.is_p2tr() {
             ScriptFormat::Taproot
+        } else if change_spk.is_p2wsh() {
+            ScriptFormat::P2wshMultisig
         } else if change_spk.is_p2wpkh() {
             ScriptFormat::NativeSegwit
         } else if change_spk.is_p2sh() {
@@ -338,12 +340,21 @@ pub fn build_unsigned_batch_psbt(
 
     for (idx, desc) in selected_descs.iter().enumerate() {
         let psbt_in = &mut psbt.inputs[idx];
-        psbt_in.witness_utxo = Some(TxOut {
-            value: Amount::from_sat(desc.value),
-            script_pubkey: desc.script_pubkey.clone(),
-        });
-        if let Some(ref prev_tx) = desc.non_witness_tx {
+        let is_legacy = desc.script_format == ScriptFormat::Legacy || desc.script_pubkey.is_p2pkh();
+        if is_legacy {
+            let prev_tx = desc.non_witness_tx.as_ref().ok_or_else(|| {
+                format!("legacy input {idx} requires non_witness_utxo (full previous transaction)")
+            })?;
             psbt_in.non_witness_utxo = Some(prev_tx.clone());
+            psbt_in.witness_utxo = None;
+        } else {
+            psbt_in.witness_utxo = Some(TxOut {
+                value: Amount::from_sat(desc.value),
+                script_pubkey: desc.script_pubkey.clone(),
+            });
+            if let Some(ref prev_tx) = desc.non_witness_tx {
+                psbt_in.non_witness_utxo = Some(prev_tx.clone());
+            }
         }
         if let Some(ref rs) = desc.redeem_script {
             psbt_in.redeem_script = Some(rs.clone());
@@ -582,34 +593,43 @@ pub fn sign_psbt_with_xpriv(
                 }
 
                 // Script-path spend for any leaves listed in `tap_key_origins`.
-                for leaf_hash in leaves {
-                    let owns_leaf = psbt.inputs[idx].tap_scripts.values().any(|(script, ver)| {
-                        TapLeafHash::from_script(script, *ver) == leaf_hash
-                            && script_contains_xonly(script, &xpk)
-                    });
-                    if !owns_leaf {
-                        return Err(format!(
-                            "derived taproot key does not own leaf script for input {idx}"
-                        ));
+                if !leaves.is_empty() {
+                    if spk.as_bytes().len() != 34 {
+                        return Err(format!("invalid P2TR scriptPubKey length for input {idx}"));
                     }
-                    let sighash = compute_taproot_sighash(
-                        idx,
-                        &mut cache,
-                        &prevouts,
-                        Some(leaf_hash),
-                        sighash_type,
-                    )?;
-                    let msg = Message::from_digest_slice(&sighash).map_err(|e| e.to_string())?;
-                    let kp = child.to_keypair(&secp);
-                    let sig = secp.sign_schnorr(&msg, &kp);
-                    psbt.inputs[idx].tap_script_sigs.insert(
-                        (xpk, leaf_hash),
-                        taproot::Signature {
-                            signature: sig,
+                    let spk_output_key = XOnlyPublicKey::from_slice(&spk.as_bytes()[2..34])
+                        .map_err(|e| format!("invalid P2TR output key for input {idx}: {e}"))?;
+                    for leaf_hash in leaves {
+                        let owns_leaf = psbt.inputs[idx].tap_scripts.iter().any(|(cb, (script, ver))| {
+                            cb.leaf_version == *ver
+                                && TapLeafHash::from_script(script, *ver) == leaf_hash
+                                && script_contains_xonly(script, &xpk)
+                                && cb.verify_taproot_commitment(&secp, spk_output_key, script)
+                        });
+                        if !owns_leaf {
+                            return Err(format!(
+                                "derived taproot key or control block commitment invalid for leaf script on input {idx}"
+                            ));
+                        }
+                        let sighash = compute_taproot_sighash(
+                            idx,
+                            &mut cache,
+                            &prevouts,
+                            Some(leaf_hash),
                             sighash_type,
-                        },
-                    );
-                    signed_count += 1;
+                        )?;
+                        let msg = Message::from_digest_slice(&sighash).map_err(|e| e.to_string())?;
+                        let kp = child.to_keypair(&secp);
+                        let sig = secp.sign_schnorr(&msg, &kp);
+                        psbt.inputs[idx].tap_script_sigs.insert(
+                            (xpk, leaf_hash),
+                            taproot::Signature {
+                                signature: sig,
+                                sighash_type,
+                            },
+                        );
+                        signed_count += 1;
+                    }
                 }
             }
             continue;
@@ -1232,5 +1252,170 @@ mod tests {
         .unwrap();
         // 80-byte OP_RETURN script is 83 bytes -> 8 + 1 + 83 = 92 vB -> +920 sat at 10 sat/vB
         assert_eq!(fee_with_80 - fee_no_memo, 920);
+    }
+
+    #[test]
+    fn taproot_script_path_verifies_control_block_commitment() {
+        use bitcoin::opcodes::all::OP_CHECKSIG;
+        use bitcoin::taproot::{LeafVersion, TaprootBuilder};
+
+        let secp = Secp256k1::new();
+        let master = test_xpriv();
+        let path = DerivationPath::from_str("m/86'/1'/0'/0/0").unwrap();
+        let child = master.derive_priv(&secp, &path).unwrap();
+        let leaf_xpk = child.to_keypair(&secp).x_only_public_key().0;
+
+        let internal_path = DerivationPath::from_str("m/86'/1'/0'/0/1").unwrap();
+        let internal_xpk = master
+            .derive_priv(&secp, &internal_path)
+            .unwrap()
+            .to_keypair(&secp)
+            .x_only_public_key()
+            .0;
+
+        let leaf_script = ScriptBuf::builder()
+            .push_x_only_key(&leaf_xpk)
+            .push_opcode(OP_CHECKSIG)
+            .into_script();
+        let leaf_hash = TapLeafHash::from_script(&leaf_script, LeafVersion::TapScript);
+        let spend_info = TaprootBuilder::new()
+            .add_leaf(0, leaf_script.clone())
+            .unwrap()
+            .finalize(&secp, internal_xpk)
+            .unwrap();
+        let valid_cb = spend_info
+            .control_block(&(leaf_script.clone(), LeafVersion::TapScript))
+            .unwrap();
+        let spk = ScriptBuf::new_p2tr_tweaked(spend_info.output_key());
+
+        let unsigned = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: bitcoin::Txid::from_byte_array([0x55; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(90_000),
+                script_pubkey: spk.clone(),
+            }],
+        };
+
+        // 1. Valid control block must sign cleanly
+        let mut psbt_ok = BitcoinPsbt::from_unsigned_tx(unsigned.clone()).unwrap();
+        psbt_ok.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: spk.clone(),
+        });
+        psbt_ok.inputs[0].tap_internal_key = Some(internal_xpk);
+        psbt_ok.inputs[0]
+            .tap_key_origins
+            .insert(leaf_xpk, (vec![leaf_hash], (master.fingerprint(&secp), path.clone())));
+        psbt_ok.inputs[0]
+            .tap_scripts
+            .insert(valid_cb.clone(), (leaf_script.clone(), LeafVersion::TapScript));
+        assert_eq!(sign_psbt_with_xpriv(&mut psbt_ok, &master).unwrap(), 1);
+
+        // 2. Forged control block (flipped parity) must be rejected
+        let mut bad_cb = valid_cb;
+        bad_cb.output_key_parity = match bad_cb.output_key_parity {
+            bitcoin::secp256k1::Parity::Even => bitcoin::secp256k1::Parity::Odd,
+            bitcoin::secp256k1::Parity::Odd => bitcoin::secp256k1::Parity::Even,
+        };
+        let mut psbt_bad = BitcoinPsbt::from_unsigned_tx(unsigned).unwrap();
+        psbt_bad.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: spk,
+        });
+        psbt_bad.inputs[0].tap_internal_key = Some(internal_xpk);
+        psbt_bad.inputs[0]
+            .tap_key_origins
+            .insert(leaf_xpk, (vec![leaf_hash], (master.fingerprint(&secp), path)));
+        psbt_bad.inputs[0]
+            .tap_scripts
+            .insert(bad_cb, (leaf_script, LeafVersion::TapScript));
+        assert!(sign_psbt_with_xpriv(&mut psbt_bad, &master).is_err());
+    }
+
+    #[test]
+    fn legacy_p2pkh_psbt_requires_non_witness_utxo_and_omits_witness_utxo() {
+        let spk = ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::from_byte_array([0x77; 20]));
+        let addr = address_from_bitcoin_script(&spk, Network::Regtest).unwrap();
+        let prev_tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: bitcoin::Txid::from_byte_array([0xaa; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: spk.clone(),
+            }],
+        };
+
+        let mut inp = PsbtInputDescriptor {
+            txid: prev_tx.compute_txid().to_byte_array(),
+            vout: 0,
+            value: 100_000,
+            height: 1,
+            script_pubkey: spk,
+            script_format: ScriptFormat::Legacy,
+            non_witness_tx: None,
+            redeem_script: None,
+            witness_script: None,
+            bip32_derivations: Vec::new(),
+            tap_internal_key: None,
+            tap_key_origins: Vec::new(),
+        };
+
+        // Missing non_witness_tx must error
+        assert!(build_unsigned_psbt(
+            &[inp.clone()],
+            &addr,
+            50_000,
+            2,
+            &addr,
+            None,
+            None,
+            &[],
+            true,
+            0,
+            None,
+            PickingStrategy::Merge,
+            Network::Regtest,
+        )
+        .is_err());
+
+        // With non_witness_tx, PSBT sets non_witness_utxo and omits witness_utxo
+        inp.non_witness_tx = Some(prev_tx);
+        let (psbt, _) = build_unsigned_psbt(
+            &[inp],
+            &addr,
+            50_000,
+            2,
+            &addr,
+            None,
+            None,
+            &[],
+            true,
+            0,
+            None,
+            PickingStrategy::Merge,
+            Network::Regtest,
+        )
+        .unwrap();
+        assert!(psbt.inputs[0].non_witness_utxo.is_some());
+        assert!(psbt.inputs[0].witness_utxo.is_none());
     }
 }

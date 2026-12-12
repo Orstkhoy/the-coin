@@ -57,6 +57,7 @@ import com.thecoin.wallet.crypto.CoinAddress
 import com.thecoin.wallet.crypto.CoinParams
 import com.thecoin.wallet.crypto.formatCoins
 import com.thecoin.wallet.data.LocalWallet
+import com.thecoin.wallet.network.ExplorerClient
 import com.thecoin.wallet.ui.AppUiState
 import com.thecoin.wallet.ui.AppViewModel
 import com.thecoin.wallet.ui.WalletWithBalance
@@ -260,7 +261,7 @@ fun WalletScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "Configure custom Explorer HTTP API and TCP P2P seed endpoints. Defaults to Mainnet v2.",
+                        "Configure custom Explorer HTTPS API and TCP P2P seed endpoints. Defaults to Mainnet v2.",
                         style = MaterialTheme.typography.bodySmall,
                         color = p.soft,
                     )
@@ -321,9 +322,10 @@ fun WalletScreen(
                         val url = endpointUrlInput.trim()
                         val host = endpointHostInput.trim()
                         val parsedPort = endpointPortInput.trim().toIntOrNull()
+                        val urlErr = runCatching { ExplorerClient.normalizeBaseUrl(url) }.exceptionOrNull()?.message
                         when {
-                            !(url.startsWith("http://") || url.startsWith("https://")) ->
-                                endpointError = "Explorer URL must start with http:// or https://"
+                            urlErr != null ->
+                                endpointError = urlErr
                             host.isEmpty() ->
                                 endpointError = "P2P seed host cannot be empty"
                             parsedPort == null || parsedPort !in 1..65535 ->

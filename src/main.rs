@@ -9,11 +9,11 @@ use the_coin::blockchain::Blockchain;
 use the_coin::constants::{format_coins, parse_coins, Network, COIN_NAME, COIN_TICKER};
 use the_coin::crypto::{decode_address, hash_to_hex, is_valid_address, AddressType, DecodedAddress};
 use the_coin::difficulty::difficulty_ratio;
-use the_coin::explorer::{run_explorer, run_explorer_with_state};
+use the_coin::explorer::{run_explorer, run_explorer_with_relay};
 use the_coin::merkle::verify_merkle_proof;
 use the_coin::network::{
-    broadcast_block, broadcast_tx, run_node, run_node_with_state, sync_from_peer,
-    sync_mempool_from_peer,
+    broadcast_block, broadcast_tx, relay_channel, run_node, run_node_with_state_and_relay,
+    sync_from_peer, sync_mempool_from_peer,
 };
 use the_coin::rpc::run_rpc_server;
 use the_coin::script::Script;
@@ -35,7 +35,7 @@ struct Cli {
     #[arg(long, global = true, default_value = "regtest")]
     network: String,
 
-    /// Passphrase for unlocking/saving an encrypted wallet file.
+    /// Passphrase for unlocking/saving an encrypted wallet file (or set THE_COIN_WALLET_PASSPHRASE).
     #[arg(long, global = true)]
     wallet_passphrase: Option<String>,
 
@@ -167,8 +167,9 @@ enum WalletCommands {
     },
     /// Encrypt the local wallet file at rest using ChaCha20-Poly1305 + PBKDF2.
     Encrypt {
+        /// Encryption passphrase (or set THE_COIN_WALLET_PASSPHRASE).
         #[arg(long)]
-        passphrase: String,
+        passphrase: Option<String>,
     },
     /// List all locally stored wallets.
     List,
@@ -213,7 +214,11 @@ fn run() -> Result<(), String> {
     let cli = Cli::parse();
     let network = Network::parse(&cli.network)?;
     let storage = Storage::new(&cli.data_dir);
-    let pass = cli.wallet_passphrase.as_deref();
+    let env_passphrase = std::env::var("THE_COIN_WALLET_PASSPHRASE")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let wallet_passphrase = cli.wallet_passphrase.or(env_passphrase);
+    let pass = wallet_passphrase.as_deref();
 
     match cli.command {
         Commands::Init { miner } => {
@@ -279,11 +284,18 @@ fn run() -> Result<(), String> {
                     println!("  Public Key: {}", w.public_key_hex);
                 }
                 WalletCommands::Encrypt { passphrase } => {
+                    let secret = passphrase
+                        .or_else(|| wallet_passphrase.clone())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "passphrase required: pass --passphrase or set THE_COIN_WALLET_PASSPHRASE"
+                                .to_string()
+                        })?;
                     storage
-                        .save_wallets(&wallets, Some(&passphrase))
+                        .save_wallets(&wallets, Some(&secret))
                         .map_err(|e| e.to_string())?;
                     println!(
-                        "Wallet file encrypted with ChaCha20-Poly1305 + PBKDF2! Pass `--wallet-passphrase` on future wallet commands."
+                        "Wallet file encrypted with ChaCha20-Poly1305 + PBKDF2! Pass `--wallet-passphrase` or set `THE_COIN_WALLET_PASSPHRASE` on future wallet commands."
                     );
                 }
                 WalletCommands::List => {
@@ -488,19 +500,29 @@ fn run() -> Result<(), String> {
                 format!("0.0.0.0:{port}")
             });
             let p2p_relay_addr = loopback_relay_addr(&p2p_listen);
+            let (relay_handle, relay_rx) = relay_channel();
+            let p2p_relay_handle = relay_handle.clone();
             let shared_state = Arc::new(Mutex::new(chain));
             let p2p_state = Arc::clone(&shared_state);
             let p2p_storage = storage.clone();
             std::thread::spawn(move || {
-                if let Err(e) = run_node_with_state(&p2p_listen, peers, p2p_storage, p2p_state) {
+                if let Err(e) = run_node_with_state_and_relay(
+                    &p2p_listen,
+                    peers,
+                    p2p_storage,
+                    p2p_state,
+                    p2p_relay_handle,
+                    relay_rx,
+                ) {
                     eprintln!("[Serve][P2P] Error: {e}");
                 }
             });
-            run_explorer_with_state(
+            run_explorer_with_relay(
                 &web_addr,
                 storage,
                 Some(shared_state),
                 Some(p2p_relay_addr),
+                Some(relay_handle),
             )?;
         }
 
@@ -596,7 +618,7 @@ fn run() -> Result<(), String> {
         }
 
         Commands::Rpc { listen } => {
-            run_rpc_server(&listen, storage, cli.wallet_passphrase)?;
+            run_rpc_server(&listen, storage, wallet_passphrase)?;
         }
 
         Commands::Sync { peer } => {

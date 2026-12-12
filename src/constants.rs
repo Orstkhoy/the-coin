@@ -52,7 +52,7 @@ pub const GENESIS_MESSAGE: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Network {
-    /// Production-like consensus parameters (10-min blocks, 2016 retarget, 6-block coinbase maturity).
+    /// Production-like consensus parameters (10-min blocks, 12 retarget, 6-block coinbase maturity).
     Mainnet,
     /// Testnet parameters (faster retarget, lower PoW floor).
     Testnet,
@@ -73,12 +73,14 @@ impl Network {
         }
     }
 
-    /// Public consensus upgrades require an agreed activation height. Regtest exercises
-    /// the upgraded rules starting with the first spendable block.
+    /// Concrete consensus upgrade activation heights:
+    /// - `Mainnet` activates at height `100_000` so historical blocks (`1..100_000`) preserve
+    ///   legacy retarget and verification behavior.
+    /// - `Testnet` and `Regtest` activate at height `1` (the first spendable block).
     pub fn audit_rules_height(self) -> Option<u64> {
         match self {
-            Self::Mainnet | Self::Testnet => None,
-            Self::Regtest => Some(1),
+            Self::Mainnet => Some(100_000),
+            Self::Testnet | Self::Regtest => Some(1),
         }
     }
 

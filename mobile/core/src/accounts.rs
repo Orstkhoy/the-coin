@@ -7,7 +7,7 @@ use the_coin::{ledger::{client::wallet::WalletPubKey, networks::to_bitcoin_netwo
 pub(super) fn secret(v:&Value)->Result<StandaloneVault>{
     let phrase=string(v,"phrase")?.split_whitespace().collect::<Vec<_>>().join(" ");
     if !matches!(phrase.split_whitespace().count(),12|24){return Err("Enter a 12- or 24-word BIP39 phrase".into());}
-    Ok(StandaloneVault{master_mnemonic:Some(phrase),..Default::default()})
+    { let mut v = StandaloneVault::default(); v.master_mnemonic = Some(phrase); Ok(v) }
 }
 fn key(v:&Value,net:Network)->Result<PrivateKey>{
     let k=PrivateKey::from_wif(string(v,"wif")?).map_err(|_|"Invalid WIF")?;

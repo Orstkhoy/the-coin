@@ -20,30 +20,40 @@ jobs:
             node_artifact: the-coin-linux-x86_64
             wallet_artifact: the-coin-wallet-linux-x86_64
             miner_artifact: the-coin-miner-linux-x86_64
+            checksum_artifact: SHA256SUMS-linux-x86_64.txt
             ext: ""
           - os: windows-latest
             node_artifact: the-coin-windows-x86_64.exe
             wallet_artifact: the-coin-wallet-windows-x86_64.exe
             miner_artifact: the-coin-miner-windows-x86_64.exe
+            checksum_artifact: SHA256SUMS-windows-x86_64.txt
             ext: ".exe"
           - os: macos-latest
             node_artifact: the-coin-macos-arm64
             wallet_artifact: the-coin-wallet-macos-arm64
             miner_artifact: the-coin-miner-macos-arm64
+            checksum_artifact: SHA256SUMS-macos-arm64.txt
             ext: ""
 
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace
-      - run: cargo build --release --bins
-      - name: Package binaries
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked --bins
+      - name: Package binaries and SHA256SUMS
         shell: bash
         run: |
+          set -euo pipefail
           cp target/release/the-coin${{ matrix.ext }} ${{ matrix.node_artifact }}
           cp target/release/the-coin-wallet${{ matrix.ext }} ${{ matrix.wallet_artifact }}
           cp target/release/the-coin-miner${{ matrix.ext }} ${{ matrix.miner_artifact }}
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum ${{ matrix.node_artifact }} ${{ matrix.wallet_artifact }} ${{ matrix.miner_artifact }} > ${{ matrix.checksum_artifact }}
+          else
+            shasum -a 256 ${{ matrix.node_artifact }} ${{ matrix.wallet_artifact }} ${{ matrix.miner_artifact }} > ${{ matrix.checksum_artifact }}
+          fi
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
@@ -52,6 +62,7 @@ jobs:
             ${{ matrix.node_artifact }}
             ${{ matrix.wallet_artifact }}
             ${{ matrix.miner_artifact }}
+            ${{ matrix.checksum_artifact }}
 
   android:
     permissions:
@@ -63,23 +74,38 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
       - name: Install Android SDK Platform 36
         run: |
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
       - name: Run Android Unit Tests & Build Release APK
         working-directory: android
         run: |
+          set -euo pipefail
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleRelease --no-daemon
-      - name: Package Android APK
+          for attempt in 1 2 3; do
+            if ./gradlew testDebugUnitTest assembleRelease --no-daemon; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "Gradle build failed after 3 attempts"
+              exit 1
+            fi
+            sleep $((attempt * 15))
+          done
+      - name: Package Android APK and SHA256SUM
         run: |
+          set -euo pipefail
           APK=$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)
           cp "$APK" the-coin-android.apk
+          sha256sum the-coin-android.apk > SHA256SUMS-android.txt
       - name: Publish Android APK to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: the-coin-android.apk
+          files: |
+            the-coin-android.apk
+            SHA256SUMS-android.txt
 
   mobile-wallet:
     permissions:
@@ -95,12 +121,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mobile/core
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk
+        run: cargo install cargo-ndk --locked
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
       - name: Install Mobile Dependencies, Typecheck & Bundle
         working-directory: mobile
         run: |
@@ -115,16 +145,30 @@ jobs:
       - name: Prebuild & Assemble LedgerHQ Mobile Android APK
         working-directory: mobile
         run: |
+          set -euo pipefail
           npx expo prebuild --platform android --no-install
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
-      - name: Package LedgerHQ Mobile Android APK
+          for attempt in 1 2 3; do
+            if ./gradlew assembleRelease --no-daemon; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "Gradle build failed after 3 attempts"
+              exit 1
+            fi
+            sleep $((attempt * 15))
+          done
+      - name: Package LedgerHQ Mobile Android APK and SHA256SUM
         run: |
+          set -euo pipefail
           APK=$(ls mobile/android/app/build/outputs/apk/release/*.apk | head -n 1)
           cp "$APK" the-coin-mobile-ledger-android-unsigned.apk
+          sha256sum the-coin-mobile-ledger-android-unsigned.apk > SHA256SUMS-mobile-android.txt
       - name: Publish LedgerHQ Mobile Android APK to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: the-coin-mobile-ledger-android-unsigned.apk
+          files: |
+            the-coin-mobile-ledger-android-unsigned.apk
+            SHA256SUMS-mobile-android.txt

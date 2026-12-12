@@ -3,6 +3,7 @@
 mod miner;
 
 use clap::Parser;
+use sha2::{Digest, Sha256};
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -51,7 +52,7 @@ const MAX_CONCURRENT_HTTP: usize = 32;
 struct HttpConnGuard(Arc<AtomicUsize>);
 impl Drop for HttpConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -117,10 +118,26 @@ struct Cli {
 }
 
 struct WalletStateCache {
-    key: (String, usize, usize), // (tip_hash, mempool_len, wallet_count)
+    key: (String, u64, [u8; 32], u64), // (tip_hash, mempool_revision, mempool_txids_hash, wallet_store_revision)
     wallets_json: Vec<Value>,
     portfolio: BalanceBreakdown,
     activity_json: Vec<Value>,
+}
+
+fn mempool_txids_digest(chain: &Blockchain) -> [u8; 32] {
+    let mut txids: Vec<[u8; 32]> = chain
+        .mempool
+        .transactions()
+        .into_iter()
+        .map(|tx| tx.txid())
+        .collect();
+    txids.sort_unstable();
+    let mut hasher = Sha256::new();
+    hasher.update((txids.len() as u64).to_le_bytes());
+    for id in txids {
+        hasher.update(id);
+    }
+    hasher.finalize().into()
 }
 
 struct AppContext {
@@ -135,7 +152,10 @@ struct AppContext {
     unlock_backoff: Mutex<(u32, Option<Instant>)>,
     /// In-memory cache of the unlocked WalletStore so 1-second UI polls never re-run 100k PBKDF2 rounds.
     cached_wallets: Mutex<Option<WalletStore>>,
-    /// Cached wallet balances & activity keyed by `(tip_hash, mempool_len, wallet_count)` so `/api/state` is O(1) between blocks.
+    /// Monotonic revision counters for mempool and wallet store mutations so RBF replacements and label edits invalidate caches.
+    mempool_revision: AtomicU64,
+    wallet_store_revision: AtomicU64,
+    /// Cached wallet balances & activity keyed by `(tip_hash, mempool_revision, mempool_txids_hash, wallet_store_revision)` so `/api/state` is O(1) between blocks.
     wallet_cache: Mutex<Option<WalletStateCache>>,
     miner: Arc<MinerState>,
     shutdown: Arc<AtomicBool>,
@@ -167,6 +187,8 @@ impl AppContext {
             .save_wallets(store, active_pass.as_deref())
             .map_err(|e| e.to_string())?;
         *self.cached_wallets.lock().unwrap() = Some(store.clone());
+        self.wallet_store_revision.fetch_add(1, Ordering::AcqRel);
+        *self.wallet_cache.lock().unwrap() = None;
         if let Some(p) = new_pass {
             let mut guard = self.passphrase.lock().unwrap();
             if let Some(ref mut old) = *guard {
@@ -313,6 +335,7 @@ fn sync_chain_and_mempool(ctx: &AppContext) -> Result<(bool, usize, u64), String
         if !mempool_txs.is_empty() {
             mempool_added = absorb_transactions(&mut guard, mempool_txs);
             if mempool_added > 0 {
+                ctx.mempool_revision.fetch_add(1, Ordering::AcqRel);
                 dirty = true;
             }
         }
@@ -377,6 +400,8 @@ fn main() {
         passphrase: Mutex::new(None),
         unlock_backoff: Mutex::new((0, None)),
         cached_wallets: Mutex::new(initial_wallets),
+        mempool_revision: AtomicU64::new(0),
+        wallet_store_revision: AtomicU64::new(0),
         wallet_cache: Mutex::new(None),
         miner: Arc::new(MinerState::new()),
         shutdown: Arc::new(AtomicBool::new(false)),
@@ -452,7 +477,16 @@ fn main() {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    if active_http.load(Ordering::Relaxed) >= MAX_CONCURRENT_HTTP {
+                    let acquired = active_http
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            if cur < MAX_CONCURRENT_HTTP {
+                                Some(cur + 1)
+                            } else {
+                                None
+                            }
+                        })
+                        .is_ok();
+                    if !acquired {
                         send_json(
                             &mut stream,
                             "503 Service Unavailable",
@@ -460,7 +494,6 @@ fn main() {
                         );
                         continue;
                     }
-                    active_http.fetch_add(1, Ordering::Relaxed);
                     let guard = HttpConnGuard(Arc::clone(&active_http));
                     let c = Arc::clone(&server_ctx);
                     thread::spawn(move || {
@@ -1078,6 +1111,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         *guard = Some(req.passphrase);
                     }
                     *ctx.cached_wallets.lock().unwrap() = Some(store);
+                    ctx.wallet_store_revision.fetch_add(1, Ordering::AcqRel);
                     *ctx.wallet_cache.lock().unwrap() = None;
                     ctx.miner
                         .log("info", format!("Vault unlocked ({count} wallet(s) loaded)."));
@@ -1118,6 +1152,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 *guard = None;
             }
             *ctx.cached_wallets.lock().unwrap() = None;
+            ctx.wallet_store_revision.fetch_add(1, Ordering::AcqRel);
             *ctx.wallet_cache.lock().unwrap() = None;
             ctx.miner.log("info", "Wallet vault locked.");
             send_json(stream, "200 OK", &json!({ "locked": true }));
@@ -1278,6 +1313,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             }
             let _ = ctx.storage.save_chain(&guard);
             drop(guard);
+            ctx.mempool_revision.fetch_add(1, Ordering::AcqRel);
             *ctx.wallet_cache.lock().unwrap() = None;
 
             let (peer_ack, peer_accepted) = match ctx.peer.as_deref() {
@@ -1536,7 +1572,12 @@ fn build_state(ctx: &AppContext) -> Value {
 
         let (hd_on, wlist, portfolio, activity_list) = match &store_opt {
             Some(store) => {
-                let cache_key = (best.clone(), mp_count, store.wallets.len());
+                let cache_key = (
+                    best.clone(),
+                    ctx.mempool_revision.load(Ordering::Acquire),
+                    mempool_txids_digest(&guard),
+                    ctx.wallet_store_revision.load(Ordering::Acquire),
+                );
                 let cached_hit = {
                     let cache_guard = ctx.wallet_cache.lock().unwrap();
                     cache_guard.as_ref().and_then(|c| {

@@ -6,7 +6,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY vendor ./vendor
 COPY mobile/core ./mobile/core
 COPY src ./src
-RUN cargo build --release --bins
+RUN cargo build --release --locked --bin the-coin
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \

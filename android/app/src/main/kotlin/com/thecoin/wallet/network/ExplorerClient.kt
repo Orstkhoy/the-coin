@@ -17,6 +17,8 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody
+import okio.Buffer
 import java.util.concurrent.TimeUnit
 
 @Serializable
@@ -142,6 +144,33 @@ private data class BroadcastRequestDto(
 class ExplorerClient(
     baseUrl: String = CoinParams.DEFAULT_EXPLORER_URL,
 ) {
+    companion object {
+        const val MAX_RESPONSE_BYTES: Long = 12L * 1024L * 1024L
+
+        fun normalizeBaseUrl(url: String): String {
+            val trimmed = url.trim().trimEnd('/')
+            require(trimmed.startsWith("https://", ignoreCase = true)) {
+                "Explorer URL must use https://"
+            }
+            val authority = trimmed.substringAfter("://").substringBefore('/')
+            require(!authority.contains('@')) {
+                "Explorer URL must not contain embedded credentials"
+            }
+            val parsed = trimmed.toHttpUrl()
+            require(parsed.isHttps) { "Explorer URL must use https://" }
+            require(parsed.username.isEmpty() && parsed.password.isEmpty()) {
+                "Explorer URL must not contain embedded credentials"
+            }
+            require(parsed.encodedQuery == null) {
+                "Explorer URL must not contain query parameters"
+            }
+            require(parsed.encodedFragment == null) {
+                "Explorer URL must not contain a fragment"
+            }
+            return parsed.toString().trimEnd('/')
+        }
+    }
+
     @Volatile
     private var currentBaseUrl: String = normalizeBaseUrl(baseUrl)
 
@@ -158,15 +187,6 @@ class ExplorerClient(
         currentBaseUrl = normalizeBaseUrl(url)
     }
 
-    private fun normalizeBaseUrl(url: String): String {
-        val trimmed = url.trim().trimEnd('/')
-        require(trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-            "Explorer URL must start with http:// or https://"
-        }
-        trimmed.toHttpUrl()
-        return trimmed
-    }
-
     private fun buildUrl(vararg segments: String): HttpUrl {
         val builder = currentBaseUrl.toHttpUrl().newBuilder()
         for (segment in segments) {
@@ -175,10 +195,31 @@ class ExplorerClient(
         return builder.build()
     }
 
+    private fun readBoundedBody(body: ResponseBody?): String {
+        if (body == null) return ""
+        val contentLength = body.contentLength()
+        if (contentLength > MAX_RESPONSE_BYTES) {
+            error("Explorer response exceeds maximum size (${MAX_RESPONSE_BYTES / (1024 * 1024)} MB)")
+        }
+        val source = body.source()
+        val buffer = Buffer()
+        var total = 0L
+        while (true) {
+            val toRead = minOf(8192L, MAX_RESPONSE_BYTES - total + 1L)
+            val read = source.read(buffer, toRead)
+            if (read == -1L) break
+            total += read
+            if (total > MAX_RESPONSE_BYTES) {
+                error("Explorer response exceeds maximum size (${MAX_RESPONSE_BYTES / (1024 * 1024)} MB)")
+            }
+        }
+        return buffer.readString(Charsets.UTF_8)
+    }
+
     private fun getString(vararg segments: String): String {
         val req = Request.Builder().url(buildUrl(*segments)).get().build()
         http.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
+            val body = readBoundedBody(res.body)
             if (!res.isSuccessful) {
                 val errMsg = runCatching {
                     json.parseToJsonElement(body).jsonObject["error"]?.jsonPrimitive?.content
@@ -214,7 +255,7 @@ class ExplorerClient(
         val payload = json.encodeToString(BroadcastRequestDto(hex = rawHex)).toRequestBody(media)
         val req = Request.Builder().url(buildUrl("api", "tx")).post(payload).build()
         http.newCall(req).execute().use { res ->
-            val body = res.body?.string().orEmpty()
+            val body = readBoundedBody(res.body)
             if (!res.isSuccessful) {
                 val errMsg = runCatching {
                     json.parseToJsonElement(body).jsonObject["error"]?.jsonPrimitive?.content

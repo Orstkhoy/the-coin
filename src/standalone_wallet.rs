@@ -35,14 +35,14 @@ use ledger_bitcoin_client::SignPsbtYieldedObject;
 use miniscript::{Descriptor, DescriptorPublicKey};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 use serde_json::{json, Value};
 
 use crate::blockchain::Blockchain;
 use crate::constants::{format_coins, Network};
 use crate::crypto::{sha256d, AddressType};
 use crate::hd_wallet::{
-    decrypt_with_passphrase, encrypt_with_passphrase, generate_mnemonic, mnemonic_to_seed,
+    decrypt_with_passphrase, encrypt_with_passphrase, generate_mnemonic, mnemonic_to_seed_zeroizing,
     EncryptedBlob,
 };
 use crate::ledger::coin_select::{output_vbytes_for_script_len, PickingStrategy, ScriptFormat};
@@ -93,9 +93,8 @@ impl AccountScheme {
         match self {
             Self::LegacyBip44 => ScriptFormat::Legacy,
             Self::NestedSegwitBip49 => ScriptFormat::NestedSegwit,
-            Self::NativeSegwitBip84 | Self::MultisigBip388 | Self::CustomPolicy => {
-                ScriptFormat::NativeSegwit
-            }
+            Self::NativeSegwitBip84 | Self::CustomPolicy => ScriptFormat::NativeSegwit,
+            Self::MultisigBip388 => ScriptFormat::P2wshMultisig,
             Self::TaprootBip86 => ScriptFormat::Taproot,
         }
     }
@@ -138,6 +137,8 @@ pub struct DiscoveredUtxo {
     pub vout: u32,
     pub value: u64,
     pub height: u64,
+    #[serde(default)]
+    pub confirmations: u64,
     pub is_coinbase: bool,
     pub spendable: bool,
     pub address: String,
@@ -176,6 +177,17 @@ pub struct WalletAccount {
     /// Frozen outpoints (`"txid:vout"`) excluded from automatic coin selection.
     #[serde(default)]
     pub frozen_outpoints: BTreeSet<String>,
+}
+
+impl Drop for WalletAccount {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.imported_privkey_hex {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.ledger_hmac_hex {
+            s.zeroize();
+        }
+    }
 }
 
 impl fmt::Debug for WalletAccount {
@@ -280,12 +292,14 @@ impl WalletAccount {
                 .imported_privkey_hex
                 .as_deref()
                 .ok_or("imported WIF account missing private key")?;
-            let pk_bytes: [u8; 32] = hex::decode(pk_hex)
-                .map_err(|e| e.to_string())?
-                .try_into()
-                .map_err(|_| "private key must be 32 bytes".to_string())?;
+            let pk_raw = Zeroizing::new(hex::decode(pk_hex).map_err(|e| e.to_string())?);
+            let pk_bytes = Zeroizing::new(
+                <[u8; 32]>::try_from(pk_raw.as_slice())
+                    .map_err(|_| "private key must be 32 bytes".to_string())?,
+            );
             let secp = Secp256k1::new();
-            let sk = bitcoin::secp256k1::SecretKey::from_slice(&pk_bytes).map_err(|e| e.to_string())?;
+            let mut sk = bitcoin::secp256k1::SecretKey::from_slice(&pk_bytes[..])
+                .map_err(|e| e.to_string())?;
             let pk = bitcoin::PublicKey::new(sk.public_key(&secp));
             let spk = match self.scheme {
                 AccountScheme::LegacyBip44 => ScriptBuf::new_p2pkh(&pk.pubkey_hash()),
@@ -304,6 +318,17 @@ impl WalletAccount {
                 }
                 _ => ScriptBuf::new_p2wpkh(&pk.wpubkey_hash().map_err(|e| e.to_string())?),
             };
+            let tap_internal_key_hex = if self.scheme == AccountScheme::TaprootBip86 {
+                Some(hex::encode(
+                    bitcoin::key::Keypair::from_secret_key(&secp, &sk)
+                        .x_only_public_key()
+                        .0
+                        .serialize(),
+                ))
+            } else {
+                None
+            };
+            sk.non_secure_erase();
             let address = address_from_bitcoin_script(&spk, self.network)?;
             return Ok(DerivedAccountAddress {
                 address,
@@ -312,16 +337,7 @@ impl WalletAccount {
                 index: 0,
                 full_path: None,
                 pubkey_hex: Some(hex::encode(pk.to_bytes())),
-                tap_internal_key_hex: if self.scheme == AccountScheme::TaprootBip86 {
-                    Some(hex::encode(
-                        bitcoin::key::Keypair::from_secret_key(&secp, &sk)
-                            .x_only_public_key()
-                            .0
-                            .serialize(),
-                    ))
-                } else {
-                    None
-                },
+                tap_internal_key_hex,
             });
         }
 
@@ -435,6 +451,14 @@ pub struct StandaloneVault {
     /// BIP-329 labels keyed by `"type:ref"` (e.g. `"addr:coin1..."`, `"tx:<txid>"`, `"output:<txid>:<vout>"`).
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+}
+
+impl Drop for StandaloneVault {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.master_mnemonic {
+            s.zeroize();
+        }
+    }
 }
 
 impl fmt::Debug for StandaloneVault {
@@ -575,15 +599,18 @@ impl StandaloneVault {
     ) -> Result<String, String> {
         let phrase = match mnemonic {
             Some(p) => {
-                let _ = mnemonic_to_seed(&p, bip39_passphrase).map_err(|e| e.to_string())?;
+                let _ = mnemonic_to_seed_zeroizing(&p, bip39_passphrase).map_err(|e| e.to_string())?;
                 p.trim().to_string()
             }
             None => generate_mnemonic(word_count).map_err(|e| e.to_string())?,
         };
-        let seed = mnemonic_to_seed(&phrase, bip39_passphrase).map_err(|e| e.to_string())?;
+        let seed = mnemonic_to_seed_zeroizing(&phrase, bip39_passphrase).map_err(|e| e.to_string())?;
         let secp = Secp256k1::new();
-        let master = Xpriv::new_master(to_bitcoin_network(network), &seed).map_err(|e| e.to_string())?;
-        self.master_fingerprint = Some(master.fingerprint(&secp).to_string());
+        let mut master = Xpriv::new_master(to_bitcoin_network(network), &seed[..]).map_err(|e| e.to_string())?;
+        let fpr_str = master.fingerprint(&secp).to_string();
+        master.private_key.non_secure_erase();
+        std::hint::black_box(std::mem::replace(&mut master.chain_code, bitcoin::bip32::ChainCode::from([0u8; 32])));
+        self.master_fingerprint = Some(fpr_str);
         self.master_mnemonic = Some(phrase.clone());
         Ok(phrase)
     }
@@ -597,8 +624,8 @@ impl StandaloneVault {
             .master_mnemonic
             .as_deref()
             .ok_or("no BIP39 mnemonic initialized in vault — run `init` or `restore` first")?;
-        let seed = mnemonic_to_seed(phrase, bip39_passphrase).map_err(|e| e.to_string())?;
-        Xpriv::new_master(to_bitcoin_network(network), &seed).map_err(|e| e.to_string())
+        let seed = mnemonic_to_seed_zeroizing(phrase, bip39_passphrase).map_err(|e| e.to_string())?;
+        Xpriv::new_master(to_bitcoin_network(network), &seed[..]).map_err(|e| e.to_string())
     }
 
     /// Create a new standard BIP-44/49/84/86 software HD account using Ledger's `WalletPolicy` format.
@@ -617,10 +644,10 @@ impl StandaloneVault {
             .master_mnemonic
             .as_deref()
             .ok_or("no BIP39 mnemonic initialized in vault — run `init` first")?;
-        let seed = mnemonic_to_seed(phrase, bip39_passphrase).map_err(|e| e.to_string())?;
+        let seed = mnemonic_to_seed_zeroizing(phrase, bip39_passphrase).map_err(|e| e.to_string())?;
         let path_str = scheme.default_account_path(network, account_index);
         let path = DerivationPath::from_str(&path_str).map_err(|e| e.to_string())?;
-        let (fpr, xpub) = derive_account_xpub(&seed, &path, network)?;
+        let (fpr, xpub) = derive_account_xpub(&seed[..], &path, network)?;
         let path_no_m = path_str.strip_prefix("m/").unwrap_or(&path_str);
         let key_expr = format!("[{fpr}/{path_no_m}]{xpub}");
 
@@ -786,13 +813,15 @@ impl StandaloneVault {
         if self.accounts.contains_key(name) {
             return Err(format!("account '{name}' already exists"));
         }
-        let priv_bytes = if secret.trim().len() == 64 && hex::decode(secret.trim()).is_ok() {
-            let raw = hex::decode(secret.trim()).unwrap();
-            let arr: [u8; 32] = raw.try_into().unwrap();
-            arr
-        } else {
-            decode_wif(secret.trim())?.0
-        };
+        let priv_bytes = Zeroizing::new(
+            if secret.trim().len() == 64 && hex::decode(secret.trim()).is_ok() {
+                let raw = Zeroizing::new(hex::decode(secret.trim()).unwrap());
+                let arr: [u8; 32] = raw.as_slice().try_into().unwrap();
+                arr
+            } else {
+                decode_wif(secret.trim())?.0
+            },
+        );
         let account = WalletAccount {
             name: name.to_string(),
             scheme,
@@ -845,6 +874,8 @@ impl StandaloneVault {
             .remove(old_name)
             .ok_or_else(|| format!("account '{old_name}' not found in standalone vault"))?;
         acct.name = new_trimmed.to_string();
+        // BIP-388 registration HMACs commit to the wallet policy name; clear any stale HMAC on rename.
+        acct.ledger_hmac_hex = None;
         self.accounts.insert(new_trimmed.to_string(), acct);
         Ok(())
     }
@@ -948,20 +979,22 @@ pub fn encode_wif(privkey: &[u8; 32], network: Network) -> String {
         Network::Mainnet => 0x80u8,
         Network::Testnet | Network::Regtest => 0xefu8,
     };
-    let mut payload = Vec::with_capacity(38);
+    let mut payload = Zeroizing::new(Vec::with_capacity(38));
     payload.push(version);
     payload.extend_from_slice(privkey);
     payload.push(0x01); // compressed pubkey flag
     let chk = sha256d(&payload);
     payload.extend_from_slice(&chk[..4]);
-    bs58::encode(payload).into_string()
+    bs58::encode(&*payload).into_string()
 }
 
 /// Decode a compressed or uncompressed Base58Check WIF private key.
 pub fn decode_wif(wif: &str) -> Result<([u8; 32], bool, Network), String> {
-    let bytes = bs58::decode(wif.trim())
-        .into_vec()
-        .map_err(|e| format!("invalid WIF base58: {e}"))?;
+    let bytes = Zeroizing::new(
+        bs58::decode(wif.trim())
+            .into_vec()
+            .map_err(|e| format!("invalid WIF base58: {e}"))?,
+    );
     if bytes.len() != 37 && bytes.len() != 38 {
         return Err("invalid WIF decoded length".into());
     }
@@ -1004,6 +1037,7 @@ pub struct BackendUtxo {
     pub vout: u32,
     pub value: u64,
     pub height: u64,
+    pub confirmations: u64,
     pub is_coinbase: bool,
     pub spendable: bool,
 }
@@ -1019,8 +1053,12 @@ impl ChainBackend {
                 } else {
                     Blockchain::init_canonical_genesis(network)
                 };
-                if sync_from_peer(peer, &mut chain).unwrap_or(false) {
-                    let _ = storage.save_chain(&chain);
+                if sync_from_peer(peer, &mut chain)
+                    .map_err(|e| format!("P2P peer sync from {peer} failed: {e}"))?
+                {
+                    storage
+                        .save_chain(&chain)
+                        .map_err(|e| format!("failed to persist synced chain: {e}"))?;
                 }
                 Ok(chain.height())
             }
@@ -1082,11 +1120,19 @@ impl ChainBackend {
                             .get("spendable")
                             .and_then(|x| x.as_bool())
                             .unwrap_or(true);
+                        let confirmations = if height > 0 {
+                            u.pointer("/status/confirmations")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(1)
+                        } else {
+                            0
+                        };
                         out.push(BackendUtxo {
                             txid,
                             vout,
                             value,
                             height,
+                            confirmations,
                             is_coinbase,
                             spendable,
                         });
@@ -1110,7 +1156,15 @@ impl ChainBackend {
             Self::JsonRpc(url) => {
                 let res = rpc_call(url, "scantxoutset", json!(["start", [addr]]))?;
                 let out = parse_scantxoutset_unspents(&res, network);
-                let had_history = !out.is_empty();
+                let had_history = if !out.is_empty() {
+                    true
+                } else {
+                    rpc_call(url, "getreceivedbyaddress", json!([addr, 0]))
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .map(|amt| amt > 0.0)
+                        .unwrap_or(false)
+                };
                 Ok((out, had_history))
             }
         }
@@ -1124,6 +1178,11 @@ impl ChainBackend {
                 for b in &chain.blocks {
                     if let Some(tx) = b.transactions.iter().find(|t| t.txid_hex() == txid) {
                         return Ok(Some(tx.to_bitcoin_hex()));
+                    }
+                }
+                for entry in chain.mempool.entries.values() {
+                    if entry.tx.txid_hex() == txid {
+                        return Ok(Some(entry.tx.to_bitcoin_hex()));
                     }
                 }
                 Ok(None)
@@ -1224,19 +1283,61 @@ fn utxos_from_chain(chain: &Blockchain, addr: &str) -> Result<(Vec<BackendUtxo>,
     let spk = crate::script::Script::from_address(addr, chain.network).map_err(|e| e.to_string())?;
     let maturity = chain.network.params().coinbase_maturity;
     let tip_h = chain.height();
+
+    // Collect all outpoints currently spent by unconfirmed mempool transactions.
+    let mut mempool_spent: HashSet<crate::transaction::OutPoint> = HashSet::new();
+    for entry in chain.mempool.entries.values() {
+        for inp in &entry.tx.inputs {
+            mempool_spent.insert(crate::transaction::OutPoint::new(
+                inp.prev_txid,
+                inp.prev_vout,
+            ));
+        }
+    }
+
     let utxos = chain.utxo_set.find_by_script(&spk);
-    let out: Vec<BackendUtxo> = utxos
+    let mut out: Vec<BackendUtxo> = utxos
         .into_iter()
+        .filter(|(op, _)| !mempool_spent.contains(op))
         .map(|(op, e)| BackendUtxo {
             txid: crate::crypto::hash_to_hex(&op.txid),
             vout: op.vout,
             value: e.output.value,
             height: e.height,
+            confirmations: tip_h.saturating_sub(e.height).saturating_add(1),
             is_coinbase: e.is_coinbase,
             spendable: !e.is_coinbase || (tip_h + 1).saturating_sub(e.height) >= maturity,
         })
         .collect();
+
+    let mut had_mempool_history = false;
+    for entry in chain.mempool.entries.values() {
+        for (vout, txout) in entry.tx.outputs.iter().enumerate() {
+            if txout.script_pubkey != spk {
+                continue;
+            }
+            had_mempool_history = true;
+            if txout.script_pubkey.is_op_return() {
+                continue;
+            }
+            let op = crate::transaction::OutPoint::new(entry.txid, vout as u32);
+            if mempool_spent.contains(&op) {
+                continue;
+            }
+            out.push(BackendUtxo {
+                txid: crate::crypto::hash_to_hex(&entry.txid),
+                vout: vout as u32,
+                value: txout.value,
+                height: 0,
+                confirmations: 0,
+                is_coinbase: false,
+                spendable: true,
+            });
+        }
+    }
+
     let had_history = !out.is_empty()
+        || had_mempool_history
         || chain
             .blocks
             .iter()
@@ -1297,17 +1398,83 @@ fn parse_scantxoutset_unspents(res: &Value, network: Network) -> Vec<BackendUtxo
                     .map(|tip_h| (tip_h + 1).saturating_sub(height) >= maturity)
                     .unwrap_or(false),
             };
+            let confirmations = if height > 0 {
+                tip_height
+                    .map(|tip_h| tip_h.saturating_sub(height).saturating_add(1))
+                    .unwrap_or(1)
+            } else {
+                0
+            };
             out.push(BackendUtxo {
                 txid: u.get("txid").and_then(|x| x.as_str()).unwrap_or("").into(),
                 vout: u.get("vout").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                 value: u.get("amount_units").and_then(|x| x.as_u64()).unwrap_or(0),
                 height,
+                confirmations,
                 is_coinbase,
                 spendable,
             });
         }
     }
     out
+}
+
+fn parse_scantxoutset_unspents_by_address(
+    res: &Value,
+    network: Network,
+) -> HashMap<String, Vec<BackendUtxo>> {
+    let tip_height = res.get("height").and_then(|x| x.as_u64());
+    let maturity = network.params().coinbase_maturity;
+    let mut grouped: HashMap<String, Vec<BackendUtxo>> = HashMap::new();
+    if let Some(items) = res.get("unspents").and_then(|v| v.as_array()) {
+        for u in items {
+            let addr = u
+                .get("address")
+                .and_then(|x| x.as_str())
+                .map(String::from)
+                .or_else(|| {
+                    u.get("scriptPubKey")
+                        .and_then(|x| x.as_str())
+                        .and_then(|h| hex::decode(h).ok())
+                        .and_then(|b| {
+                            address_from_bitcoin_script(&ScriptBuf::from_bytes(b), network).ok()
+                        })
+                });
+            let Some(addr) = addr else {
+                continue;
+            };
+            let height = u.get("height").and_then(|x| x.as_u64()).unwrap_or(0);
+            let is_coinbase = u
+                .get("coinbase")
+                .or_else(|| u.get("is_coinbase"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let spendable = match u.get("spendable").and_then(|x| x.as_bool()) {
+                Some(s) => s,
+                None if !is_coinbase => true,
+                None => tip_height
+                    .map(|tip_h| (tip_h + 1).saturating_sub(height) >= maturity)
+                    .unwrap_or(false),
+            };
+            let confirmations = if height > 0 {
+                tip_height
+                    .map(|tip_h| tip_h.saturating_sub(height).saturating_add(1))
+                    .unwrap_or(1)
+            } else {
+                0
+            };
+            grouped.entry(addr).or_default().push(BackendUtxo {
+                txid: u.get("txid").and_then(|x| x.as_str()).unwrap_or("").into(),
+                vout: u.get("vout").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                value: u.get("amount_units").and_then(|x| x.as_u64()).unwrap_or(0),
+                height,
+                confirmations,
+                is_coinbase,
+                spendable,
+            });
+        }
+    }
+    grouped
 }
 
 struct LocalChainIndex {
@@ -1326,20 +1493,61 @@ impl LocalChainIndex {
                 }
             }
         }
+
+        let mut mempool_spent: HashSet<crate::transaction::OutPoint> = HashSet::new();
+        for entry in chain.mempool.entries.values() {
+            for inp in &entry.tx.inputs {
+                mempool_spent.insert(crate::transaction::OutPoint::new(
+                    inp.prev_txid,
+                    inp.prev_vout,
+                ));
+            }
+            for out in &entry.tx.outputs {
+                historical_scripts.insert(out.script_pubkey.to_bytes());
+            }
+        }
+
         let maturity = chain.network.params().coinbase_maturity;
         let tip_h = chain.height();
         let mut utxos_by_script: HashMap<Vec<u8>, Vec<BackendUtxo>> = HashMap::new();
         for (op, e) in &chain.utxo_set.utxos {
+            if mempool_spent.contains(op) {
+                continue;
+            }
             let key = e.output.script_pubkey.to_bytes();
             utxos_by_script.entry(key).or_default().push(BackendUtxo {
                 txid: crate::crypto::hash_to_hex(&op.txid),
                 vout: op.vout,
                 value: e.output.value,
                 height: e.height,
+                confirmations: tip_h.saturating_sub(e.height).saturating_add(1),
                 is_coinbase: e.is_coinbase,
                 spendable: !e.is_coinbase || (tip_h + 1).saturating_sub(e.height) >= maturity,
             });
         }
+
+        for entry in chain.mempool.entries.values() {
+            for (vout, out) in entry.tx.outputs.iter().enumerate() {
+                if out.script_pubkey.is_op_return() {
+                    continue;
+                }
+                let op = crate::transaction::OutPoint::new(entry.txid, vout as u32);
+                if mempool_spent.contains(&op) {
+                    continue;
+                }
+                let key = out.script_pubkey.to_bytes();
+                utxos_by_script.entry(key).or_default().push(BackendUtxo {
+                    txid: crate::crypto::hash_to_hex(&entry.txid),
+                    vout: vout as u32,
+                    value: out.value,
+                    height: 0,
+                    confirmations: 0,
+                    is_coinbase: false,
+                    spendable: true,
+                });
+            }
+        }
+
         Self {
             chain,
             historical_scripts,
@@ -1360,6 +1568,11 @@ impl LocalChainIndex {
         for b in &self.chain.blocks {
             if let Some(tx) = b.transactions.iter().find(|t| t.txid_hex() == txid) {
                 return Some(tx.to_bitcoin_hex());
+            }
+        }
+        for entry in self.chain.mempool.entries.values() {
+            if entry.tx.txid_hex() == txid {
+                return Some(entry.tx.to_bitcoin_hex());
             }
         }
         None
@@ -1385,8 +1598,12 @@ pub fn sync_account(
             } else {
                 Blockchain::init_canonical_genesis(account.network)
             };
-            if sync_from_peer(peer, &mut chain).unwrap_or(false) {
-                let _ = storage.save_chain(&chain);
+            if sync_from_peer(peer, &mut chain)
+                .map_err(|e| format!("P2P peer sync from {peer} failed: {e}"))?
+            {
+                storage
+                    .save_chain(&chain)
+                    .map_err(|e| format!("failed to persist synced chain: {e}"))?;
             }
             let h = chain.height();
             (h, Some(LocalChainIndex::from_chain(chain)))
@@ -1394,6 +1611,8 @@ pub fn sync_account(
         _ => (backend.current_height(account.network)?, None),
     };
     let mut discovered = Vec::new();
+    let needs_raw_tx = account.scheme == AccountScheme::LegacyBip44
+        || account.scheme == AccountScheme::NestedSegwitBip49;
 
     if account.keystore == KeystoreKind::ImportedWif {
         let addr = account.derive_address(false, 0)?;
@@ -1403,7 +1622,7 @@ pub fn sync_account(
             backend.address_utxos(&addr.address, account.network)?
         };
         for u in utxos {
-            let raw_tx_hex = if account.scheme == AccountScheme::LegacyBip44 {
+            let raw_tx_hex = if needs_raw_tx {
                 if let Some(ref index) = local_index {
                     index.raw_tx_hex(&u.txid)
                 } else {
@@ -1417,6 +1636,7 @@ pub fn sync_account(
                 vout: u.vout,
                 value: u.value,
                 height: u.height,
+                confirmations: u.confirmations,
                 is_coinbase: u.is_coinbase,
                 spendable: u.spendable,
                 address: addr.address.clone(),
@@ -1424,6 +1644,72 @@ pub fn sync_account(
                 index: 0,
                 raw_tx_hex,
             });
+        }
+    } else if let ChainBackend::JsonRpc(rpc_url) = backend {
+        // Batched `scantxoutset` discovery for JSON-RPC backends: scanning in chunks past
+        // `current_next.max(100) + gap` avoids stopping early when 20+ consecutive addresses
+        // have been completely spent (since `scantxoutset` only reports unspent outputs).
+        let gap = gap_limit.max(1);
+        let batch_size = gap.max(50);
+        for is_change in [false, true] {
+            let current_next = if is_change {
+                account.next_change_index
+            } else {
+                account.next_receive_index
+            };
+            let min_scan_end = current_next.max(100).saturating_add(gap);
+            let mut idx = 0u32;
+            let mut empty_streak = 0u32;
+            let mut highest_used: Option<u32> = None;
+
+            while empty_streak < gap || idx < min_scan_end {
+                let mut batch_addrs: Vec<(u32, String)> = Vec::with_capacity(batch_size as usize);
+                for _ in 0..batch_size {
+                    let derived = account.derive_address(is_change, idx)?;
+                    batch_addrs.push((idx, derived.address));
+                    idx = idx.saturating_add(1);
+                }
+                let addr_list: Vec<&str> = batch_addrs.iter().map(|(_, a)| a.as_str()).collect();
+                let res = rpc_call(rpc_url, "scantxoutset", json!(["start", addr_list]))?;
+                let mut grouped = parse_scantxoutset_unspents_by_address(&res, account.network);
+
+                for (addr_idx, addr_str) in batch_addrs {
+                    let utxos = grouped.remove(&addr_str).unwrap_or_default();
+                    if !utxos.is_empty() {
+                        highest_used = Some(addr_idx);
+                        empty_streak = 0;
+                        for u in utxos {
+                            let raw_tx_hex = if needs_raw_tx {
+                                backend.raw_tx_hex(&u.txid).ok().flatten()
+                            } else {
+                                None
+                            };
+                            discovered.push(DiscoveredUtxo {
+                                txid: u.txid,
+                                vout: u.vout,
+                                value: u.value,
+                                height: u.height,
+                                confirmations: u.confirmations,
+                                is_coinbase: u.is_coinbase,
+                                spendable: u.spendable,
+                                address: addr_str.clone(),
+                                is_change,
+                                index: addr_idx,
+                                raw_tx_hex,
+                            });
+                        }
+                    } else {
+                        empty_streak = empty_streak.saturating_add(1);
+                    }
+                }
+            }
+            if let Some(h) = highest_used {
+                if is_change {
+                    account.next_change_index = account.next_change_index.max(h + 1);
+                } else {
+                    account.next_receive_index = account.next_receive_index.max(h + 1);
+                }
+            }
         }
     } else {
         let gap = gap_limit.max(1);
@@ -1442,9 +1728,7 @@ pub fn sync_account(
                     highest_used = Some(idx);
                     empty_streak = 0;
                     for u in utxos {
-                        let raw_tx_hex = if account.scheme == AccountScheme::LegacyBip44
-                            || account.scheme == AccountScheme::NestedSegwitBip49
-                        {
+                        let raw_tx_hex = if needs_raw_tx {
                             if let Some(ref index) = local_index {
                                 index.raw_tx_hex(&u.txid)
                             } else {
@@ -1458,6 +1742,7 @@ pub fn sync_account(
                             vout: u.vout,
                             value: u.value,
                             height: u.height,
+                            confirmations: u.confirmations,
                             is_coinbase: u.is_coinbase,
                             spendable: u.spendable,
                             address: addr.address.clone(),
@@ -1482,6 +1767,14 @@ pub fn sync_account(
     }
 
     account.utxo_cache = discovered;
+    let live_outpoints: HashSet<String> = account
+        .utxo_cache
+        .iter()
+        .map(|u| WalletAccount::outpoint_key(&u.txid, u.vout))
+        .collect();
+    account
+        .frozen_outpoints
+        .retain(|op| live_outpoints.contains(op));
     account.last_synced_height = height;
     Ok(account.cached_balance())
 }
@@ -1851,6 +2144,28 @@ pub fn create_psbt_for_account_mut(
     )
 }
 
+fn is_change_derivation_path(path: &DerivationPath) -> bool {
+    let steps = path.as_ref();
+    let len = steps.len();
+    if len < 2 {
+        return false;
+    }
+    matches!(
+        (steps[len - 2], steps[len - 1]),
+        (ChildNumber::Normal { index: 1 }, ChildNumber::Normal { .. })
+    )
+}
+
+fn psbt_output_is_change(pout: &bitcoin::psbt::Output) -> bool {
+    pout.bip32_derivation
+        .values()
+        .any(|(_, path)| is_change_derivation_path(path))
+        || pout
+            .tap_key_origins
+            .values()
+            .any(|(_, (_, path))| is_change_derivation_path(path))
+}
+
 /// Create a BIP-125 RBF fee-bump replacement PSBT from an existing PSBT.
 /// Validates that the original PSBT signals RBF and that the new fee strictly increases,
 /// lowers existing change (or drops dust change), adds additional spendable non-frozen
@@ -1915,7 +2230,10 @@ pub fn create_rbf_bump_psbt_mut(
             .ok_or_else(|| "input value overflow".to_string())?;
 
         let mut cloned_in = txin.clone();
-        cloned_in.sequence = bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME;
+        // Preserve existing BIP-68 CSV relative timelock or RBF sequences (< 0xfffffffe).
+        if cloned_in.sequence.0 >= 0xffff_fffe {
+            cloned_in.sequence = bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME;
+        }
         cloned_in.script_sig = ScriptBuf::new();
         cloned_in.witness = bitcoin::Witness::new();
         new_tx_ins.push(cloned_in);
@@ -1930,19 +2248,42 @@ pub fn create_rbf_bump_psbt_mut(
     }
 
     let mut orig_out_total: u64 = 0;
+    for txout in &orig_tx.output {
+        orig_out_total = orig_out_total
+            .checked_add(txout.value.to_sat())
+            .ok_or_else(|| "output value overflow".to_string())?;
+    }
+
+    // Identify at most ONE change output: prefer the last output whose PSBT derivation path
+    // lies on the internal change branch (`.../1/*`). For `ImportedWif` (which has no BIP32
+    // derivation metadata), fall back to the last output paying the account's own scriptPubKey.
+    // Every other output (including self-transfers to receive addresses) is preserved intact.
+    let mut change_idx: Option<usize> = None;
+    for (idx, pout) in original_psbt.outputs.iter().enumerate() {
+        if psbt_output_is_change(pout) {
+            change_idx = Some(idx);
+        }
+    }
+    if change_idx.is_none() && account.keystore == KeystoreKind::ImportedWif {
+        let wif_spk = account.derive_address(false, 0)?.script_pubkey;
+        for (idx, txout) in orig_tx.output.iter().enumerate() {
+            let pout = &original_psbt.outputs[idx];
+            if pout.bip32_derivation.is_empty()
+                && pout.tap_key_origins.is_empty()
+                && txout.script_pubkey == wif_spk
+            {
+                change_idx = Some(idx);
+            }
+        }
+    }
+
     let mut external_outputs: Vec<(bitcoin::TxOut, bitcoin::psbt::Output)> = Vec::new();
     let mut existing_change: Option<(bitcoin::TxOut, bitcoin::psbt::Output)> = None;
-
     for (idx, txout) in orig_tx.output.iter().enumerate() {
-        let val = txout.value.to_sat();
-        orig_out_total = orig_out_total
-            .checked_add(val)
-            .ok_or_else(|| "output value overflow".to_string())?;
         let pout = original_psbt.outputs[idx].clone();
-        let is_change = !pout.bip32_derivation.is_empty() || !pout.tap_key_origins.is_empty();
-        if is_change && existing_change.is_none() {
+        if change_idx == Some(idx) {
             existing_change = Some((txout.clone(), pout));
-        } else if !is_change {
+        } else {
             external_outputs.push((txout.clone(), pout));
         }
     }
@@ -2020,10 +2361,15 @@ pub fn create_rbf_bump_psbt_mut(
     let mut extra_iter = extra_utxos.into_iter();
 
     loop {
-        let req_fee_no_change = vbytes_no_change(new_tx_ins.len())?
+        let vsize_nc = vbytes_no_change(new_tx_ins.len())?;
+        let req_fee_no_change = vsize_nc
             .checked_mul(new_fee_rate_sat_per_vb)
             .ok_or_else(|| "fee overflow".to_string())?;
-        let min_required_fee = req_fee_no_change.max(orig_fee.saturating_add(1));
+        // BIP-125 Rule 4: replacement fee >= orig_fee + new_vsize (min incremental relay rate 1 sat/vB)
+        let bip125_min_nc = orig_fee
+            .checked_add(vsize_nc)
+            .ok_or_else(|| "BIP-125 fee overflow".to_string())?;
+        let min_required_fee = req_fee_no_change.max(bip125_min_nc);
         if current_in_total >= external_out_total.saturating_add(min_required_fee) {
             break;
         }
@@ -2034,6 +2380,14 @@ pub fn create_rbf_bump_psbt_mut(
             ));
         };
         let desc = build_input_descriptor_for_utxo(account, u, &secp)?;
+        let is_legacy_input =
+            desc.script_format == ScriptFormat::Legacy || desc.script_pubkey.is_p2pkh();
+        if is_legacy_input && desc.non_witness_tx.is_none() {
+            return Err(format!(
+                "extra Legacy P2PKH UTXO {}:{} missing required non_witness_utxo",
+                u.txid, u.vout
+            ));
+        }
         new_tx_ins.push(bitcoin::TxIn {
             previous_output: bitcoin::OutPoint {
                 txid: bitcoin::Txid::from_byte_array(desc.txid),
@@ -2044,10 +2398,14 @@ pub fn create_rbf_bump_psbt_mut(
             witness: bitcoin::Witness::new(),
         });
         let mut pin = bitcoin::psbt::Input {
-            witness_utxo: Some(bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(desc.value),
-                script_pubkey: desc.script_pubkey,
-            }),
+            witness_utxo: if is_legacy_input {
+                None
+            } else {
+                Some(bitcoin::TxOut {
+                    value: bitcoin::Amount::from_sat(desc.value),
+                    script_pubkey: desc.script_pubkey,
+                })
+            },
             non_witness_utxo: desc.non_witness_tx,
             redeem_script: desc.redeem_script,
             witness_script: desc.witness_script,
@@ -2066,9 +2424,15 @@ pub fn create_rbf_bump_psbt_mut(
             .ok_or_else(|| "input sum overflow".to_string())?;
     }
 
-    let req_fee_with_change = vbytes_with_change(new_tx_ins.len())?
+    let vsize_wc = vbytes_with_change(new_tx_ins.len())?;
+    let req_fee_with_change = vsize_wc
         .checked_mul(new_fee_rate_sat_per_vb)
         .ok_or_else(|| "fee overflow".to_string())?;
+    let bip125_min_wc = orig_fee
+        .checked_add(vsize_wc)
+        .ok_or_else(|| "BIP-125 fee overflow".to_string())?;
+    let effective_fee_wc = req_fee_with_change.max(bip125_min_wc);
+
     let mut new_tx_outs: Vec<bitcoin::TxOut> = Vec::with_capacity(external_outputs.len() + 1);
     let mut new_psbt_outs: Vec<bitcoin::psbt::Output> =
         Vec::with_capacity(external_outputs.len() + 1);
@@ -2077,18 +2441,19 @@ pub fn create_rbf_bump_psbt_mut(
         new_psbt_outs.push(pout);
     }
 
-    let (final_fee, change_index_advanced) = if current_in_total
+    let (final_fee, final_vsize, change_index_advanced) = if current_in_total
         >= external_out_total
-            .saturating_add(req_fee_with_change)
+            .saturating_add(effective_fee_wc)
             .saturating_add(crate::utxo::DUST_LIMIT_UNITS)
-        && req_fee_with_change > orig_fee
+        && (effective_fee_wc as u128) * (orig_est_vbytes as u128)
+            > (orig_fee as u128) * (vsize_wc as u128)
     {
-        let change_val = current_in_total - external_out_total - req_fee_with_change;
+        let change_val = current_in_total - external_out_total - effective_fee_wc;
         if let Some((mut ch_txout, ch_pout)) = existing_change {
             ch_txout.value = bitcoin::Amount::from_sat(change_val);
             new_tx_outs.push(ch_txout);
             new_psbt_outs.push(ch_pout);
-            (req_fee_with_change, false)
+            (effective_fee_wc, vsize_wc, false)
         } else {
             new_tx_outs.push(bitcoin::TxOut {
                 value: bitcoin::Amount::from_sat(change_val),
@@ -2112,19 +2477,54 @@ pub fn create_rbf_bump_psbt_mut(
             } else {
                 false
             };
-            (req_fee_with_change, advanced)
+            (effective_fee_wc, vsize_wc, advanced)
         }
     } else {
+        let vsize_nc = vbytes_no_change(new_tx_ins.len())?;
         let actual_fee = current_in_total
             .checked_sub(external_out_total)
             .ok_or_else(|| "insufficient inputs for outputs".to_string())?;
-        if actual_fee <= orig_fee {
+        let bip125_min_nc = orig_fee
+            .checked_add(vsize_nc)
+            .ok_or_else(|| "BIP-125 fee overflow".to_string())?;
+        if actual_fee < bip125_min_nc {
             return Err(format!(
-                "replacement fee ({actual_fee} units) must strictly exceed original fee ({orig_fee} units)"
+                "replacement fee ({actual_fee} units) violates BIP-125 Rule 4 minimum ({bip125_min_nc} units)"
             ));
         }
-        (actual_fee, false)
+        if (actual_fee as u128) * (orig_est_vbytes as u128)
+            <= (orig_fee as u128) * (vsize_nc as u128)
+        {
+            return Err(format!(
+                "replacement fee rate ({actual_fee}/{vsize_nc}) must strictly exceed original rate ({orig_fee}/{orig_est_vbytes})"
+            ));
+        }
+        (actual_fee, vsize_nc, false)
     };
+
+    // Assert output-sum & BIP-125 Rule 4 invariants to guarantee zero accidental fund burning.
+    let new_out_total: u64 = new_tx_outs
+        .iter()
+        .try_fold(0u64, |acc, o| acc.checked_add(o.value.to_sat()))
+        .ok_or_else(|| "replacement output sum overflow".to_string())?;
+    if new_out_total < external_out_total {
+        return Err("RBF invariant violated: external outputs were reduced or dropped".into());
+    }
+    if current_in_total.checked_sub(new_out_total) != Some(final_fee) {
+        return Err("RBF invariant violated: input/output fee mismatch".into());
+    }
+    if final_fee < orig_fee.saturating_add(final_vsize) {
+        return Err(format!(
+            "RBF invariant violated: replacement fee ({final_fee}) below BIP-125 Rule 4 minimum ({})",
+            orig_fee.saturating_add(final_vsize)
+        ));
+    }
+    if (final_fee as u128) * (orig_est_vbytes as u128)
+        <= (orig_fee as u128) * (final_vsize as u128)
+    {
+        return Err("RBF invariant violated: replacement fee rate does not strictly exceed original rate".into());
+    }
+    debug_assert_eq!(current_in_total - new_out_total, final_fee);
 
     let unsigned_tx = BtcTransaction {
         version: orig_tx.version,
@@ -2446,6 +2846,7 @@ mod tests {
             vout: 0,
             value: 500_000,
             height: 1,
+            confirmations: 1,
             is_coinbase: false,
             spendable: true,
             address: recv0.address.clone(),
@@ -2645,6 +3046,7 @@ mod tests {
             vout: 0,
             value: 500_000,
             height: 1,
+            confirmations: 1,
             is_coinbase: false,
             spendable: true,
             address: r0.address.clone(),
@@ -2697,6 +3099,7 @@ mod tests {
             vout: 0,
             value: 50_000,
             height: 1,
+            confirmations: 1,
             is_coinbase: false,
             spendable: true,
             address: r0.address.clone(),
@@ -2709,6 +3112,7 @@ mod tests {
             vout: 1,
             value: 30_000,
             height: 2,
+            confirmations: 1,
             is_coinbase: false,
             spendable: true,
             address: r1.address.clone(),
@@ -2768,6 +3172,7 @@ mod tests {
             vout: 0,
             value: 200_000,
             height: 1,
+            confirmations: 1,
             is_coinbase: false,
             spendable: true,
             address: r0.address.clone(),
@@ -2780,6 +3185,7 @@ mod tests {
             vout: 0,
             value: 50_000,
             height: 2,
+            confirmations: 1,
             is_coinbase: false,
             spendable: true,
             address: r0.address.clone(),
@@ -2881,6 +3287,7 @@ mod tests {
             vout: 0,
             value: 100_000,
             height: 1,
+            confirmations: 1,
             is_coinbase: false,
             spendable: true,
             address: r0.address.clone(),
@@ -2893,6 +3300,7 @@ mod tests {
             vout: 0,
             value: 200_000,
             height: 2,
+            confirmations: 1,
             is_coinbase: false,
             spendable: true,
             address: r0.address.clone(),
@@ -2967,5 +3375,303 @@ mod tests {
         let deleted = vault.delete_account("new").unwrap();
         assert_eq!(deleted.name, "new");
         assert!(vault.accounts.is_empty());
+    }
+
+    #[test]
+    fn rbf_bump_self_transfer_preserves_internal_receive_output_and_burns_zero_funds() {
+        let mut vault = StandaloneVault::default();
+        vault.init_mnemonic(None, 12, "", Network::Regtest).unwrap();
+        let mut acct = vault
+            .create_hd_account("self-rbf", AccountScheme::NativeSegwitBip84, 0, "", Network::Regtest)
+            .unwrap();
+        let recv0 = acct.derive_address(false, 0).unwrap();
+        let recv1 = acct.derive_address(false, 1).unwrap();
+
+        acct.utxo_cache.push(DiscoveredUtxo {
+            txid: "aa".repeat(32),
+            vout: 0,
+            value: 500_000,
+            height: 1,
+            confirmations: 1,
+            is_coinbase: false,
+            spendable: true,
+            address: recv0.address.clone(),
+            is_change: false,
+            index: 0,
+            raw_tx_hex: None,
+        });
+
+        let (mut orig_psbt, orig_fee, change_used) = create_psbt_for_account_mut(
+            &mut acct,
+            &recv1.address,
+            300_000,
+            2,
+            true,
+            0,
+            None,
+            PickingStrategy::Merge,
+        )
+        .unwrap();
+        assert!(change_used);
+        assert_eq!(orig_psbt.unsigned_tx.output.len(), 2);
+
+        // Attach receive-chain BIP32 derivation metadata (.../0/1) to output 0 so BOTH outputs
+        // are internal wallet outputs (self-transfer + change).
+        let wpk = WalletPubKey::from_str(&acct.policy_keys[0]).unwrap();
+        let (fpr, acct_path) = wpk.source.unwrap();
+        let secp = Secp256k1::verification_only();
+        let child = wpk
+            .inner
+            .derive_pub(
+                &secp,
+                &[
+                    ChildNumber::from_normal_idx(0).unwrap(),
+                    ChildNumber::from_normal_idx(1).unwrap(),
+                ],
+            )
+            .unwrap();
+        let mut full_steps = acct_path.into_iter().copied().collect::<Vec<_>>();
+        full_steps.push(ChildNumber::from_normal_idx(0).unwrap());
+        full_steps.push(ChildNumber::from_normal_idx(1).unwrap());
+        orig_psbt.outputs[0]
+            .bip32_derivation
+            .insert(child.public_key, (fpr, DerivationPath::from(full_steps)));
+
+        let (bumped, new_fee, _) = create_rbf_bump_psbt_mut(&mut acct, &orig_psbt, 10).unwrap();
+        assert!(new_fee > orig_fee);
+        // Both outputs MUST remain intact: 300_000 self-transfer + reduced change (zero funds burned).
+        assert_eq!(bumped.unsigned_tx.output.len(), 2);
+        assert_eq!(bumped.unsigned_tx.output[0].value.to_sat(), 300_000);
+        assert_eq!(bumped.unsigned_tx.output[0].script_pubkey, recv1.script_pubkey);
+        assert_eq!(
+            bumped.unsigned_tx.output[1].value.to_sat(),
+            500_000 - 300_000 - new_fee
+        );
+        assert!(bumped.unsigned_tx.output[1].value.to_sat() > 190_000);
+    }
+
+    #[test]
+    fn rbf_bump_imported_wif_identifies_change_and_preserves_payment() {
+        let mut vault = StandaloneVault::default();
+        let priv_hex = "22".repeat(32);
+        let mut acct = vault
+            .import_wif_or_hex("wif-rbf", &priv_hex, AccountScheme::NativeSegwitBip84, Network::Regtest)
+            .unwrap();
+        let own = acct.derive_address(false, 0).unwrap();
+
+        // External destination from another key
+        let mut vault2 = StandaloneVault::default();
+        let other = vault2
+            .import_wif_or_hex("other", &"33".repeat(32), AccountScheme::NativeSegwitBip84, Network::Regtest)
+            .unwrap()
+            .derive_address(false, 0)
+            .unwrap();
+
+        acct.utxo_cache.push(DiscoveredUtxo {
+            txid: "bb".repeat(32),
+            vout: 0,
+            value: 200_000,
+            height: 1,
+            confirmations: 1,
+            is_coinbase: false,
+            spendable: true,
+            address: own.address.clone(),
+            is_change: false,
+            index: 0,
+            raw_tx_hex: None,
+        });
+
+        let (orig_psbt, orig_fee, _) = create_psbt_for_account_mut(
+            &mut acct,
+            &other.address,
+            100_000,
+            2,
+            true,
+            0,
+            None,
+            PickingStrategy::Merge,
+        )
+        .unwrap();
+        assert_eq!(orig_psbt.unsigned_tx.output.len(), 2);
+
+        let (bumped, new_fee, _) = create_rbf_bump_psbt_mut(&mut acct, &orig_psbt, 15).unwrap();
+        assert!(new_fee > orig_fee);
+        assert_eq!(bumped.unsigned_tx.output.len(), 2);
+        assert_eq!(bumped.unsigned_tx.output[0].value.to_sat(), 100_000);
+        assert_eq!(bumped.unsigned_tx.output[0].script_pubkey, other.script_pubkey);
+        assert_eq!(bumped.unsigned_tx.output[1].script_pubkey, own.script_pubkey);
+        assert_eq!(
+            bumped.unsigned_tx.output[1].value.to_sat(),
+            200_000 - 100_000 - new_fee
+        );
+    }
+
+    #[test]
+    fn rbf_bump_preserves_csv_relative_timelock_sequence() {
+        let mut vault = StandaloneVault::default();
+        vault.init_mnemonic(None, 12, "", Network::Regtest).unwrap();
+        let mut acct = vault
+            .create_hd_account("csv-rbf", AccountScheme::NativeSegwitBip84, 0, "", Network::Regtest)
+            .unwrap();
+        let recv0 = acct.derive_address(false, 0).unwrap();
+        let dest = acct.derive_address(false, 1).unwrap();
+
+        acct.utxo_cache.push(DiscoveredUtxo {
+            txid: "cc".repeat(32),
+            vout: 0,
+            value: 200_000,
+            height: 1,
+            confirmations: 1,
+            is_coinbase: false,
+            spendable: true,
+            address: recv0.address.clone(),
+            is_change: false,
+            index: 0,
+            raw_tx_hex: None,
+        });
+
+        let (mut orig_psbt, _, _) = create_psbt_for_account_mut(
+            &mut acct,
+            &dest.address,
+            100_000,
+            2,
+            true,
+            0,
+            None,
+            PickingStrategy::Merge,
+        )
+        .unwrap();
+        // Set a 144-block BIP-68 CSV relative timelock (which also signals RBF since < 0xfffffffe)
+        let csv_seq = bitcoin::Sequence::from_height(144);
+        orig_psbt.unsigned_tx.input[0].sequence = csv_seq;
+
+        let (bumped, _, _) = create_rbf_bump_psbt_mut(&mut acct, &orig_psbt, 10).unwrap();
+        assert_eq!(bumped.unsigned_tx.input[0].sequence, csv_seq);
+    }
+
+    #[test]
+    fn utxos_from_chain_and_sync_overlay_mempool_spends_and_unconfirmed_outputs() {
+        let dir = std::env::temp_dir().join(format!(
+            "the-coin-mempool-overlay-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut vault = StandaloneVault::default();
+        vault.init_mnemonic(None, 12, "", Network::Regtest).unwrap();
+        let mut acct = vault
+            .create_hd_account("mp-sync", AccountScheme::NativeSegwitBip84, 0, "", Network::Regtest)
+            .unwrap();
+        let recv0 = acct.derive_address(false, 0).unwrap();
+        let recv1 = acct.derive_address(false, 1).unwrap();
+
+        let storage = Storage::new(&dir);
+        let mut chain = Blockchain::init_canonical_genesis(Network::Regtest);
+        // Mine coinbase to recv0, then mine enough blocks for coinbase maturity.
+        chain.mine_block(&recv0.address).unwrap();
+        let maturity = Network::Regtest.params().coinbase_maturity;
+        let burn_addr = acct.derive_address(false, 10).unwrap().address;
+        for _ in 0..maturity {
+            chain.mine_block(&burn_addr).unwrap();
+        }
+        storage.save_chain(&chain).unwrap();
+
+        let backend = ChainBackend::LocalStorage(storage.clone());
+        sync_account(&mut acct, &backend, 5).unwrap();
+        let cb_utxo = acct
+            .utxo_cache
+            .iter()
+            .find(|u| u.address == recv0.address)
+            .expect("coinbase UTXO for recv0")
+            .clone();
+        assert!(cb_utxo.spendable);
+        assert!(cb_utxo.confirmations >= maturity);
+
+        // Build, sign, finalize, and admit a mempool tx spending recv0's coinbase to recv1.
+        let (mut psbt, _, _) = create_batch_psbt_for_account_mut(
+            &mut acct,
+            &[(recv1.address.clone(), 1_000_000)],
+            false,
+            2,
+            true,
+            0,
+            None,
+            PickingStrategy::Merge,
+            Some(&[format!("{}:{}", cb_utxo.txid, cb_utxo.vout)]),
+        )
+        .unwrap();
+        sign_psbt_for_account(&mut psbt, &acct, &vault, "").unwrap();
+        let btc_tx = finalize_psbt(&mut psbt).unwrap();
+        let tx = Transaction::from_bitcoin_tx(&btc_tx).unwrap();
+        let mempool_txid = tx.txid_hex();
+        chain.add_to_mempool(tx).unwrap();
+        storage.save_chain(&chain).unwrap();
+
+        // utxos_from_chain must exclude the mempool-spent coinbase on recv0
+        // and surface the unconfirmed output on recv1 with confirmations == 0.
+        let (r0_utxos, r0_hist) = utxos_from_chain(&chain, &recv0.address).unwrap();
+        assert!(r0_utxos.is_empty(), "mempool-spent UTXO must be excluded");
+        assert!(r0_hist);
+
+        let (r1_utxos, r1_hist) = utxos_from_chain(&chain, &recv1.address).unwrap();
+        assert_eq!(r1_utxos.len(), 1);
+        assert_eq!(r1_utxos[0].txid, mempool_txid);
+        assert_eq!(r1_utxos[0].value, 1_000_000);
+        assert_eq!(r1_utxos[0].confirmations, 0);
+        assert!(r1_hist);
+
+        // sync_account via LocalChainIndex must reflect the exact same mempool overlay.
+        sync_account(&mut acct, &backend, 5).unwrap();
+        assert!(acct
+            .utxo_cache
+            .iter()
+            .all(|u| !(u.txid == cb_utxo.txid && u.vout == cb_utxo.vout)));
+        let unconf = acct
+            .utxo_cache
+            .iter()
+            .find(|u| u.txid == mempool_txid && u.address == recv1.address)
+            .expect("unconfirmed mempool output surfaced");
+        assert_eq!(unconf.confirmations, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_account_clears_stale_ledger_hmac_and_sync_prunes_spent_frozen_outpoints() {
+        let mut vault = StandaloneVault::default();
+        vault.init_mnemonic(None, 12, "", Network::Regtest).unwrap();
+        vault
+            .create_hd_account("hw", AccountScheme::NativeSegwitBip84, 0, "", Network::Regtest)
+            .unwrap();
+        let acct = vault.resolve_account_mut("hw").unwrap();
+        acct.keystore = KeystoreKind::LedgerHardware;
+        acct.ledger_hmac_hex = Some("ab".repeat(32));
+
+        vault.rename_account("hw", "hw-renamed").unwrap();
+        assert!(vault
+            .resolve_account("hw-renamed")
+            .unwrap()
+            .ledger_hmac_hex
+            .is_none());
+
+        // Freeze a non-existent (spent) outpoint, then sync against an empty chain -> must be pruned.
+        let dir = std::env::temp_dir().join(format!(
+            "the-coin-prune-frozen-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let storage = Storage::new(&dir);
+        let chain = Blockchain::init_canonical_genesis(Network::Regtest);
+        storage.save_chain(&chain).unwrap();
+
+        let acct_mut = vault.resolve_account_mut("hw-renamed").unwrap();
+        let stale_op = format!("{}:0", "dd".repeat(32));
+        acct_mut.freeze_outpoint(&stale_op).unwrap();
+        assert!(acct_mut.frozen_outpoints.contains(&stale_op));
+
+        sync_account(acct_mut, &ChainBackend::LocalStorage(storage), 2).unwrap();
+        assert!(!acct_mut.frozen_outpoints.contains(&stale_op));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

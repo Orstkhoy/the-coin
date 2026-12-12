@@ -5,6 +5,7 @@
 //! - Bounded local HTTP/1.1 request parser with `100-continue` support
 //! - Cross-platform file-manager opener & millisecond monotonic-like clock
 
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -33,12 +34,12 @@ pub fn now_ms() -> u64 {
 }
 
 /// Constant-time byte-slice comparison to prevent timing side-channels on session tokens.
+/// Hashes both inputs with SHA-256 first so credential length is never leaked.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    let ha = Sha256::digest(a);
+    let hb = Sha256::digest(b);
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    for (&x, &y) in ha.iter().zip(hb.iter()) {
         diff |= x ^ y;
     }
     diff == 0
@@ -165,13 +166,15 @@ pub fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
         }
         let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => return None,
             Ok(n) => raw.extend_from_slice(&chunk[..n]),
         }
     }
 
-    let body = String::from_utf8_lossy(&raw[header_end..raw.len().min(header_end + content_length)])
-        .into_owned();
+    if raw.len().saturating_sub(header_end) < content_length {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&raw[header_end..header_end + content_length]).into_owned();
     Some(HttpRequest {
         method,
         path,
@@ -263,8 +266,16 @@ pub fn open_folder_in_file_manager(dir: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{Shutdown, TcpListener};
     use std::thread;
+
+    #[test]
+    fn constant_time_eq_handles_equal_and_different_lengths() {
+        assert!(constant_time_eq(b"secret-token-123", b"secret-token-123"));
+        assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
+        assert!(!constant_time_eq(b"short", b"much-longer-token"));
+        assert!(constant_time_eq(b"", b""));
+    }
 
     #[test]
     fn oversized_content_length_returns_413() {
@@ -284,6 +295,23 @@ mod tests {
         let mut resp = String::new();
         client.read_to_string(&mut resp).unwrap();
         assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn truncated_http_body_returns_none() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_http_request(&mut stream).is_none());
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"POST /api/test HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\n{\"a\":1}")
+            .unwrap();
+        let _ = client.shutdown(Shutdown::Write);
         server.join().unwrap();
     }
 }
