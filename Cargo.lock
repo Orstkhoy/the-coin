@@ -314,7 +314,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "coin-mobile"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "bitcoin",
  "hex",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "the-coin"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

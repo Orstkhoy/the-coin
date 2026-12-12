@@ -1,4 +1,4 @@
-# The Coin (`COIN`) v0.7.3
+# The Coin (`COIN`) v0.8.0
 
 A full-featured, ultra-scarce, fair-launch Bitcoin-architecture Layer-1 cryptocurrency built from scratch in Rust — with a **non-custodial iOS & Android LedgerHQ Mobile Wallet (`mobile/`)**, a **native Kotlin + Jetpack Compose Android Miner & Wallet App (`android/`)**, standalone **Desktop Miner & Wallet (`the-coin-miner`)**, **The Coin Studio (`the-coin-wallet`)**, and **Core Full Node & Zero-Knowledge Block Explorer (`the-coin`)**.
 
@@ -114,6 +114,7 @@ cd android
 
 ## Release History
 
+- **`v0.8.0`** — Full security & consensus audit hardening (PR #2), persisted `redb` UTXO table / O(N) mempool overlay / shared node state / Android miner lifecycle overhaul (PR #3), and major feature release (PR #4): `getblocktemplate` RPC, Prometheus `/metrics`, BIP-342 Tapscript opcodes & SigOps cost accounting, Studio batch `send-many` / Send Max / coin control & UTXO freezing / BIP-329 labels / one-click RBF `bump-fee` / `--fee-rate auto`, Mobile Send Max & onboarding QR scanner, and Android wallet rename/delete, custom endpoints & BIP-39 passphrase support.
 - **`v0.7.3`** — Fixed the `mobile-wallet` GitHub Actions release job (`cargo-ndk` + Android SDK/NDK/CMake installation) so `the-coin-mobile-ledger-android-unsigned.apk` builds and publishes cleanly alongside all desktop and Kotlin Android binaries.
 - **`v0.7.2`** — Added the non-custodial **iOS & Android LedgerHQ Mobile Wallet (`mobile/`)** backed by a native Rust FFI/JNI core (`mobile/core`), Ledger BLE hardware signing (`@ledgerhq/react-native-hw-transport-ble`), BIP-388 Wallet Policies, PSBTv0/v2 workbench, BBQr air-gapped QR transfers, SPV Merkle proof verification, and OS Keychain/Keystore biometric security; added workspace CI & Android mobile APK packaging + `.dockerignore`.
 - **`v0.7.1`** — Added the native **Kotlin + Jetpack Compose Material 3 Android App** (`android/`, `the-coin-android.apk`) with on-device BIP39/BIP32/BIP143 SegWit & Legacy wallet, AES-256-GCM encrypted vault, native TCP `CON2` multi-threaded SHA-256d CPU miner, QR receive, Balance Breakdown, Activity, Send Max sweep, and Mainnet Explorer; updated CI & `README.md`.

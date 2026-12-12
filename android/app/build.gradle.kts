@@ -11,8 +11,8 @@ android {
     applicationId = "com.thecoin.wallet"
     minSdk = 26
     targetSdk = 36
-    versionCode = 73
-    versionName = "0.7.3"
+    versionCode = 80
+    versionName = "0.8.0"
   }
 
   val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }

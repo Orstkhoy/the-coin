@@ -1,5 +1,5 @@
 module.exports = {
-  name: "The Coin", slug: "the-coin-wallet", version: "0.7.3", orientation: "portrait",
+  name: "The Coin", slug: "the-coin-wallet", version: "0.8.0", orientation: "portrait",
   userInterfaceStyle: "automatic", updates: { enabled: false },
   ios: { bundleIdentifier: "org.thecoin.wallet", supportsTablet: true, infoPlist: {
     NSFaceIDUsageDescription: "Unlock your COIN wallet and authorize private-key access.",

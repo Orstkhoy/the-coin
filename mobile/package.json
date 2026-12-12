@@ -1,6 +1,6 @@
 {
   "name": "the-coin-wallet",
-  "version": "0.7.3",
+  "version": "0.8.0",
   "main": "index.js",
   "scripts": {
     "test": "cargo test --locked --manifest-path core/Cargo.toml",

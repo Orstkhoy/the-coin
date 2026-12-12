@@ -2,6 +2,23 @@
 
 All notable changes to **The Coin (`COIN`)** are documented in this file.
 
+## [0.8.0] - 2026-12-12
+
+### Security
+- Hardened core consensus, Script VM (BIP65/112/147, 520-byte push cap, truncation fix), CVE-2012-2459 Merkle mutation detection, BIP30 duplicate outpoint rejection, BIP141 witness commitment validation, mempool weight-limit eviction & BIP125 Rules 4/5, and atomic `0o600` storage saves without silent chain wipes (#2).
+- Added constant-time HTTP Basic Auth (`.cookie` / env vars), CSRF & DNS-rebinding defenses, and rate limiting to JSON-RPC; eliminated P2P lock-held I/O, pre-allocation DoS, SSRF, and Explorer `OP_RETURN` panic (#2).
+- Upgraded wallet encryption to PBKDF2 600k + ChaCha20-Poly1305 AAD (v1 backward-compatible), added memory zeroization & redacted `Debug`, verified Ledger Merkle proofs/preimages & `non_witness_utxo` txids, encrypted Android `WalletVault` via `AndroidKeyStore` AES-256-GCM by default, added `FLAG_SECURE` + D2D exclusion + CI workflow (#2).
+
+### Performance
+- Added persisted `UTXO_TABLE` & `BLOCK_HASH_INDEX_TABLE` in `chain.redb` for instant startup, `block_by_hash()` O(1) lookup, and `max_timestamp_prefix` early-stop for 24h emission scans (#3).
+- Replaced mempool full-UTXO clones with an O(|inputs|) overlay view, enforced 25-tx / 101 kvB ancestor/descendant caps, and shared a single in-memory `Blockchain` between P2P and Explorer in `serve` mode (#3).
+- Added `WalletStateCache` and 4096-hash batching in `the-coin-miner`, single-pass local sync in `standalone_wallet`, thread-local SHA-256d buffers & session-isolated lifecycle in Android `CoinMinerEngine`, and bounded concurrent SPV proof sessions in `mobile/core` (#3).
+
+### Added
+- BIP-22-style `getblocktemplate` RPC, Prometheus `GET /metrics` endpoint, expanded Script/Tapscript opcodes (`OP_NOTIF`, `OP_CHECKSIGVERIFY`, `OP_CHECKMULTISIGVERIFY`, `OP_CHECKSIGADD`, `OP_SIZE`, `OP_0NOTEQUAL`, altstack), and `Block::sigops_cost()` (#4).
+- Studio & CLI batch `send-many`, Send Max / Sweep (`--all`), `--dry-run`, coin control & UTXO freezing, BIP-329 JSONL labels, one-click RBF `bump-fee`, `--fee-rate auto`, `--psbt-file`/`--out`, and vault/account management (#4).
+- Mobile Send Max / Sweep, multi-wallet reset/switch, and onboarding camera QR scanner; Android wallet rename/delete, runtime-configurable Explorer/P2P endpoints, BIP-39 passphrase support, inline address validation, and broadcast TXID verification (#4).
+
 ## [0.7.3] - 2026-12-10
 
 ### Fixed
