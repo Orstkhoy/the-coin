@@ -1713,7 +1713,7 @@ pub fn create_batch_psbt_for_account(
                 matched.push(u);
             }
         }
-        for missing in wanted.difference(&found_keys) {
+        if let Some(missing) = wanted.difference(&found_keys).next() {
             return Err(format!(
                 "selected outpoint '{missing}' not found in account UTXO cache"
             ));
