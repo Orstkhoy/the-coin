@@ -33,19 +33,21 @@ function Shell(){
     try{const result=await fn();if(token!==epoch.current||AppState.currentState==='background')throw new Error('Unlock again to continue.');return result;}
     finally{auth.current=false;if(AppState.currentState==='background')lock();}
   };
+  const authorize=async()=>(await authenticate(()=>unlock(cfg.network))).secret;
   const configure=async(next:Config)=>{await write('config:'+next.network,next);setCfg(next);current.current=next;};
   const finish=async(p:Profile,secret:Secret)=>{
     if(await exists(p.account.network))throw new Error('A wallet already exists on this network.');
     await authenticate(()=>store(p,secret,cfg.biometric));stored.current=true;setProfile(p);modeSet('locked');
   };
   const resetWallet=async()=>{
+    await authorize();
     await clearVault(cfg.network);stored.current=false;lock();
   };
   const session=epoch.current,alive=()=>session===epoch.current;
   const switchNetwork=(n:Network)=>{if(n!==cfg.network)run(()=>openNetwork(n));};
   return <SafeAreaView style={{flex:1,backgroundColor:c.bg}}><StatusBar barStyle={c.bg==='#000000'?'light-content':'dark-content'}/><Header network={cfg.network} lock={profile?lock:undefined}/>
     <Notice busy={busy} error={error}/><Busy.Provider value={busy}>{profile?<Wallet key={revision} profile={profile} config={cfg} alive={alive} run={run}
-      authorize={async()=>(await authenticate(()=>unlock(cfg.network))).secret} configure={configure} switchNetwork={switchNetwork}
+      authorize={authorize} configure={configure} switchNetwork={switchNetwork}
       protect={async biometric=>{const data=await authenticate(()=>unlock(cfg.network));await authenticate(()=>store(data.profile,data.secret,biometric));await configure({...cfg,biometric});}}
       onResetWallet={resetWallet}/>:
       mode==='new'?<Onboarding key={revision} network={cfg.network} finish={finish} run={run} switchNetwork={switchNetwork}/>:

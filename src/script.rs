@@ -10,6 +10,10 @@ use crate::constants::{Network, MAX_PUBKEYS_PER_MULTISIG, MAX_SCRIPT_SIZE, MAX_S
 
 /// Maximum size of a single push element in Bitcoin Script execution (520 bytes).
 pub const MAX_SCRIPT_ELEMENT_SIZE: usize = 520;
+/// Maximum number of non-push opcodes allowed per script execution (Bitcoin consensus: 201).
+pub const MAX_OPS_PER_SCRIPT: usize = 201;
+/// Maximum default byte length for Bitcoin Script numbers (CScriptNum: 4 bytes).
+pub const MAX_SCRIPT_NUM_SIZE: usize = 4;
 const LOCKTIME_THRESHOLD: u64 = 500_000_000;
 const SEQUENCE_LOCKTIME_DISABLE_FLAG: u32 = 1 << 31;
 const SEQUENCE_LOCKTIME_TYPE_FLAG: u32 = 1 << 22;
@@ -27,6 +31,10 @@ pub enum ScriptError {
     ScriptTooLarge,
     #[error("push element exceeds maximum size ({MAX_SCRIPT_ELEMENT_SIZE} bytes)")]
     PushSizeExceeded,
+    #[error("script exceeds maximum non-push opcode count ({MAX_OPS_PER_SCRIPT})")]
+    OpCountExceeded,
+    #[error("script number exceeds maximum byte length")]
+    ScriptNumOverflow,
     #[error("P2SH script_sig must be push-only")]
     NonPushOnlyScriptSig,
     #[error("OP_CHECKMULTISIG dummy element must be empty (BIP147 NULLDUMMY)")]
@@ -111,10 +119,31 @@ pub enum Opcode {
     OpCheckSigAdd,
 }
 
+#[derive(Deserialize)]
+struct RawScript {
+    ops: Vec<Opcode>,
+}
+
+/// Normalize empty `PushBytes(vec![])` to `Opcode::OpFalse` so `to_bytes()` and
+/// `to_bitcoin_script()` always produce identical encodings (preventing txid malleability).
+fn normalize_opcode(op: Opcode) -> Opcode {
+    match op {
+        Opcode::PushBytes(b) if b.is_empty() => Opcode::OpFalse,
+        other => other,
+    }
+}
+
 /// A Bitcoin Script program (sequence of opcodes and data pushes).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(from = "RawScript")]
 pub struct Script {
     pub ops: Vec<Opcode>,
+}
+
+impl From<RawScript> for Script {
+    fn from(raw: RawScript) -> Self {
+        Self::new(raw.ops)
+    }
 }
 
 /// Execution context passed into the Script VM for signature and timelock verification.
@@ -127,7 +156,9 @@ pub struct ScriptContext<'a> {
 
 impl Script {
     pub fn new(ops: Vec<Opcode>) -> Self {
-        Self { ops }
+        Self {
+            ops: ops.into_iter().map(normalize_opcode).collect(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -360,9 +391,15 @@ impl Script {
             match op {
                 Opcode::OpFalse => out.push(0x00),
                 Opcode::PushBytes(b) => {
-                    out.push(0x4c); // OP_PUSHDATA
-                    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                    out.extend_from_slice(b);
+                    if b.is_empty() {
+                        out.push(0x00);
+                    } else {
+                        out.push(0x4c); // OP_PUSHDATA
+                        let len = u32::try_from(b.len())
+                            .expect("script push element length exceeds u32::MAX");
+                        out.extend_from_slice(&len.to_le_bytes());
+                        out.extend_from_slice(b);
+                    }
                 }
                 Opcode::Op1 => out.push(0x51),
                 Opcode::Op2 => out.push(0x52),
@@ -438,7 +475,11 @@ impl Script {
                     }
                     let data = bytes[i..i + len].to_vec();
                     i += len;
-                    Opcode::PushBytes(data)
+                    if data.is_empty() {
+                        Opcode::OpFalse
+                    } else {
+                        Opcode::PushBytes(data)
+                    }
                 }
                 0x51 => Opcode::Op1,
                 0x52 => Opcode::Op2,
@@ -711,6 +752,11 @@ pub fn verify_script_with_version(
         }
         let sig = &ctx.witness[0];
         let pubkey = &ctx.witness[1];
+        if pubkey.len() != 33 || !matches!(pubkey[0], 0x02 | 0x03) {
+            return Err(ScriptError::WitnessError(
+                "P2WPKH requires a 33-byte compressed public key".into(),
+            ));
+        }
         if hash160(pubkey) != pkh {
             return Err(ScriptError::EqualVerifyFailed);
         }
@@ -789,6 +835,14 @@ pub fn execute_bitcoin_script(
     execute_bitcoin_script_with_version(ops, stack, ctx, 2)
 }
 
+/// Execution mode for the Script VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptExecMode {
+    Native,
+    Bitcoin,
+    Tapscript,
+}
+
 /// Execute a parsed Bitcoin Script with an explicit transaction version for BIP112 `OP_CSV`.
 pub fn execute_bitcoin_script_with_version(
     ops: &[Opcode],
@@ -796,11 +850,49 @@ pub fn execute_bitcoin_script_with_version(
     ctx: &ScriptContext<'_>,
     tx_version: u32,
 ) -> Result<(), ScriptError> {
-    execute_ops_with_mode(ops, stack, ctx, true, tx_version)?;
+    execute_ops_with_mode(ops, stack, ctx, ScriptExecMode::Bitcoin, tx_version)?;
     if !stack_top_is_true(stack) {
         return Err(ScriptError::EvalFalse);
     }
     Ok(())
+}
+
+/// Execute a parsed BIP-342 Tapscript with Schnorr verification and `OP_CHECKSIGADD`.
+pub fn execute_tapscript_with_version(
+    ops: &[Opcode],
+    stack: &mut Vec<Vec<u8>>,
+    ctx: &ScriptContext<'_>,
+    tx_version: u32,
+) -> Result<(), ScriptError> {
+    execute_ops_with_mode(ops, stack, ctx, ScriptExecMode::Tapscript, tx_version)?;
+    if !stack_top_is_true(stack) {
+        return Err(ScriptError::EvalFalse);
+    }
+    Ok(())
+}
+
+fn is_push_opcode(op: &Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::OpFalse
+            | Opcode::PushBytes(_)
+            | Opcode::Op1
+            | Opcode::Op2
+            | Opcode::Op3
+            | Opcode::Op4
+            | Opcode::Op5
+            | Opcode::Op6
+            | Opcode::Op7
+            | Opcode::Op8
+            | Opcode::Op9
+            | Opcode::Op10
+            | Opcode::Op11
+            | Opcode::Op12
+            | Opcode::Op13
+            | Opcode::Op14
+            | Opcode::Op15
+            | Opcode::Op16
+    )
 }
 
 fn verify_sig_dispatch(pubkey: &[u8], sighash: &Hash256, sig: &[u8], bitcoin_prehash: bool) -> bool {
@@ -823,29 +915,78 @@ fn verify_sig_dispatch(pubkey: &[u8], sighash: &Hash256, sig: &[u8], bitcoin_pre
     secp.verify_ecdsa(&msg, &ecdsa_sig, &pk).is_ok()
 }
 
+/// BIP-342 Tapscript signature check used by `OP_CHECKSIG`, `OP_CHECKSIGVERIFY`, and `OP_CHECKSIGADD`:
+/// - Empty pubkey: immediate script failure (`Err(ScriptError::VerifyFailed)`).
+/// - 32-byte x-only pubkey: empty sig -> `Ok(false)`; 64-byte or 65-byte (with valid non-0x00
+///   sighash byte) sig must pass BIP-340 Schnorr verification or fail the script immediately.
+/// - Non-empty, non-32-byte unknown pubkey type: empty sig -> `Ok(false)`, non-empty sig -> `Ok(true)`.
+fn verify_tapscript_sig(
+    pubkey: &[u8],
+    sighash: &Hash256,
+    sig: &[u8],
+) -> Result<bool, ScriptError> {
+    if pubkey.is_empty() {
+        return Err(ScriptError::VerifyFailed);
+    }
+    if pubkey.len() != 32 {
+        return Ok(!sig.is_empty());
+    }
+    if sig.is_empty() {
+        return Ok(false);
+    }
+    let sig_bytes = match sig.len() {
+        64 => sig,
+        65 => {
+            let sighash_byte = sig[64];
+            if sighash_byte == 0x00
+                || bitcoin::TapSighashType::from_consensus_u8(sighash_byte).is_err()
+            {
+                return Err(ScriptError::VerifyFailed);
+            }
+            &sig[..64]
+        }
+        _ => return Err(ScriptError::VerifyFailed),
+    };
+    if !verify_schnorr(pubkey, sighash, sig_bytes) {
+        return Err(ScriptError::VerifyFailed);
+    }
+    Ok(true)
+}
+
 fn execute_ops_with_version(
     ops: &[Opcode],
     stack: &mut Vec<Vec<u8>>,
     ctx: &ScriptContext<'_>,
     tx_version: u32,
 ) -> Result<(), ScriptError> {
-    execute_ops_with_mode(ops, stack, ctx, false, tx_version)
+    execute_ops_with_mode(ops, stack, ctx, ScriptExecMode::Native, tx_version)
 }
 
 fn execute_ops_with_mode(
     ops: &[Opcode],
     stack: &mut Vec<Vec<u8>>,
     ctx: &ScriptContext<'_>,
-    bitcoin_prehash: bool,
+    mode: ScriptExecMode,
     tx_version: u32,
 ) -> Result<(), ScriptError> {
+    if stack.len() > MAX_STACK_SIZE {
+        return Err(ScriptError::StackOverflow);
+    }
     let mut cond_stack: Vec<bool> = Vec::new();
     let mut altstack: Vec<Vec<u8>> = Vec::new();
+    let mut op_count: usize = 0;
+    let bitcoin_prehash = mode == ScriptExecMode::Bitcoin;
 
     for op in ops {
         if let Opcode::PushBytes(b) = op {
             if b.len() > MAX_SCRIPT_ELEMENT_SIZE {
                 return Err(ScriptError::PushSizeExceeded);
+            }
+        }
+        if mode != ScriptExecMode::Tapscript && !is_push_opcode(op) {
+            op_count += 1;
+            if op_count > MAX_OPS_PER_SCRIPT {
+                return Err(ScriptError::OpCountExceeded);
             }
         }
         let executing = cond_stack.iter().all(|&b| b);
@@ -888,24 +1029,24 @@ fn execute_ops_with_mode(
         }
 
         match op {
-            Opcode::OpFalse => push(stack, vec![])?,
-            Opcode::PushBytes(b) => push(stack, b.clone())?,
-            Opcode::Op1 => push(stack, encode_script_num(1))?,
-            Opcode::Op2 => push(stack, encode_script_num(2))?,
-            Opcode::Op3 => push(stack, encode_script_num(3))?,
-            Opcode::Op4 => push(stack, encode_script_num(4))?,
-            Opcode::Op5 => push(stack, encode_script_num(5))?,
-            Opcode::Op6 => push(stack, encode_script_num(6))?,
-            Opcode::Op7 => push(stack, encode_script_num(7))?,
-            Opcode::Op8 => push(stack, encode_script_num(8))?,
-            Opcode::Op9 => push(stack, encode_script_num(9))?,
-            Opcode::Op10 => push(stack, encode_script_num(10))?,
-            Opcode::Op11 => push(stack, encode_script_num(11))?,
-            Opcode::Op12 => push(stack, encode_script_num(12))?,
-            Opcode::Op13 => push(stack, encode_script_num(13))?,
-            Opcode::Op14 => push(stack, encode_script_num(14))?,
-            Opcode::Op15 => push(stack, encode_script_num(15))?,
-            Opcode::Op16 => push(stack, encode_script_num(16))?,
+            Opcode::OpFalse => push_with_limit(stack, altstack.len(), vec![])?,
+            Opcode::PushBytes(b) => push_with_limit(stack, altstack.len(), b.clone())?,
+            Opcode::Op1 => push_with_limit(stack, altstack.len(), encode_script_num(1))?,
+            Opcode::Op2 => push_with_limit(stack, altstack.len(), encode_script_num(2))?,
+            Opcode::Op3 => push_with_limit(stack, altstack.len(), encode_script_num(3))?,
+            Opcode::Op4 => push_with_limit(stack, altstack.len(), encode_script_num(4))?,
+            Opcode::Op5 => push_with_limit(stack, altstack.len(), encode_script_num(5))?,
+            Opcode::Op6 => push_with_limit(stack, altstack.len(), encode_script_num(6))?,
+            Opcode::Op7 => push_with_limit(stack, altstack.len(), encode_script_num(7))?,
+            Opcode::Op8 => push_with_limit(stack, altstack.len(), encode_script_num(8))?,
+            Opcode::Op9 => push_with_limit(stack, altstack.len(), encode_script_num(9))?,
+            Opcode::Op10 => push_with_limit(stack, altstack.len(), encode_script_num(10))?,
+            Opcode::Op11 => push_with_limit(stack, altstack.len(), encode_script_num(11))?,
+            Opcode::Op12 => push_with_limit(stack, altstack.len(), encode_script_num(12))?,
+            Opcode::Op13 => push_with_limit(stack, altstack.len(), encode_script_num(13))?,
+            Opcode::Op14 => push_with_limit(stack, altstack.len(), encode_script_num(14))?,
+            Opcode::Op15 => push_with_limit(stack, altstack.len(), encode_script_num(15))?,
+            Opcode::Op16 => push_with_limit(stack, altstack.len(), encode_script_num(16))?,
             Opcode::OpReturn => return Err(ScriptError::OpReturn),
             Opcode::OpVerify => {
                 let top = stack.pop().ok_or(ScriptError::StackUnderflow("OP_VERIFY"))?;
@@ -918,7 +1059,7 @@ fn execute_ops_with_mode(
                     .last()
                     .ok_or(ScriptError::StackUnderflow("OP_DUP"))?
                     .clone();
-                push(stack, top)?;
+                push_with_limit(stack, altstack.len(), top)?;
             }
             Opcode::OpDrop => {
                 stack.pop().ok_or(ScriptError::StackUnderflow("OP_DROP"))?;
@@ -936,12 +1077,12 @@ fn execute_ops_with_mode(
                     return Err(ScriptError::StackUnderflow("OP_OVER"));
                 }
                 let item = stack[len - 2].clone();
-                push(stack, item)?;
+                push_with_limit(stack, altstack.len(), item)?;
             }
             Opcode::OpEqual => {
                 let b = stack.pop().ok_or(ScriptError::StackUnderflow("OP_EQUAL"))?;
                 let a = stack.pop().ok_or(ScriptError::StackUnderflow("OP_EQUAL"))?;
-                push(stack, if a == b { vec![1] } else { vec![] })?;
+                push_with_limit(stack, altstack.len(), if a == b { vec![1] } else { vec![] })?;
             }
             Opcode::OpEqualVerify => {
                 let b = stack
@@ -957,89 +1098,89 @@ fn execute_ops_with_mode(
             Opcode::OpAdd => {
                 let b = decode_script_num(
                     &stack.pop().ok_or(ScriptError::StackUnderflow("OP_ADD"))?,
-                );
+                )?;
                 let a = decode_script_num(
                     &stack.pop().ok_or(ScriptError::StackUnderflow("OP_ADD"))?,
-                );
-                push(stack, encode_script_num(a.saturating_add(b)))?;
+                )?;
+                push_with_limit(stack, altstack.len(), encode_script_num(a.saturating_add(b)))?;
             }
             Opcode::OpSub => {
                 let b = decode_script_num(
                     &stack.pop().ok_or(ScriptError::StackUnderflow("OP_SUB"))?,
-                );
+                )?;
                 let a = decode_script_num(
                     &stack.pop().ok_or(ScriptError::StackUnderflow("OP_SUB"))?,
-                );
-                push(stack, encode_script_num(a.saturating_sub(b)))?;
+                )?;
+                push_with_limit(stack, altstack.len(), encode_script_num(a.saturating_sub(b)))?;
             }
             Opcode::Op1Add => {
                 let a = decode_script_num(
                     &stack.pop().ok_or(ScriptError::StackUnderflow("OP_1ADD"))?,
-                );
-                push(stack, encode_script_num(a.saturating_add(1)))?;
+                )?;
+                push_with_limit(stack, altstack.len(), encode_script_num(a.saturating_add(1)))?;
             }
             Opcode::Op1Sub => {
                 let a = decode_script_num(
                     &stack.pop().ok_or(ScriptError::StackUnderflow("OP_1SUB"))?,
-                );
-                push(stack, encode_script_num(a.saturating_sub(1)))?;
+                )?;
+                push_with_limit(stack, altstack.len(), encode_script_num(a.saturating_sub(1)))?;
             }
             Opcode::OpNumEqual => {
                 let b = decode_script_num(
                     &stack
                         .pop()
                         .ok_or(ScriptError::StackUnderflow("OP_NUMEQUAL"))?,
-                );
+                )?;
                 let a = decode_script_num(
                     &stack
                         .pop()
                         .ok_or(ScriptError::StackUnderflow("OP_NUMEQUAL"))?,
-                );
-                push(stack, if a == b { vec![1] } else { vec![] })?;
+                )?;
+                push_with_limit(stack, altstack.len(), if a == b { vec![1] } else { vec![] })?;
             }
             Opcode::OpLessThan => {
                 let b = decode_script_num(
                     &stack
                         .pop()
                         .ok_or(ScriptError::StackUnderflow("OP_LESSTHAN"))?,
-                );
+                )?;
                 let a = decode_script_num(
                     &stack
                         .pop()
                         .ok_or(ScriptError::StackUnderflow("OP_LESSTHAN"))?,
-                );
-                push(stack, if a < b { vec![1] } else { vec![] })?;
+                )?;
+                push_with_limit(stack, altstack.len(), if a < b { vec![1] } else { vec![] })?;
             }
             Opcode::OpGreaterThan => {
                 let b = decode_script_num(
                     &stack
                         .pop()
                         .ok_or(ScriptError::StackUnderflow("OP_GREATERTHAN"))?,
-                );
+                )?;
                 let a = decode_script_num(
                     &stack
                         .pop()
                         .ok_or(ScriptError::StackUnderflow("OP_GREATERTHAN"))?,
-                );
-                push(stack, if a > b { vec![1] } else { vec![] })?;
+                )?;
+                push_with_limit(stack, altstack.len(), if a > b { vec![1] } else { vec![] })?;
             }
             Opcode::OpSha256 => {
                 let top = stack
                     .pop()
                     .ok_or(ScriptError::StackUnderflow("OP_SHA256"))?;
-                push(stack, sha256(&top).to_vec())?;
+                push_with_limit(stack, altstack.len(), sha256(&top).to_vec())?;
             }
             Opcode::OpHash160 => {
                 let top = stack
                     .pop()
                     .ok_or(ScriptError::StackUnderflow("OP_HASH160"))?;
-                push(stack, hash160(&top).to_vec())?;
+                push_with_limit(stack, altstack.len(), hash160(&top).to_vec())?;
             }
             Opcode::OpHash256 => {
                 let top = stack
                     .pop()
                     .ok_or(ScriptError::StackUnderflow("OP_HASH256"))?;
-                push(stack, sha256d(&top).to_vec())?;
+                push_with_limit(stack, altstack.len(), sha256d(&top).to_vec())?;
             }
             Opcode::OpCheckSig => {
                 let pubkey = stack
@@ -1048,18 +1189,23 @@ fn execute_ops_with_mode(
                 let sig = stack
                     .pop()
                     .ok_or(ScriptError::StackUnderflow("OP_CHECKSIG"))?;
-                let ok = verify_sig_dispatch(&pubkey, &ctx.sighash, &sig, bitcoin_prehash);
-                push(stack, if ok { vec![1] } else { vec![] })?;
+                let ok = if mode == ScriptExecMode::Tapscript {
+                    verify_tapscript_sig(&pubkey, &ctx.sighash, &sig)?
+                } else {
+                    verify_sig_dispatch(&pubkey, &ctx.sighash, &sig, bitcoin_prehash)
+                };
+                push_with_limit(stack, altstack.len(), if ok { vec![1] } else { vec![] })?;
             }
             Opcode::OpCheckMultiSig => {
-                let ok = eval_checkmultisig(stack, ctx, bitcoin_prehash)?;
-                push(stack, if ok { vec![1] } else { vec![] })?;
+                let ok = eval_checkmultisig(stack, ctx, mode, &mut op_count)?;
+                push_with_limit(stack, altstack.len(), if ok { vec![1] } else { vec![] })?;
             }
             Opcode::OpCheckLockTimeVerify => {
                 let top = stack
                     .last()
                     .ok_or(ScriptError::StackUnderflow("OP_CLTV"))?;
-                let raw = decode_script_num(top);
+                // BIP-65 permits up to 5-byte script numbers for locktime values.
+                let raw = decode_script_num_with_max_len(top, 5)?;
                 if raw < 0 {
                     return Err(ScriptError::LockTimeNotSatisfied {
                         required: 0,
@@ -1083,7 +1229,8 @@ fn execute_ops_with_mode(
                 let top = stack
                     .last()
                     .ok_or(ScriptError::StackUnderflow("OP_CSV"))?;
-                let raw = decode_script_num(top);
+                // BIP-112 permits up to 5-byte script numbers for sequence values.
+                let raw = decode_script_num_with_max_len(top, 5)?;
                 if raw < 0 {
                     return Err(ScriptError::SequenceNotSatisfied {
                         required: 0,
@@ -1117,28 +1264,28 @@ fn execute_ops_with_mode(
                 let top = stack
                     .pop()
                     .ok_or(ScriptError::StackUnderflow("OP_TOALTSTACK"))?;
-                push(&mut altstack, top)?;
+                push_with_limit(&mut altstack, stack.len(), top)?;
             }
             Opcode::OpFromAltStack => {
                 let top = altstack
                     .pop()
                     .ok_or(ScriptError::StackUnderflow("OP_FROMALTSTACK"))?;
-                push(stack, top)?;
+                push_with_limit(stack, altstack.len(), top)?;
             }
             Opcode::OpSize => {
                 let len = stack
                     .last()
                     .ok_or(ScriptError::StackUnderflow("OP_SIZE"))?
                     .len();
-                push(stack, encode_script_num(len as i64))?;
+                push_with_limit(stack, altstack.len(), encode_script_num(len as i64))?;
             }
             Opcode::Op0NotEqual => {
                 let a = decode_script_num(
                     &stack
                         .pop()
                         .ok_or(ScriptError::StackUnderflow("OP_0NOTEQUAL"))?,
-                );
-                push(stack, if a != 0 { vec![1] } else { vec![] })?;
+                )?;
+                push_with_limit(stack, altstack.len(), if a != 0 { vec![1] } else { vec![] })?;
             }
             Opcode::OpCheckSigVerify => {
                 let pubkey = stack
@@ -1147,17 +1294,27 @@ fn execute_ops_with_mode(
                 let sig = stack
                     .pop()
                     .ok_or(ScriptError::StackUnderflow("OP_CHECKSIGVERIFY"))?;
-                if !verify_sig_dispatch(&pubkey, &ctx.sighash, &sig, bitcoin_prehash) {
+                let ok = if mode == ScriptExecMode::Tapscript {
+                    verify_tapscript_sig(&pubkey, &ctx.sighash, &sig)?
+                } else {
+                    verify_sig_dispatch(&pubkey, &ctx.sighash, &sig, bitcoin_prehash)
+                };
+                if !ok {
                     return Err(ScriptError::VerifyFailed);
                 }
             }
             Opcode::OpCheckMultiSigVerify => {
-                let ok = eval_checkmultisig(stack, ctx, bitcoin_prehash)?;
+                let ok = eval_checkmultisig(stack, ctx, mode, &mut op_count)?;
                 if !ok {
                     return Err(ScriptError::VerifyFailed);
                 }
             }
             Opcode::OpCheckSigAdd => {
+                if mode != ScriptExecMode::Tapscript {
+                    return Err(ScriptError::WitnessError(
+                        "OP_CHECKSIGADD is only valid in Tapscript execution context".into(),
+                    ));
+                }
                 // BIP342 Tapscript stack order (bottom to top): <sig> <n> <pubkey>
                 let pubkey = stack
                     .pop()
@@ -1166,24 +1323,13 @@ fn execute_ops_with_mode(
                     &stack
                         .pop()
                         .ok_or(ScriptError::StackUnderflow("OP_CHECKSIGADD n"))?,
-                );
+                )?;
                 let sig = stack
                     .pop()
                     .ok_or(ScriptError::StackUnderflow("OP_CHECKSIGADD sig"))?;
-                if sig.is_empty() {
-                    push(stack, encode_script_num(n))?;
-                } else {
-                    let ok = if pubkey.len() == 32 {
-                        let sig_slice = if sig.len() == 65 { &sig[..64] } else { sig.as_slice() };
-                        verify_schnorr(&pubkey, &ctx.sighash, sig_slice)
-                    } else {
-                        verify_sig_dispatch(&pubkey, &ctx.sighash, &sig, bitcoin_prehash)
-                    };
-                    if !ok {
-                        return Err(ScriptError::VerifyFailed);
-                    }
-                    push(stack, encode_script_num(n.saturating_add(1)))?;
-                }
+                let ok = verify_tapscript_sig(&pubkey, &ctx.sighash, &sig)?;
+                let next_n = if ok { n.saturating_add(1) } else { n };
+                push_with_limit(stack, altstack.len(), encode_script_num(next_n))?;
             }
             Opcode::OpIf | Opcode::OpNotIf | Opcode::OpElse | Opcode::OpEndIf => unreachable!(),
         }
@@ -1198,15 +1344,22 @@ fn execute_ops_with_mode(
 fn eval_checkmultisig(
     stack: &mut Vec<Vec<u8>>,
     ctx: &ScriptContext<'_>,
-    bitcoin_prehash: bool,
+    mode: ScriptExecMode,
+    op_count: &mut usize,
 ) -> Result<bool, ScriptError> {
     let n = decode_script_num(
         &stack
             .pop()
             .ok_or(ScriptError::StackUnderflow("OP_CHECKMULTISIG n"))?,
-    );
+    )?;
     if n < 0 || (n as usize) > MAX_PUBKEYS_PER_MULTISIG {
         return Err(ScriptError::InvalidMultisig);
+    }
+    if mode != ScriptExecMode::Tapscript {
+        *op_count = op_count.saturating_add(n as usize);
+        if *op_count > MAX_OPS_PER_SCRIPT {
+            return Err(ScriptError::OpCountExceeded);
+        }
     }
     let mut pubkeys = Vec::with_capacity(n as usize);
     for _ in 0..n {
@@ -1220,7 +1373,7 @@ fn eval_checkmultisig(
         &stack
             .pop()
             .ok_or(ScriptError::StackUnderflow("OP_CHECKMULTISIG m"))?,
-    );
+    )?;
     if m < 0 || m > n {
         return Err(ScriptError::InvalidMultisig);
     }
@@ -1240,6 +1393,7 @@ fn eval_checkmultisig(
         return Err(ScriptError::NullDummyViolation);
     }
 
+    let bitcoin_prehash = mode == ScriptExecMode::Bitcoin;
     let mut pk_idx = 0usize;
     let mut matched = 0usize;
     for sig in &sigs {
@@ -1255,14 +1409,18 @@ fn eval_checkmultisig(
     Ok(matched == sigs.len())
 }
 
-fn push(stack: &mut Vec<Vec<u8>>, item: Vec<u8>) -> Result<(), ScriptError> {
+fn push_with_limit(
+    target: &mut Vec<Vec<u8>>,
+    other_stack_len: usize,
+    item: Vec<u8>,
+) -> Result<(), ScriptError> {
     if item.len() > MAX_SCRIPT_ELEMENT_SIZE {
         return Err(ScriptError::PushSizeExceeded);
     }
-    if stack.len() >= MAX_STACK_SIZE {
+    if target.len().saturating_add(other_stack_len) >= MAX_STACK_SIZE {
         return Err(ScriptError::StackOverflow);
     }
-    stack.push(item);
+    target.push(item);
     Ok(())
 }
 
@@ -1301,17 +1459,30 @@ pub fn encode_script_num(v: i64) -> Vec<u8> {
     out
 }
 
-pub fn decode_script_num(bytes: &[u8]) -> i64 {
+/// Decode a Bitcoin Script signed little-endian integer with an explicit maximum byte length
+/// (4 bytes for standard arithmetic, 5 bytes for BIP-65 CLTV / BIP-112 CSV; capped at 8 bytes
+/// to prevent shift overflow/wrap).
+pub fn decode_script_num_with_max_len(bytes: &[u8], max_len: usize) -> Result<i64, ScriptError> {
+    let effective_max = max_len.min(8);
+    if bytes.len() > effective_max {
+        return Err(ScriptError::ScriptNumOverflow);
+    }
     if bytes.is_empty() {
-        return 0;
+        return Ok(0);
     }
     let neg = (bytes[bytes.len() - 1] & 0x80) != 0;
-    let mut val = 0i64;
+    let mut val = 0u64;
     for (i, &b) in bytes.iter().enumerate() {
         let byte = if i == bytes.len() - 1 { b & 0x7f } else { b };
-        val |= (byte as i64).wrapping_shl((i as u32).wrapping_mul(8));
+        val |= (byte as u64) << (i * 8);
     }
-    if neg { val.wrapping_neg() } else { val }
+    let signed = val as i64;
+    Ok(if neg { signed.wrapping_neg() } else { signed })
+}
+
+/// Decode a Bitcoin Script signed little-endian integer enforcing the 4-byte consensus limit.
+pub fn decode_script_num(bytes: &[u8]) -> Result<i64, ScriptError> {
+    decode_script_num_with_max_len(bytes, MAX_SCRIPT_NUM_SIZE)
 }
 
 fn small_int_to_op(n: i64) -> Opcode {
@@ -1339,14 +1510,36 @@ fn small_int_to_op(n: i64) -> Opcode {
 
 #[cfg(test)]
 mod number_tests {
+    use super::*;
+
     #[test]
-    fn historical_script_numbers_match_release_arithmetic_in_every_profile() {
-        for n in [-512,-1,0,1,128,8192,i64::MAX] {
-            assert_eq!(super::decode_script_num(&super::encode_script_num(n)), n);
+    fn script_numbers_enforce_max_len_and_avoid_shift_wrap() {
+        for n in [-512, -1, 0, 1, 128, 8192, i32::MAX as i64, -(i32::MAX as i64)] {
+            assert_eq!(decode_script_num(&encode_script_num(n)).unwrap(), n);
         }
-        let mut extended = vec![0;9];
-        extended[8]=1;
-        assert_eq!(super::decode_script_num(&extended),1);
+        // 5-byte integer rejected by default 4-byte decode_script_num, accepted by 5-byte CLTV/CSV decode.
+        let five_byte = encode_script_num(0x8000_0000);
+        assert_eq!(five_byte.len(), 5);
+        assert!(matches!(
+            decode_script_num(&five_byte),
+            Err(ScriptError::ScriptNumOverflow)
+        ));
+        assert_eq!(
+            decode_script_num_with_max_len(&five_byte, 5).unwrap(),
+            0x8000_0000
+        );
+
+        // 9-byte input must be rejected (never wrap shift count mod 64).
+        let mut extended = vec![0u8; 9];
+        extended[8] = 1;
+        assert!(matches!(
+            decode_script_num(&extended),
+            Err(ScriptError::ScriptNumOverflow)
+        ));
+        assert!(matches!(
+            decode_script_num_with_max_len(&extended, 16),
+            Err(ScriptError::ScriptNumOverflow)
+        ));
     }
 }
 
@@ -1637,7 +1830,7 @@ mod script_security_tests {
         // Script expects stack (bottom to top): <sig3> <sig2> <sig1>
         let tapscript_2of3 = Script::new(vec![
             Opcode::PushBytes(x1),
-            Opcode::OpCheckSig, // pops sig1 & x1 -> pushes 1 (valid)
+            Opcode::OpCheckSig, // pops sig1 & x1 -> pushes 1 (valid Schnorr in Tapscript)
             Opcode::PushBytes(x2),
             Opcode::OpCheckSigAdd, // pops x2, n=1, sig2="" -> pushes 1
             Opcode::PushBytes(x3),
@@ -1645,35 +1838,165 @@ mod script_security_tests {
             Opcode::Op2,
             Opcode::OpNumEqual,
         ]);
-        // Note: OpCheckSig on 32-byte xonly uses ECDSA; test pure OpCheckSigAdd chain starting from Op0!
-        let _ = tapscript_2of3;
+        let mut tap_stack = vec![s3.clone(), vec![], s1.clone()];
+        assert!(execute_tapscript_with_version(&tapscript_2of3.ops, &mut tap_stack, &ctx, 2).is_ok());
+
+        // OP_CHECKSIGADD must be rejected outside Tapscript execution context.
         let pure_csa_2of3 = Script::new(vec![
             Opcode::OpFalse, // initial accumulator n = 0
             Opcode::PushBytes(k1.xonly_pubkey_bytes().unwrap().to_vec()),
-            Opcode::OpCheckSigAdd, // pops x1, 0, s1 -> pushes 1
-            Opcode::PushBytes(k2.xonly_pubkey_bytes().unwrap().to_vec()),
-            Opcode::OpCheckSigAdd, // pops x2, 1, "" -> pushes 1
-            Opcode::PushBytes(k3.xonly_pubkey_bytes().unwrap().to_vec()),
-            Opcode::OpCheckSigAdd, // pops x3, 1, s3 -> pushes 2
-            Opcode::Op2,
+            Opcode::OpCheckSigAdd,
+            Opcode::Op1,
             Opcode::OpNumEqual,
         ]);
-        let good_csa_inputs = Script::new(vec![
-            Opcode::PushBytes(s3),
-            Opcode::OpFalse, // skipped key 2
-            Opcode::PushBytes(s1.clone()),
-        ]);
-        assert!(verify_script(&good_csa_inputs, &pure_csa_2of3, &ctx).is_ok());
+        assert!(matches!(
+            verify_script(&Script::new(vec![Opcode::PushBytes(s1.clone())]), &pure_csa_2of3, &ctx),
+            Err(ScriptError::WitnessError(_))
+        ));
 
         // Non-empty invalid Schnorr signature in OP_CHECKSIGADD must fail immediately.
-        let bad_csa_inputs = Script::new(vec![
-            Opcode::PushBytes(vec![0xff; 64]),
-            Opcode::OpFalse,
-            Opcode::PushBytes(s1),
-        ]);
+        let mut bad_stack = vec![vec![0xff; 64], vec![], s1.clone()];
         assert!(matches!(
-            verify_script(&bad_csa_inputs, &pure_csa_2of3, &ctx),
+            execute_tapscript_with_version(&tapscript_2of3.ops, &mut bad_stack, &ctx, 2),
             Err(ScriptError::VerifyFailed)
+        ));
+
+        // 65-byte Schnorr signature with 0x00 sighash byte must be rejected per BIP-341/342.
+        let mut s1_zero_sighash = s1.clone();
+        s1_zero_sighash.push(0x00);
+        let mut zero_ht_stack = vec![s3.clone(), vec![], s1_zero_sighash];
+        assert!(matches!(
+            execute_tapscript_with_version(&tapscript_2of3.ops, &mut zero_ht_stack, &ctx, 2),
+            Err(ScriptError::VerifyFailed)
+        ));
+
+        // 65-byte Schnorr signature with valid non-zero sighash byte (0x01 = SIGHASH_ALL) succeeds.
+        let mut s1_all_sighash = s1;
+        s1_all_sighash.push(0x01);
+        let mut all_ht_stack = vec![s3, vec![], s1_all_sighash];
+        assert!(execute_tapscript_with_version(&tapscript_2of3.ops, &mut all_ht_stack, &ctx, 2).is_ok());
+    }
+
+    #[test]
+    fn empty_pushbytes_normalizes_to_opfalse_everywhere() {
+        let via_new = Script::new(vec![Opcode::PushBytes(vec![])]);
+        assert_eq!(via_new.ops, vec![Opcode::OpFalse]);
+
+        let via_serde: Script =
+            serde_json::from_str(r#"{"ops":[{"PushBytes":[]}]}"#).unwrap();
+        assert_eq!(via_serde.ops, vec![Opcode::OpFalse]);
+
+        // Even a raw struct literal must serialize identically to OpFalse in to_bytes().
+        let raw_literal = Script {
+            ops: vec![Opcode::PushBytes(vec![])],
+        };
+        let canonical = Script::new(vec![Opcode::OpFalse]);
+        assert_eq!(raw_literal.to_bytes(), canonical.to_bytes());
+        assert_eq!(raw_literal.to_bitcoin_script(), canonical.to_bitcoin_script());
+
+        // Legacy 0x4c 00000000 binary encoding decodes to OpFalse.
+        let decoded = Script::from_bytes(&[0x4c, 0x00, 0x00, 0x00, 0x00]).unwrap();
+        assert_eq!(decoded.ops, vec![Opcode::OpFalse]);
+    }
+
+    #[test]
+    fn tapscript_handles_checksigverify_and_bip342_unknown_pubkey_rules() {
+        let net = Network::Regtest;
+        let k1 = Wallet::generate(None, AddressType::Taproot, net);
+        let ctx = dummy_ctx(0, u32::MAX);
+        let x1 = k1.xonly_pubkey_bytes().unwrap().to_vec();
+        let s1 = k1.sign_schnorr(&ctx.sighash).unwrap();
+
+        // OP_CHECKSIGVERIFY with Schnorr in Tapscript.
+        let csv_tap = Script::new(vec![
+            Opcode::PushBytes(x1),
+            Opcode::OpCheckSigVerify,
+            Opcode::Op1,
+        ]);
+        let mut stack = vec![s1];
+        assert!(execute_tapscript_with_version(&csv_tap.ops, &mut stack, &ctx, 2).is_ok());
+
+        // BIP-342 unknown pubkey (non-empty, non-32-byte): non-empty sig succeeds, empty sig does not increment.
+        let unknown_pk = vec![0x02u8; 33];
+        let unknown_csa = Script::new(vec![
+            Opcode::OpFalse,
+            Opcode::PushBytes(unknown_pk.clone()),
+            Opcode::OpCheckSigAdd,
+            Opcode::Op1,
+            Opcode::OpNumEqual,
+        ]);
+        let mut non_empty_sig_stack = vec![vec![0xaa]];
+        assert!(execute_tapscript_with_version(&unknown_csa.ops, &mut non_empty_sig_stack, &ctx, 2).is_ok());
+        let mut empty_sig_stack = vec![vec![]];
+        assert!(matches!(
+            execute_tapscript_with_version(&unknown_csa.ops, &mut empty_sig_stack, &ctx, 2),
+            Err(ScriptError::EvalFalse)
+        ));
+
+        // BIP-342 empty pubkey must fail immediately even with empty sig.
+        let empty_pk_csa = Script::new(vec![
+            Opcode::OpFalse,
+            Opcode::OpFalse,
+            Opcode::OpCheckSigAdd,
+            Opcode::OpDrop,
+            Opcode::Op1,
+        ]);
+        let mut empty_pk_stack = vec![vec![]];
+        assert!(matches!(
+            execute_tapscript_with_version(&empty_pk_csa.ops, &mut empty_pk_stack, &ctx, 2),
+            Err(ScriptError::VerifyFailed)
+        ));
+    }
+
+    #[test]
+    fn enforces_max_ops_per_script_and_combined_stack_altstack_limit() {
+        let ctx = dummy_ctx(0, u32::MAX);
+
+        // 202 non-push opcodes (OP_DUP / OP_DROP pairs) exceeds MAX_OPS_PER_SCRIPT (201).
+        let mut ops = vec![Opcode::Op1];
+        for _ in 0..101 {
+            ops.push(Opcode::OpDup);
+            ops.push(Opcode::OpDrop);
+        }
+        let too_many_ops = Script::new(ops);
+        assert!(matches!(
+            verify_script(&Script::default(), &too_many_ops, &ctx),
+            Err(ScriptError::OpCountExceeded)
+        ));
+
+        // Combined stack + altstack > MAX_STACK_SIZE (1000) must fail with StackOverflow.
+        // Push 600 items to altstack (via PushBytes + OpToAltStack? That would exceed 201 ops in native mode,
+        // so test in Tapscript mode where op limit does not apply, or with initial witness stack).
+        let mut combined_ops = Vec::new();
+        for _ in 0..500 {
+            combined_ops.push(Opcode::Op1);
+            combined_ops.push(Opcode::OpToAltStack);
+        }
+        for _ in 0..501 {
+            combined_ops.push(Opcode::Op1);
+        }
+        let mut stack = Vec::new();
+        assert!(matches!(
+            execute_tapscript_with_version(&combined_ops, &mut stack, &ctx, 2),
+            Err(ScriptError::StackOverflow)
+        ));
+    }
+
+    #[test]
+    fn p2wpkh_rejects_uncompressed_pubkey() {
+        let uncompressed_pk = vec![0x04u8; 65];
+        let pkh = hash160(&uncompressed_pk);
+        let spk = Script::p2wpkh(pkh);
+        let witness = vec![vec![0x30; 70], uncompressed_pk];
+        let ctx = ScriptContext {
+            sighash: [0x22u8; 32],
+            tx_lock_time: 0,
+            input_sequence: u32::MAX,
+            witness: &witness,
+        };
+        assert!(matches!(
+            verify_script(&Script::default(), &spk, &ctx),
+            Err(ScriptError::WitnessError(_))
         ));
     }
 }

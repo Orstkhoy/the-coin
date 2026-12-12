@@ -58,6 +58,7 @@ fun parseCoins(input: String): Long {
     }
     val total = Math.addExact(Math.multiplyExact(whole, CoinParams.UNITS_PER_COIN), frac)
     require(total > 0) { "Amount must be greater than 0" }
+    require(total <= CoinParams.MAX_SUPPLY) { "Amount exceeds maximum supply (${formatCoins(CoinParams.MAX_SUPPLY)})" }
     return total
 }
 

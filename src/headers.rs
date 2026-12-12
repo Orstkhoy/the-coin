@@ -12,6 +12,7 @@ pub struct HeaderChain {
     network: Network,
     genesis: Hash256,
     timestamps: Vec<u64>,
+    max_timestamp_prefix: Vec<u64>,
     base: u32,
     pub tip: Hash256,
     pub work: U256,
@@ -27,6 +28,7 @@ impl HeaderChain {
             network,
             genesis,
             timestamps: Vec::new(),
+            max_timestamp_prefix: Vec::new(),
             tip: [0; 32],
             base: network.params().initial_bits,
             work: U256::ZERO,
@@ -43,15 +45,22 @@ impl HeaderChain {
             return Err(ChainError::GenesisMismatch);
         }
         let mut base = self.base;
-        let expected =
-            Blockchain::incremental_bits(n, &|i| self.timestamps[i], self.network, &mut base);
+        let expected = Blockchain::incremental_bits_with_prefix(
+            n,
+            &|i| self.timestamps[i],
+            Some(&self.max_timestamp_prefix),
+            self.network,
+            &mut base,
+        );
         let mtp = median_timestamp(
             self.timestamps[n.saturating_sub(MEDIAN_TIME_SPAN)..]
                 .iter()
                 .copied(),
         );
         Blockchain::check_header(header, n as u64, self.tip, expected, mtp, now)?;
+        let prev_max = self.max_timestamp_prefix.last().copied().unwrap_or(0);
         self.timestamps.push(header.timestamp);
+        self.max_timestamp_prefix.push(prev_max.max(header.timestamp));
         self.base = base;
         self.tip = header.hash();
         self.work = self.work.saturating_add(header.work());

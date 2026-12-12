@@ -16,7 +16,7 @@ type Props={profile:Profile;config:Config;run:Run;alive:()=>boolean;authorize:()
 export function Wallet({profile,config,run,alive,authorize,configure,switchNetwork,protect,onResetWallet}:Props){
   const c=useColors(), [screen,go]=useState<Screen>('Wallet');
   const [book,setBook]=useState<Journal>(initial),journal=useRef(initial),ready=useRef(false);
-  const [snap,setSnap]=useState<Snapshot>(),[addr,setAddr]=useState<Address>(),[verified,verify]=useState(''),[detail,setDetail]=useState<Awaited<ReturnType<typeof inspectTx>>>();
+  const [snap,setSnap]=useState<Snapshot>(),[reservedOps,setReservedOps]=useState<Set<string>>(new Set()),[addr,setAddr]=useState<Address>(),[verified,verify]=useState(''),[detail,setDetail]=useState<Awaited<ReturnType<typeof inspectTx>>>();
   const [to,setTo]=useState(''),[amount,setAmount]=useState(''),[sweep,setSweep]=useState(false),[rate,setRate]=useState('2'),[memo,setMemo]=useState(''),[strategy,pick]=useState('CoinSelect'),[rbf,setRbf]=useState(true);
   const [draft,setDraft]=useState<Draft>(),[signed,setSigned]=useState<Signed>(),[blob,setBlob]=useState(''),[other,setOther]=useState(''),[version,setVersion]=useState('v2'),[qr,setQr]=useState(false);
   const [explorer,setExplorer]=useState(config.explorer),[rpc,setRpc]=useState(config.rpc),[backup,setBackup]=useState(''),[exportIndex,setExportIndex]=useState('0'),[change,setChange]=useState(false);
@@ -26,16 +26,43 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
   const acct=():Account=>({...profile.account,next_receive_index:journal.current.receive,next_change_index:journal.current.change});
   const save=async(next:Journal)=>{await write(storageKey,next);journal.current=next;if(alive())setBook(next);};
   const guard=()=>{if(!alive())throw new Error('Wallet locked.');};
+  const computeReserved=async(receipts:Receipt[],activityList:Snapshot['activity']=[])=>{
+    const reserved=new Set<string>();
+    for(const entry of receipts){
+      const onChain=activityList.find(t=>t.txid===entry.txid);
+      if(!onChain?.confirmed){
+        try{
+          const tx=await engine<{spent:string[]}>('transaction',{hex:entry.hex});
+          tx.spent.forEach(op=>reserved.add(op));
+        }catch{}
+      }
+    }
+    return reserved;
+  };
   const refresh=async()=>{
     guard();const snapshot=await discover(config,acct(),fixed,alive);guard();
     const old=journal.current;
-    await save({...old,receive:Math.max(old.receive,snapshot.receive),change:Math.max(old.change,snapshot.change)});
-    guard();setSnap(snapshot);setRate(String(snapshot.rate));
+    const liveOutpoints=new Set(snapshot.utxos.map(u=>u.txid+':'+u.vout));
+    const keptReceipts:Receipt[]=[];
+    const nextReserved=new Set<string>();
+    for(const entry of old.receipts){
+      const onChain=snapshot.activity.find(t=>t.txid===entry.txid);
+      if(onChain?.confirmed)continue;
+      try{
+        const tx=await engine<{spent:string[]}>('transaction',{hex:entry.hex});
+        if(tx.spent.length>0&&tx.spent.some(op=>!liveOutpoints.has(op)))continue;
+        tx.spent.forEach(op=>nextReserved.add(op));
+      }catch{}
+      keptReceipts.push(entry);
+    }
+    await save({...old,receive:Math.max(old.receive,snapshot.receive),change:Math.max(old.change,snapshot.change),receipts:keptReceipts});
+    guard();setReservedOps(nextReserved);setSnap(snapshot);setRate(String(snapshot.rate));
     // Stop manual rotation before it would hide funds beyond a restoration scan's gap.
     setAddr((await addresses(acct(),false,journal.current.receive))[0]);
   };
   useEffect(()=>{run(async()=>{const saved=await read<Journal>(storageKey);guard();
     journal.current=saved||initial;setBook(journal.current);ready.current=true;
+    const res=await computeReserved(journal.current.receipts);guard();setReservedOps(res);
     setAddr((await addresses(acct(),false,journal.current.receive))[0]); if(config.explorer)await refresh();});},[]);
   const navigate=(s:Screen)=>{go(s);setBackup('');verify('');setQr(false);};
   const moveAddress=async()=>{
@@ -47,6 +74,8 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
   };
   const makeDraft=(d:Draft)=>{setDraft(d);setSigned(undefined);setQr(false);setNewId('');go('Workbench');};
   const build=async()=>{
+    const r=Number(rate);
+    if(!Number.isInteger(r)||r<1)throw new Error('Fee rate must be a whole number of at least 1 unit/vB.');
     const s=await discover(config,acct(),fixed,alive);guard();
     const a=acct();a.next_change_index=Math.max(a.next_change_index,s.change);
     if(!fixed && a.next_change_index>=s.usedChange+20)throw new Error('Pending change reservations reached the gap limit. Confirm a payment before requesting more.');
@@ -56,10 +85,10 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
       if(!onChain?.confirmed){const tx=await engine<{spent:string[]}>('transaction',{hex:entry.hex});tx.spent.forEach(op=>reserved.add(op));}
     }
     const utxos=s.utxos.filter(u=>!reserved.has(u.txid+':'+u.vout));
-    const review=await engine<Review>('build',{account:a,utxos,network:net,recipient:to.trim(),amount:sweep?'':amount.trim(),rate:Number(rate),rbf,memo,strategy,sweep});
+    const review=await engine<Review>('build',{account:a,utxos,network:net,recipient:to.trim(),amount:sweep?'':amount.trim(),rate:r,rbf,memo,strategy,sweep});
     const hasChange=!sweep&&review.outputs.length>(memo?2:1);
     guard();await save({...journal.current,receive:Math.max(journal.current.receive,s.receive),change:a.next_change_index+(hasChange&&!fixed?1:0)});
-    setSnap(s);makeDraft({review,changeIndex:hasChange?a.next_change_index:undefined});
+    setReservedOps(reserved);setSnap(s);makeDraft({review,changeIndex:hasChange?a.next_change_index:undefined});
   };
   const sign=async()=>{
     if(!draft)return;const psbt=draft.review.psbt_v0_base64;
@@ -72,14 +101,24 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
     if(!draft||!signed)return;
     const receipt:Receipt={...signed,psbt:draft.review.psbt_v0_base64,changeIndex:draft.changeIndex??-1};
     const recorded=journal.current.receipts.filter(r=>r.txid!==signed.txid);
+    const nextReceipts=[receipt,...recorded];
     // Persist before the request. A timeout may happen after a node has accepted the payment.
-    await save({...journal.current,receipts:[receipt,...recorded]});guard();
+    await save({...journal.current,receipts:nextReceipts});guard();
+    const res=await computeReserved(nextReceipts,snap?.activity);guard();setReservedOps(res);
     await broadcast(config,signed);guard();setNewId(signed.txid);setSigned(undefined);setDraft(undefined);setSweep(false);
     go('Activity');await refresh();
   };
+  const dismissReceipt=async(txid:string)=>{
+    const nextReceipts=journal.current.receipts.filter(r=>r.txid!==txid);
+    await save({...journal.current,receipts:nextReceipts});guard();
+    const res=await computeReserved(nextReceipts,snap?.activity);guard();
+    setReservedOps(res);
+  };
   const replace=async(r:Receipt)=>{
+    const feeRate=Number(rate);
+    if(!Number.isInteger(feeRate)||feeRate<1)throw new Error('Replacement fee rate must be a whole number of at least 1 unit/vB.');
     const tx=await inspectTx(config,r.txid);if(tx.confirmations!==0)throw new Error('Only pending transactions can be replaced.');
-    const review=await engine<Review>('bump',{account:acct(),network:net,psbt:r.psbt,previousHex:r.hex,changeIndex:r.changeIndex,rate:Number(rate)});
+    const review=await engine<Review>('bump',{account:acct(),network:net,psbt:r.psbt,previousHex:r.hex,changeIndex:r.changeIndex,rate:feeRate});
     makeDraft({review,changeIndex:r.changeIndex,prior:r.txid});
   };
   const confirmReset=()=>Alert.alert(
@@ -89,7 +128,7 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
   );
   const inspect=(txid:string)=>run(async()=>{const d=await inspectTx(config,txid);guard();setDetail(d);});
   const activity=snap?.activity||[];
-  const spendable=snap?snap.utxos.filter(u=>u.spendable).reduce((s,u)=>s+u.value,0):0;
+  const spendable=snap?snap.utxos.filter(u=>u.spendable&&!reservedOps.has(u.txid+':'+u.vout)).reduce((s,u)=>s+u.value,0):0;
   const row=(t:(typeof activity)[number])=><Pressable accessibilityRole="button" key={t.txid} onPress={()=>inspect(t.txid)} style={{paddingVertical:12,borderTopWidth:1,borderColor:c.line,gap:5}}>
     <Row>{t.net_units>=0?<ArrowDownLeft color={c.muted} size={16}/>:<ArrowUpRight color={c.muted} size={16}/>}<Txt tone="mono">{coins(t.net_units)} COIN</Txt></Row><Txt tone="muted">{t.confirmed?'Confirmed':'Pending'} · {t.txid.slice(0,14)}…</Txt></Pressable>;
   const primaryTab=screen==='Send'||screen==='Receive'?'Wallet':screen;
@@ -102,7 +141,7 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
       {!fixed&&<Button title="Reserve next address" onPress={()=>run(moveAddress)}/>}
       {profile.kind==='ledger'&&<Button title="Verify on Ledger" onPress={()=>run(async()=>{const r=await ledger<{device:string;coin:string}>(profile.deviceId!,'address',{account:acct(),index:book.receive,change:false});if(r.coin!==addr?.address)throw new Error('Device address differs.');verify('Verified device address '+r.device);})}/>}
       {!!verified&&<Txt tone="mono">{verified}</Txt>}</Card>}
-    {screen==='Send'&&<Card><Field label="Recipient address" value={to} set={setTo}/><ScanButton onData={a=>setTo(a.replace(/^coin:/i,'').trim())}/>
+    {screen==='Send'&&<Card><Field label="Recipient address" value={to} set={setTo}/><ScanButton onData={a=>setTo(a.trim().replace(/^coin:/i,'').split('?')[0].trim())}/>
       <View style={{flexDirection:'row',alignItems:'flex-end',gap:10}}>
         <View style={{flex:1}}><Field label="Amount in COIN" value={sweep&&snap?coins(spendable):amount} set={v=>{setSweep(false);setAmount(v);}} keyboardType="decimal-pad" placeholder="0.00000000"/></View>
         <Button title="Max" primary={sweep} onPress={()=>{const next=!sweep;setSweep(next);if(next&&snap)setAmount(coins(spendable));}}/>
@@ -116,7 +155,7 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
       <Card><Field label="Inspect transaction ID" value={lookup} set={setLookup}/><Row><Button title="Inspect" onPress={()=>inspect(lookup.trim())}/><Button title="Refresh" onPress={()=>run(refresh)}/></Row>
       {detail&&<><Txt tone="mono" selectable>{detail.txid}</Txt><Txt>{detail.status} · {detail.confirmations} confirmations</Txt>{detail.block&&<Txt tone="mono">{detail.block}</Txt>}<Txt>{detail.proofMessage}</Txt>{detail.memos.map((m,i)=><Txt key={i}>{m}</Txt>)}</>}</Card>
       <Card><Txt>Transactions</Txt>{activity.length?activity.map(row):<Txt tone="muted">No synced transactions.</Txt>}</Card>
-      {!!book.receipts.length&&<Card><Txt>Local submissions</Txt><Field label="Replacement fee rate · units/vB" value={rate} set={setRate} keyboardType="number-pad"/>{book.receipts.map(r=><View key={r.txid} style={{gap:8}}><Txt tone="mono" selectable>{r.txid}</Txt><Row><Button title="Retry broadcast" onPress={()=>run(async()=>{await broadcast(config,r);await refresh();})}/>{r.changeIndex>=0&&<Button title="Review fee bump" onPress={()=>run(()=>replace(r))}/>}</Row></View>)}</Card>}</>}
+      {!!book.receipts.length&&<Card><Txt>Local submissions</Txt><Field label="Replacement fee rate · units/vB" value={rate} set={setRate} keyboardType="number-pad"/>{book.receipts.map(r=><View key={r.txid} style={{gap:8}}><Txt tone="mono" selectable>{r.txid}</Txt><Row><Button title="Retry broadcast" onPress={()=>run(async()=>{await broadcast(config,r);await refresh();})}/>{r.changeIndex>=0&&<Button title="Review fee bump" onPress={()=>run(()=>replace(r))}/>}<Button title="Dismiss" onPress={()=>run(()=>dismissReceipt(r.txid))}/></Row></View>)}</Card>}</>}
     {screen==='Workbench'&&<><Card><Field label="PSBT · base64 or hex" value={blob} set={setBlob} multi/><Row><ScanButton psbt onData={setBlob}/><Button title="Inspect PSBT" onPress={()=>run(async()=>makeDraft({review:await engine<Review>('inspect',{psbt:blob.trim(),network:net})}))}/></Row></Card>
       {draft&&<><Card><Txt tone="label">{draft.prior?'REPLACEMENT OUTPUTS':'TRANSACTION OUTPUTS'}</Txt>{draft.review.outputs.map((o,i)=><View key={i} style={{gap:4}}><Txt tone="mono">{coins(o.value)} COIN</Txt><Txt tone="mono" selectable>{o.address==='OP_RETURN'?o.address+' · '+o.script:o.address}</Txt></View>)}
         <Txt tone="label">NETWORK FEE</Txt><Txt tone="mono">{draft.review.fee===null?'Unknown':coins(draft.review.fee)+' COIN'}</Txt><Txt tone="muted">{draft.review.inputs.length} input(s) · {draft.review.outputs.length} output(s)</Txt>

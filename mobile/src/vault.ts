@@ -11,6 +11,10 @@ export async function write(key:string,value:unknown){await AsyncStorage.setItem
 export const exists=(n:Network)=>Keychain.hasGenericPassword({service:service(n)});
 export async function clearVault(n:Network):Promise<void>{
   await Keychain.resetGenericPassword({service:service(n)});
+  const keys=await AsyncStorage.getAllKeys();
+  const prefix='wallet:'+n+':';
+  const toRemove=keys.filter(k=>k.startsWith(prefix));
+  if(toRemove.length)await AsyncStorage.multiRemove(toRemove);
 }
 export async function unlock(n:Network):Promise<{profile:Profile;secret:Secret}>{
   const result=await Keychain.getGenericPassword({service:service(n),authenticationPrompt:{title:'Unlock COIN wallet'}});

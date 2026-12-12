@@ -24,24 +24,74 @@ use crate::transaction::Transaction;
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_PEERS: usize = 64;
+const MAX_CONNS_PER_IP: usize = 8;
 const MAX_KNOWN_PEERS: usize = 256;
 const MAX_P2P_CONNS_PER_MIN: u32 = 120;
 const MAX_GLOBAL_P2P_CONNS_PER_MIN: u32 = 600;
 const MAX_INV_ITEMS: usize = 500;
+const INITIAL_HEADER_TIMEOUT: Duration = Duration::from_secs(3);
 const READ_FRAME_DEADLINE: Duration = Duration::from_secs(15);
 const BAN_DURATION_SECS: u64 = 600; // 10-minute auto-expiring ban window
+const MAX_BAN_ENTRIES: usize = 4096;
 /// Blocks requested per `GetBlocksRange` round trip during chunked sync.
 const SYNC_CHUNK_BLOCKS: u64 = 500;
 /// Hard server-side cap on blocks returned for one `GetBlocksRange` request.
 const MAX_RANGE_BLOCKS: usize = 1000;
 /// Byte budget for a single `Blocks` / `Mempool` response (well below `MAX_MESSAGE_BYTES`).
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of full blocks served in a single `GetData` response.
+const MAX_GETDATA_BLOCKS: usize = 16;
+/// Strict total byte budget for all frames sent in a single `GetData` response.
+const MAX_GETDATA_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Bounded queue capacity for the dedicated outbound P2P relay worker thread.
 const RELAY_QUEUE_CAPACITY: usize = 64;
+/// Bounded fan-out concurrency for outbound block/tx relay worker.
+const RELAY_PARALLELISM: usize = 8;
+/// Short timeouts for outbound gossip relay so dead peers cannot stall propagation.
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const RELAY_IO_TIMEOUT: Duration = Duration::from_secs(3);
+/// Consecutive relay failures before evicting a non-seed peer from `known_peers`.
+const MAX_PEER_FAILURES: u32 = 5;
+/// Periodic background sync interval for fork recovery.
+const FORK_SYNC_INTERVAL_SECS: u64 = 60;
 
 enum RelayJob {
     Block(Block),
     Tx(Transaction),
+}
+
+/// Cloneable handle for enqueueing validated blocks or transactions into the P2P relay worker.
+#[derive(Clone)]
+pub struct RelayHandle {
+    tx: std::sync::mpsc::SyncSender<RelayJob>,
+}
+
+impl RelayHandle {
+    /// Queue a validated transaction for outbound P2P gossip relay (non-blocking).
+    pub fn relay_tx(&self, tx: Transaction) -> bool {
+        self.tx.try_send(RelayJob::Tx(tx)).is_ok()
+    }
+
+    /// Queue a validated block for outbound P2P gossip relay (non-blocking).
+    pub fn relay_block(&self, block: Block) -> bool {
+        self.tx.try_send(RelayJob::Block(block)).is_ok()
+    }
+}
+
+/// Receiving half of a P2P relay channel, consumed by `run_node_with_state_and_relay`.
+pub struct RelayReceiver {
+    rx: std::sync::mpsc::Receiver<RelayJob>,
+}
+
+/// Create a bounded `(RelayHandle, RelayReceiver)` pair for wiring co-located services
+/// (such as Explorer `POST /api/tx`) directly into the P2P gossip worker.
+pub fn relay_channel() -> (RelayHandle, RelayReceiver) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<RelayJob>(RELAY_QUEUE_CAPACITY);
+    (RelayHandle { tx }, RelayReceiver { rx })
+}
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 
@@ -59,10 +109,23 @@ fn is_proxy_or_internal_ip(ip: IpAddr) -> bool {
     }
 }
 
-struct ConnGuard(Arc<AtomicUsize>);
+struct ConnGuard {
+    global: Arc<AtomicUsize>,
+    per_ip: Option<(Arc<Mutex<HashMap<String, usize>>>, String)>,
+}
+
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.global.fetch_sub(1, Ordering::Relaxed);
+        if let Some((map, ip)) = &self.per_ip {
+            let mut counts = lock_unpoisoned(map);
+            if let Some(c) = counts.get_mut(ip) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    counts.remove(ip);
+                }
+            }
+        }
     }
 }
 
@@ -226,10 +289,18 @@ fn read_exact_with_deadline(
 }
 
 pub fn read_message(stream: &mut TcpStream, network: Network) -> io::Result<P2pMessage> {
-    let deadline = Instant::now() + READ_FRAME_DEADLINE;
+    read_message_with_header_timeout(stream, network, READ_FRAME_DEADLINE)
+}
+
+fn read_message_with_header_timeout(
+    stream: &mut TcpStream,
+    network: Network,
+    header_timeout: Duration,
+) -> io::Result<P2pMessage> {
+    let header_deadline = Instant::now() + header_timeout;
     let expected_magic = network.params().magic;
     let mut magic = [0u8; 4];
-    read_exact_with_deadline(stream, &mut magic, deadline)?;
+    read_exact_with_deadline(stream, &mut magic, header_deadline)?;
     if magic != expected_magic {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -237,7 +308,7 @@ pub fn read_message(stream: &mut TcpStream, network: Network) -> io::Result<P2pM
         ));
     }
     let mut len_bytes = [0u8; 4];
-    read_exact_with_deadline(stream, &mut len_bytes, deadline)?;
+    read_exact_with_deadline(stream, &mut len_bytes, header_deadline)?;
     let len = u32::from_le_bytes(len_bytes) as usize;
     if len > MAX_MESSAGE_BYTES {
         return Err(io::Error::new(
@@ -245,6 +316,7 @@ pub fn read_message(stream: &mut TcpStream, network: Network) -> io::Result<P2pM
             "message exceeds max size",
         ));
     }
+    let deadline = Instant::now() + READ_FRAME_DEADLINE;
     let mut payload = Vec::with_capacity(len.min(64 * 1024));
     let mut remaining = len;
     let mut chunk = [0u8; 8192];
@@ -274,6 +346,16 @@ pub fn read_message(stream: &mut TcpStream, network: Network) -> io::Result<P2pM
 
 /// Connect to a `host:port` peer with a bounded connect timeout so dead peers never stall threads.
 pub fn connect_with_timeout(peer_addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+    connect_with_timeout_for_network(peer_addr, timeout, Network::Regtest)
+}
+
+/// Connect to a `host:port` peer with a bounded connect timeout, rejecting resolved non-routable
+/// IPs when `network != Network::Regtest` to prevent DNS-to-internal-IP SSRF.
+pub fn connect_with_timeout_for_network(
+    peer_addr: &str,
+    timeout: Duration,
+    network: Network,
+) -> io::Result<TcpStream> {
     let addrs: Vec<_> = peer_addr.to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(io::Error::new(
@@ -283,6 +365,16 @@ pub fn connect_with_timeout(peer_addr: &str, timeout: Duration) -> io::Result<Tc
     }
     let mut last_err = None;
     for addr in addrs {
+        if network != Network::Regtest && is_non_routable_ip(addr.ip()) {
+            last_err = Some(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to connect to non-routable resolved IP {} for '{peer_addr}' on {network:?}",
+                    addr.ip()
+                ),
+            ));
+            continue;
+        }
         match TcpStream::connect_timeout(&addr, timeout) {
             Ok(s) => return Ok(s),
             Err(e) => last_err = Some(e),
@@ -394,8 +486,8 @@ enum TipError {
     Unsupported(String),
 }
 
-fn connect_peer_io(peer_addr: &str, read_secs: u64) -> Result<TcpStream, String> {
-    let stream = connect_with_timeout(peer_addr, Duration::from_secs(6))
+fn connect_peer_io(peer_addr: &str, read_secs: u64, network: Network) -> Result<TcpStream, String> {
+    let stream = connect_with_timeout_for_network(peer_addr, Duration::from_secs(6), network)
         .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(read_secs)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -403,7 +495,7 @@ fn connect_peer_io(peer_addr: &str, read_secs: u64) -> Result<TcpStream, String>
 }
 
 fn request_tip(peer_addr: &str, net: Network) -> Result<PeerTip, TipError> {
-    let mut stream = connect_peer_io(peer_addr, 10).map_err(TipError::Unreachable)?;
+    let mut stream = connect_peer_io(peer_addr, 10, net).map_err(TipError::Unreachable)?;
     send_message(&mut stream, &P2pMessage::GetTip, net)
         .map_err(|e| TipError::Unreachable(format!("failed to send GetTip: {e}")))?;
     match read_message(&mut stream, net) {
@@ -446,7 +538,7 @@ fn fetch_range(
     from_height: u64,
     max: u32,
 ) -> Result<Vec<Block>, String> {
-    let mut stream = connect_peer_io(peer_addr, 30)?;
+    let mut stream = connect_peer_io(peer_addr, 30, net)?;
     send_message(
         &mut stream,
         &P2pMessage::GetBlocksRange { from_height, max },
@@ -544,7 +636,7 @@ fn append_range(staged: &mut Blockchain, blocks: Vec<Block>, requested: u32) -> 
 
 /// Fetch a peer's pending (unconfirmed) transactions.
 pub fn fetch_peer_mempool(peer_addr: &str, network: Network) -> Result<Vec<Transaction>, String> {
-    let mut stream = connect_peer_io(peer_addr, 15)?;
+    let mut stream = connect_peer_io(peer_addr, 15, network)?;
     send_message(&mut stream, &P2pMessage::GetMempool, network)
         .map_err(|e| format!("failed to send GetMempool: {e}"))?;
     match read_message(&mut stream, network) {
@@ -572,7 +664,7 @@ pub fn sync_mempool_from_peer(peer_addr: &str, chain: &mut Blockchain) -> Result
 /// Legacy whole-chain sync used only for peers that predate `GetTip` / `GetBlocksRange`.
 fn legacy_sync_from_peer(peer_addr: &str, chain: &mut Blockchain) -> Result<bool, String> {
     let net = chain.network;
-    let mut stream = connect_with_timeout(peer_addr, Duration::from_secs(5))
+    let mut stream = connect_with_timeout_for_network(peer_addr, Duration::from_secs(5), net)
         .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -596,7 +688,7 @@ fn legacy_sync_from_peer(peer_addr: &str, chain: &mut Blockchain) -> Result<bool
     }
 
     // Step 2: Download full blocks over a fresh connection and verify/adopt via Nakamoto consensus.
-    let mut block_stream = connect_with_timeout(peer_addr, Duration::from_secs(5))
+    let mut block_stream = connect_with_timeout_for_network(peer_addr, Duration::from_secs(5), net)
         .map_err(|e| format!("failed to reconnect to peer {peer_addr}: {e}"))?;
     let _ = block_stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = block_stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -616,14 +708,50 @@ fn legacy_sync_from_peer(peer_addr: &str, chain: &mut Blockchain) -> Result<bool
     }
 }
 
-pub fn broadcast_block(peer_addr: &str, block: &Block, network: Network) -> Result<String, String> {
-    let mut stream = connect_with_timeout(peer_addr, Duration::from_secs(4))
+fn broadcast_block_with_timeout(
+    peer_addr: &str,
+    block: &Block,
+    network: Network,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<String, String> {
+    let mut stream = connect_with_timeout_for_network(peer_addr, connect_timeout, network)
         .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
     send_message(&mut stream, &P2pMessage::NewBlock(block.clone()), network)
         .map_err(|e| format!("send failed: {e}"))?;
-    match read_message(&mut stream, network) {
+    match read_message_with_header_timeout(&mut stream, network, io_timeout) {
+        Ok(P2pMessage::Ack(msg)) => Ok(msg),
+        Ok(other) => Ok(format!("{other:?}")),
+        Err(e) => Err(format!("no ack: {e}")),
+    }
+}
+
+pub fn broadcast_block(peer_addr: &str, block: &Block, network: Network) -> Result<String, String> {
+    broadcast_block_with_timeout(
+        peer_addr,
+        block,
+        network,
+        Duration::from_secs(4),
+        Duration::from_secs(5),
+    )
+}
+
+fn broadcast_tx_with_timeout(
+    peer_addr: &str,
+    tx: &Transaction,
+    network: Network,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<String, String> {
+    let mut stream = connect_with_timeout_for_network(peer_addr, connect_timeout, network)
+        .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
+    send_message(&mut stream, &P2pMessage::NewTx(tx.clone()), network)
+        .map_err(|e| format!("send failed: {e}"))?;
+    match read_message_with_header_timeout(&mut stream, network, io_timeout) {
         Ok(P2pMessage::Ack(msg)) => Ok(msg),
         Ok(other) => Ok(format!("{other:?}")),
         Err(e) => Err(format!("no ack: {e}")),
@@ -635,22 +763,18 @@ pub fn broadcast_tx(
     tx: &Transaction,
     network: Network,
 ) -> Result<String, String> {
-    let mut stream = connect_with_timeout(peer_addr, Duration::from_secs(4))
-        .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    send_message(&mut stream, &P2pMessage::NewTx(tx.clone()), network)
-        .map_err(|e| format!("send failed: {e}"))?;
-    match read_message(&mut stream, network) {
-        Ok(P2pMessage::Ack(msg)) => Ok(msg),
-        Ok(other) => Ok(format!("{other:?}")),
-        Err(e) => Err(format!("no ack: {e}")),
-    }
+    broadcast_tx_with_timeout(
+        peer_addr,
+        tx,
+        network,
+        Duration::from_secs(4),
+        Duration::from_secs(5),
+    )
 }
 
 /// Query a seed/peer node for its known peer list (`GetAddr` -> `Addr`).
 pub fn discover_peers(peer_addr: &str, network: Network) -> Result<Vec<String>, String> {
-    let mut stream = connect_with_timeout(peer_addr, Duration::from_secs(4))
+    let mut stream = connect_with_timeout_for_network(peer_addr, Duration::from_secs(4), network)
         .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -672,14 +796,110 @@ pub fn run_node(listen_addr: &str, peers: Vec<String>, storage: Storage) -> Resu
     run_node_with_state(listen_addr, peers, storage, shared_state)
 }
 
+/// Stage a candidate chain from `peer_addr` without holding `state.lock()` across blocking network I/O.
+/// Acquires `state.lock()` only briefly to snapshot the starting chain and to re-check chainwork
+/// before calling `adopt_verified`.
+fn sync_shared_state_from_peer(
+    peer_addr: &str,
+    state: &Arc<Mutex<Blockchain>>,
+    storage: &Storage,
+) -> Result<bool, String> {
+    let (network, local_work, genesis_hash) = {
+        let guard = lock_unpoisoned(state);
+        let genesis = guard.blocks.first().map(Block::hash);
+        (guard.network, guard.total_chainwork(), genesis)
+    };
+
+    let staged = match request_tip(peer_addr, network) {
+        Ok(tip) => {
+            if tip.work <= local_work {
+                return Ok(false);
+            }
+            let mut candidate = lock_unpoisoned(state).clone();
+            if !stage_tip(&mut candidate, &tip, SYNC_CHUNK_BLOCKS, |from, count| {
+                fetch_range(peer_addr, network, from, count)
+            })? {
+                return Ok(false);
+            }
+            candidate
+        }
+        Err(TipError::Unreachable(e)) => return Err(e),
+        Err(TipError::Unsupported(_)) => {
+            let mut candidate = lock_unpoisoned(state).clone();
+            if !legacy_sync_from_peer(peer_addr, &mut candidate)? {
+                return Ok(false);
+            }
+            candidate
+        }
+    };
+
+    let mut guard = lock_unpoisoned(state);
+    if staged.blocks.first().map(Block::hash) != genesis_hash {
+        return Err("peer has a different genesis block".into());
+    }
+    if staged.total_chainwork() <= guard.total_chainwork() {
+        return Ok(false);
+    }
+    guard.adopt_verified(staged.blocks, staged.utxo_set);
+    let _ = storage.save_chain(&guard);
+    Ok(true)
+}
+
+/// Serialize a `P2pMessage` and send it if it fits within `*remaining_budget` bytes.
+/// Returns `Ok(true)` if sent, `Ok(false)` if it would exceed the remaining byte budget.
+fn send_message_within_budget(
+    stream: &mut TcpStream,
+    msg: &P2pMessage,
+    network: Network,
+    remaining_budget: &mut usize,
+) -> io::Result<bool> {
+    let magic = network.params().magic;
+    let mut frame = Frame(Vec::new());
+    serde_json::to_writer(&mut frame, msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let payload = frame.0;
+    let total_frame_bytes = payload.len().saturating_add(8);
+    if total_frame_bytes > *remaining_budget {
+        return Ok(false);
+    }
+    let len = payload.len() as u32;
+    stream.write_all(&magic)?;
+    stream.write_all(&len.to_le_bytes())?;
+    stream.write_all(&payload)?;
+    stream.flush()?;
+    *remaining_budget -= total_frame_bytes;
+    Ok(true)
+}
+
 /// Run a persistent TCP P2P node backed by a caller-supplied shared in-memory `Blockchain`.
 pub fn run_node_with_state(
+    listen_addr: &str,
+    peers: Vec<String>,
+    storage: Storage,
+    shared_state: Arc<Mutex<Blockchain>>,
+) -> Result<(), String> {
+    let (relay_handle, relay_rx) = relay_channel();
+    run_node_with_state_and_relay(
+        listen_addr,
+        peers,
+        storage,
+        shared_state,
+        relay_handle,
+        relay_rx,
+    )
+}
+
+/// Run a persistent TCP P2P node backed by a caller-supplied shared `Blockchain` and
+/// externally shareable `RelayHandle` / `RelayReceiver` pair.
+pub fn run_node_with_state_and_relay(
     listen_addr: &str,
     mut peers: Vec<String>,
     storage: Storage,
     shared_state: Arc<Mutex<Blockchain>>,
+    relay_handle: RelayHandle,
+    relay_rx: RelayReceiver,
 ) -> Result<(), String> {
-    let network = shared_state.lock().unwrap().network;
+    let network = lock_unpoisoned(&shared_state).network;
     for seed in network.params().default_seeds {
         if !peers.iter().any(|p| p == seed) {
             peers.push((*seed).to_string());
@@ -704,23 +924,83 @@ pub fn run_node_with_state(
 
     let state = shared_state;
     let known_peers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(peers.clone()));
-    let (relay_tx, relay_rx) = std::sync::mpsc::sync_channel::<RelayJob>(RELAY_QUEUE_CAPACITY);
+    let default_seeds: HashSet<String> = network
+        .params()
+        .default_seeds
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     {
         let relay_peers = Arc::clone(&known_peers);
+        let relay_rx = relay_rx.rx;
         thread::spawn(move || {
+            let mut failures: HashMap<String, u32> = HashMap::new();
             while let Ok(job) = relay_rx.recv() {
-                let targets = relay_peers.lock().unwrap().clone();
-                match job {
-                    RelayJob::Block(block) => {
-                        for peer in &targets {
-                            let _ = broadcast_block(peer, &block, network);
+                let targets = lock_unpoisoned(&relay_peers).clone();
+                if targets.is_empty() {
+                    continue;
+                }
+                let mut evict: Vec<String> = Vec::new();
+                for chunk in targets.chunks(RELAY_PARALLELISM) {
+                    let results: Vec<(String, bool)> = thread::scope(|s| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|peer| {
+                                let peer = peer.clone();
+                                let job_ref = &job;
+                                s.spawn(move || {
+                                    let ok = match job_ref {
+                                        RelayJob::Block(block) => broadcast_block_with_timeout(
+                                            &peer,
+                                            block,
+                                            network,
+                                            RELAY_CONNECT_TIMEOUT,
+                                            RELAY_IO_TIMEOUT,
+                                        )
+                                        .is_ok(),
+                                        RelayJob::Tx(tx) => broadcast_tx_with_timeout(
+                                            &peer,
+                                            tx,
+                                            network,
+                                            RELAY_CONNECT_TIMEOUT,
+                                            RELAY_IO_TIMEOUT,
+                                        )
+                                        .is_ok(),
+                                    };
+                                    (peer, ok)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap_or_else(|_| (String::new(), false)))
+                            .collect()
+                    });
+                    for (peer, ok) in results {
+                        if peer.is_empty() {
+                            continue;
+                        }
+                        if ok {
+                            failures.remove(&peer);
+                        } else {
+                            let count = failures.entry(peer.clone()).or_insert(0);
+                            *count = count.saturating_add(1);
+                            if *count >= MAX_PEER_FAILURES && !default_seeds.contains(&peer) {
+                                evict.push(peer);
+                            }
                         }
                     }
-                    RelayJob::Tx(tx) => {
-                        for peer in &targets {
-                            let _ = broadcast_tx(peer, &tx, network);
-                        }
+                }
+                if !evict.is_empty() {
+                    let mut kp = lock_unpoisoned(&relay_peers);
+                    kp.retain(|p| !evict.contains(p));
+                    for p in &evict {
+                        failures.remove(p);
                     }
+                    eprintln!(
+                        "[P2P] Evicted {} persistently unreachable peer(s) from known_peers",
+                        evict.len()
+                    );
                 }
             }
         });
@@ -728,30 +1008,62 @@ pub fn run_node_with_state(
     let ban_scores: Arc<Mutex<HashMap<String, (u32, Instant)>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let per_ip_conns: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut rate_limiter = IpRateLimiter::new(60, MAX_P2P_CONNS_PER_MIN);
     let mut global_rate_limiter = IpRateLimiter::new(60, MAX_GLOBAL_P2P_CONNS_PER_MIN);
     let storage = Arc::new(storage);
 
+    // Stage initial sync off-lock so Explorer and inbound readers are never blocked by peer I/O.
     for peer in &peers {
-        let mut guard = state.lock().unwrap();
-        match sync_from_peer(peer, &mut guard) {
+        match sync_shared_state_from_peer(peer, &state, &storage) {
             Ok(true) => {
-                let _ = storage.save_chain(&guard);
-                println!(
-                    "[P2P] Synced heavier chain from {peer} (height={})",
-                    guard.height()
-                );
+                let h = lock_unpoisoned(&state).height();
+                println!("[P2P] Synced heavier chain from {peer} (height={h})");
             }
             Ok(false) => println!("[P2P] Already up to date with {peer}"),
             Err(e) => eprintln!("[P2P] Could not sync with {peer}: {e}"),
         }
     }
 
+    // Periodic & fork-triggered background sync worker for >= 2-block fork recovery.
+    let (sync_trigger_tx, sync_trigger_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    {
+        let sync_state = Arc::clone(&state);
+        let sync_storage = Arc::clone(&storage);
+        let sync_peers = Arc::clone(&known_peers);
+        thread::spawn(move || {
+            let mut last_sync: Option<Instant> = None;
+            loop {
+                match sync_trigger_rx.recv_timeout(Duration::from_secs(FORK_SYNC_INTERVAL_SECS)) {
+                    Ok(()) => {
+                        if last_sync.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+                            continue;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                last_sync = Some(Instant::now());
+                let targets = lock_unpoisoned(&sync_peers).clone();
+                for peer in targets {
+                    if let Ok(true) =
+                        sync_shared_state_from_peer(&peer, &sync_state, &sync_storage)
+                    {
+                        let h = lock_unpoisoned(&sync_state).height();
+                        println!(
+                            "[P2P] Fork-recovery sync adopted heavier chain from {peer} (height={h})"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     let listener = TcpListener::bind(listen_addr)
         .map_err(|e| format!("failed to bind {listen_addr}: {e}"))?;
     println!(
         "[P2P] The Coin ({network:?}) node listening on {listen_addr} (height={}, peers={})",
-        state.lock().unwrap().height(),
+        lock_unpoisoned(&state).height(),
         peers.len()
     );
 
@@ -772,7 +1084,7 @@ pub fn run_node_with_state(
         }
         // Drop connections from actively banned non-proxy peers (auto-expires after BAN_DURATION_SECS).
         if !is_proxy {
-            let mut scores = ban_scores.lock().unwrap();
+            let mut scores = lock_unpoisoned(&ban_scores);
             if let Some(&(score, since)) = scores.get(&peer_ip) {
                 if since.elapsed().as_secs() >= BAN_DURATION_SECS {
                     scores.remove(&peer_ip);
@@ -791,8 +1103,25 @@ pub fn run_node_with_state(
             eprintln!("[P2P] Connection cap ({MAX_CONCURRENT_PEERS}) reached; dropping {peer_ip}");
             continue;
         }
+        let per_ip_guard = if !is_proxy {
+            let mut counts = lock_unpoisoned(&per_ip_conns);
+            let cur = counts.get(&peer_ip).copied().unwrap_or(0);
+            if cur >= MAX_CONNS_PER_IP {
+                eprintln!(
+                    "[P2P] Per-IP connection cap ({MAX_CONNS_PER_IP}) reached for {peer_ip}; dropping"
+                );
+                continue;
+            }
+            counts.insert(peer_ip.clone(), cur + 1);
+            Some((Arc::clone(&per_ip_conns), peer_ip.clone()))
+        } else {
+            None
+        };
         active_conns.fetch_add(1, Ordering::Relaxed);
-        let guard = ConnGuard(Arc::clone(&active_conns));
+        let guard = ConnGuard {
+            global: Arc::clone(&active_conns),
+            per_ip: per_ip_guard,
+        };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -800,21 +1129,31 @@ pub fn run_node_with_state(
         let storage = Arc::clone(&storage);
         let ban_scores = Arc::clone(&ban_scores);
         let known_peers = Arc::clone(&known_peers);
-        let relay_tx = relay_tx.clone();
+        let relay_handle = relay_handle.clone();
+        let sync_trigger_tx = sync_trigger_tx.clone();
         let listen_copy = listen_addr.to_string();
 
         thread::spawn(move || {
             let _conn_guard = guard;
-            let Ok(msg) = read_message(&mut stream, network) else {
-                return;
-            };
 
             let record_misbehavior = |points: u32| {
                 if is_proxy {
                     return; // Never ban shared reverse-proxy/CGNAT IPs.
                 }
-                let mut scores = ban_scores.lock().unwrap();
+                let mut scores = lock_unpoisoned(&ban_scores);
                 let now = Instant::now();
+                if scores.len() >= MAX_BAN_ENTRIES {
+                    scores.retain(|_, (_, ts)| now.duration_since(*ts).as_secs() < BAN_DURATION_SECS);
+                    if scores.len() >= MAX_BAN_ENTRIES && !scores.contains_key(&peer_ip) {
+                        if let Some(oldest_key) = scores
+                            .iter()
+                            .min_by_key(|(_, (_, ts))| *ts)
+                            .map(|(k, _)| k.clone())
+                        {
+                            scores.remove(&oldest_key);
+                        }
+                    }
+                }
                 let entry = scores.entry(peer_ip.clone()).or_insert((0, now));
                 if now.duration_since(entry.1).as_secs() >= BAN_DURATION_SECS {
                     *entry = (points, now);
@@ -823,7 +1162,24 @@ pub fn run_node_with_state(
                     entry.1 = now;
                 }
                 if entry.0 >= BAN_THRESHOLD {
-                    eprintln!("[P2P] Peer {peer_ip} BANNED for {BAN_DURATION_SECS}s (score={})", entry.0);
+                    eprintln!(
+                        "[P2P] Peer {peer_ip} BANNED for {BAN_DURATION_SECS}s (score={})",
+                        entry.0
+                    );
+                }
+            };
+
+            let msg = match read_message_with_header_timeout(
+                &mut stream,
+                network,
+                INITIAL_HEADER_TIMEOUT,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::InvalidData) {
+                        record_misbehavior(15);
+                    }
+                    return;
                 }
             };
 
@@ -831,14 +1187,14 @@ pub fn run_node_with_state(
                 P2pMessage::Version { height, listen_addr: peer_listen, .. } => {
                     if let Some(addr) = peer_listen {
                         if is_valid_peer_addr(&addr, network) {
-                            let mut kp = known_peers.lock().unwrap();
+                            let mut kp = lock_unpoisoned(&known_peers);
                             if addr != listen_copy && !kp.contains(&addr) && kp.len() < MAX_KNOWN_PEERS {
                                 kp.push(addr);
                             }
                         }
                     }
                     let (our_height, work_hex) = {
-                        let guard = state.lock().unwrap();
+                        let guard = lock_unpoisoned(&state);
                         (guard.height(), guard.total_chainwork().to_hex())
                     };
                     println!("[P2P] Version from {peer_ip} (peer_height={height}, ours={our_height})");
@@ -860,7 +1216,7 @@ pub fn run_node_with_state(
                 P2pMessage::Pong(_) => {}
                 P2pMessage::GetHeaders { from_height } => {
                     let response = {
-                        let guard = state.lock().unwrap();
+                        let guard = lock_unpoisoned(&state);
                         let start = usize::try_from(from_height).unwrap_or(usize::MAX);
                         let blocks = guard.blocks.get(start..).unwrap_or_default();
                         let page = bounded_page(blocks.iter().map(|b| &b.header), MAX_MESSAGE_BYTES);
@@ -872,7 +1228,7 @@ pub fn run_node_with_state(
                 P2pMessage::Headers(_) => {}
                 P2pMessage::GetBlocks => {
                     let response = {
-                        let guard = state.lock().unwrap();
+                        let guard = lock_unpoisoned(&state);
                         let page = bounded_page(guard.blocks.iter(), MAX_MESSAGE_BYTES);
                         if page.len() == guard.blocks.len() { P2pMessage::Blocks(page) }
                         else { P2pMessage::Ack("use GetBlocksRange".into()) }
@@ -891,7 +1247,7 @@ pub fn run_node_with_state(
                 P2pMessage::Inv(items) => {
                     let items = dedup_inv_items(items);
                     let missing: Vec<InvItem> = {
-                        let guard = state.lock().unwrap();
+                        let guard = lock_unpoisoned(&state);
                         items
                             .into_iter()
                             .filter(|item| match item {
@@ -904,14 +1260,20 @@ pub fn run_node_with_state(
                 }
                 P2pMessage::GetData(items) => {
                     let items = dedup_inv_items(items);
+                    // Collect bounded items under lock, then release state.lock() before serializing frames.
                     let responses: Vec<P2pMessage> = {
-                        let guard = state.lock().unwrap();
+                        let guard = lock_unpoisoned(&state);
                         let mut out = Vec::new();
+                        let mut blocks_added = 0usize;
                         for item in items {
                             match item {
                                 InvItem::Block(h) => {
+                                    if blocks_added >= MAX_GETDATA_BLOCKS {
+                                        continue;
+                                    }
                                     if let Some(b) = guard.block_by_hash(&h) {
                                         out.push(P2pMessage::NewBlock(b.clone()));
+                                        blocks_added += 1;
                                     }
                                 }
                                 InvItem::Tx(id) => {
@@ -923,18 +1285,25 @@ pub fn run_node_with_state(
                         }
                         out
                     };
+                    let mut remaining_budget = MAX_GETDATA_RESPONSE_BYTES;
                     for resp in responses {
-                        if send_message(&mut stream, &resp, network).is_err() {
-                            break;
+                        match send_message_within_budget(
+                            &mut stream,
+                            &resp,
+                            network,
+                            &mut remaining_budget,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) | Err(_) => break,
                         }
                     }
                 }
                 P2pMessage::GetAddr => {
-                    let addrs = known_peers.lock().unwrap().clone();
+                    let addrs = lock_unpoisoned(&known_peers).clone();
                     let _ = send_message(&mut stream, &P2pMessage::Addr(addrs), network);
                 }
                 P2pMessage::Addr(addrs) => {
-                    let mut kp = known_peers.lock().unwrap();
+                    let mut kp = lock_unpoisoned(&known_peers);
                     for a in addrs {
                         if is_valid_peer_addr(&a, network)
                             && a != listen_copy
@@ -949,46 +1318,52 @@ pub fn run_node_with_state(
                     let height = block.height;
                     let block_hash_bytes = block.hash();
                     let hash = block.hash_hex();
-                    let (ack_msg, should_relay) = {
-                        let mut guard = state.lock().unwrap();
+                    let (ack_msg, should_relay, trigger_fork_sync) = {
+                        let mut guard = lock_unpoisoned(&state);
                         if guard.block_by_hash(&block_hash_bytes).is_some() {
-                            ("block already known".to_string(), false)
+                            ("block already known".to_string(), false, false)
                         } else {
                             match guard.append_block(block.clone()) {
                                 Ok(()) => {
                                     let _ = storage.save_chain(&guard);
                                     println!("[P2P] Accepted block #{height} ({}...) from {peer_ip}", &hash[..12]);
-                                    ("block accepted".to_string(), true)
+                                    ("block accepted".to_string(), true, false)
                                 }
                                 Err(e) => {
-                                    // Never penalize benign stale/competing PoW blocks (normal during mining races).
-                                    if !matches!(
+                                    let is_fork_signal = matches!(
                                         e,
                                         ChainError::InvalidHeight { .. }
                                             | ChainError::InvalidPrevHash(_)
-                                            | ChainError::InvalidBits { .. }
-                                            | ChainError::InsufficientChainwork
-                                    ) {
+                                    );
+                                    // Never penalize benign stale/competing PoW blocks (normal during mining races).
+                                    if !is_fork_signal
+                                        && !matches!(
+                                            e,
+                                            ChainError::InvalidBits { .. }
+                                                | ChainError::InsufficientChainwork
+                                        )
+                                    {
                                         record_misbehavior(25);
                                     }
                                     eprintln!("[P2P] Rejected block #{height} from {peer_ip}: {e}");
-                                    (format!("rejected: {e}"), false)
+                                    (format!("rejected: {e}"), false, is_fork_signal)
                                 }
                             }
                         }
                     };
                     let _ = send_message(&mut stream, &P2pMessage::Ack(ack_msg), network);
-                    if should_relay {
-                        if let Err(err) = relay_tx.try_send(RelayJob::Block(block)) {
-                            eprintln!("[P2P] Relay queue saturated; dropping block #{height} relay: {err}");
-                        }
+                    if should_relay && !relay_handle.relay_block(block) {
+                        eprintln!("[P2P] Relay queue saturated; dropping block #{height} relay");
+                    }
+                    if trigger_fork_sync {
+                        let _ = sync_trigger_tx.try_send(());
                     }
                 }
                 P2pMessage::NewTx(tx) => {
                     let txid_bytes = tx.txid();
                     let txid = tx.txid_hex();
                     let (ack_msg, should_relay) = {
-                        let mut guard = state.lock().unwrap();
+                        let mut guard = lock_unpoisoned(&state);
                         if guard.mempool.entries.contains_key(&txid_bytes) {
                             ("tx already known".to_string(), false)
                         } else {
@@ -1011,18 +1386,16 @@ pub fn run_node_with_state(
                         }
                     };
                     let _ = send_message(&mut stream, &P2pMessage::Ack(ack_msg), network);
-                    if should_relay {
-                        if let Err(err) = relay_tx.try_send(RelayJob::Tx(tx)) {
-                            eprintln!(
-                                "[P2P] Relay queue saturated; dropping tx {}... relay: {err}",
-                                &txid[..12]
-                            );
-                        }
+                    if should_relay && !relay_handle.relay_tx(tx) {
+                        eprintln!(
+                            "[P2P] Relay queue saturated; dropping tx {}... relay",
+                            &txid[..12]
+                        );
                     }
                 }
                 P2pMessage::GetTip => {
                     let msg = {
-                        let guard = state.lock().unwrap();
+                        let guard = lock_unpoisoned(&state);
                         P2pMessage::Tip {
                             height: guard.height(),
                             hash_hex: guard.tip().map(|b| b.hash_hex()).unwrap_or_default(),
@@ -1033,7 +1406,7 @@ pub fn run_node_with_state(
                 }
                 P2pMessage::GetBlocksRange { from_height, max } => {
                     let out = {
-                        let guard = state.lock().unwrap();
+                        let guard = lock_unpoisoned(&state);
                         let start = usize::try_from(from_height).unwrap_or(usize::MAX);
                         bounded_page(guard.blocks.get(start..).unwrap_or_default().iter()
                             .take((max as usize).min(MAX_RANGE_BLOCKS)), MAX_RESPONSE_BYTES)
@@ -1042,7 +1415,7 @@ pub fn run_node_with_state(
                 }
                 P2pMessage::GetMempool => {
                     let out = {
-                        let guard = state.lock().unwrap();
+                        let guard = lock_unpoisoned(&state);
                         bounded_page(guard.mempool.relay_order().into_iter(), MAX_RESPONSE_BYTES)
                     };
                     let _ = send_message(&mut stream, &P2pMessage::Mempool(out), network);
@@ -1229,7 +1602,7 @@ mod tests {
         let longer = mined_chain(&miner, 3);
         let addr = start_node(&base, "unsolicited-blocks");
 
-        let mut stream = connect_peer_io(&addr, 5).unwrap();
+        let mut stream = connect_peer_io(&addr, 5, NET).unwrap();
         send_message(&mut stream, &P2pMessage::Blocks(longer.blocks.clone()), NET).unwrap();
         let reply = read_message(&mut stream, NET).unwrap();
         match reply {
@@ -1238,5 +1611,24 @@ mod tests {
         }
         let tip = fetch_peer_tip(&addr, NET).unwrap();
         assert_eq!(tip.height, 1);
+    }
+
+    #[test]
+    fn connect_with_timeout_for_network_blocks_non_routable_on_mainnet() {
+        let err = connect_with_timeout_for_network(
+            "127.0.0.1:8333",
+            Duration::from_millis(200),
+            Network::Mainnet,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let err_v6 = connect_with_timeout_for_network(
+            "[::1]:8333",
+            Duration::from_millis(200),
+            Network::Testnet,
+        )
+        .unwrap_err();
+        assert_eq!(err_v6.kind(), io::ErrorKind::PermissionDenied);
     }
 }

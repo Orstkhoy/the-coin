@@ -10,7 +10,7 @@ services:
       - "serve"
       - "--p2p-listen"
       - "0.0.0.0:8333"
-      - "--explorer-listen"
+      - "--web-listen"
       - "0.0.0.0:8080"
     volumes:
       - coin_data:/data

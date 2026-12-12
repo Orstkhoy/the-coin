@@ -43,7 +43,7 @@ export function Page({children}:{children:React.ReactNode}){return <ScrollView k
 export function Notice({error,busy}:{error:string;busy:boolean}){const c=useColors();if(!error&&!busy)return null;
   return <View accessibilityLiveRegion="polite" style={{padding:12,backgroundColor:c.raised}}>{busy?<ActivityIndicator color={c.text}/>:<Txt color={c.error}>{error}</Txt>}</View>;}
 export type Run=(work:()=>Promise<void>)=>void;
-export function ScanButton({onData,psbt=false}:{onData:(s:string)=>void;psbt?:boolean}){
+export function ScanButton({onData,psbt=false,title}:{onData:(s:string)=>void;psbt?:boolean;title?:string}){
   const[open,setOpen]=useState(false),[permission,ask]=useCameraPermissions(),[message,setMessage]=useState(''),parts=useRef(new Set<string>()),done=useRef(false);
   const c=useColors();
   const receive=(data:string)=>{
@@ -62,7 +62,7 @@ export function ScanButton({onData,psbt=false}:{onData:(s:string)=>void;psbt?:bo
     }catch(e){parts.current.clear();setMessage(String(e));}
   };
   return <><Button title="Scan QR" onPress={()=>{parts.current.clear();done.current=false;setMessage('');setOpen(true);}}/><Modal visible={open} onRequestClose={()=>setOpen(false)} animationType="slide"><SafeAreaView style={{flex:1,padding:20,backgroundColor:c.bg,gap:18}}>
-    <Row><Scan color={c.text}/><Txt tone="title">Scan {psbt?'PSBT':'address'}</Txt></Row>
+    <Row><Scan color={c.text}/><Txt tone="title">{title||(psbt?'Scan PSBT':'Scan address')}</Txt></Row>
     {permission?.granted?<CameraView style={{flex:1}} barcodeScannerSettings={{barcodeTypes:['qr']}} onBarcodeScanned={e=>receive(e.data)}/>:<Button title="Allow camera" onPress={()=>void ask()}/>}
     <Txt>{message}</Txt><Button title="Close scanner" onPress={()=>setOpen(false)}/></SafeAreaView></Modal></>;
 }
@@ -73,4 +73,3 @@ export function Code({value,psbt=false}:{value:string;psbt?:boolean}){
   {frames.length>1&&<Txt tone="label">BBQr · {i%frames.length+1} / {frames.length}</Txt>}
   <Button title={psbt?'Share PSBT':'Share address'} onPress={()=>void Share.share({message:value}).catch(()=>{})}/></View>;
 }
-

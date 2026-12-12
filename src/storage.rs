@@ -6,13 +6,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use thiserror::Error;
 
 /// Process-wide pool of open `redb::Database` handles so concurrent threads (e.g. P2P writer +
 /// Explorer MVCC readers inside `the-coin serve`) share one handle without OS file-lock conflicts.
-fn db_pool() -> &'static Mutex<HashMap<PathBuf, Arc<Database>>> {
-    static POOL: OnceLock<Mutex<HashMap<PathBuf, Arc<Database>>>> = OnceLock::new();
+/// Stores `Weak<Database>` so closed handles are evicted instead of leaking forever.
+fn db_pool() -> &'static Mutex<HashMap<PathBuf, Weak<Database>>> {
+    static POOL: OnceLock<Mutex<HashMap<PathBuf, Weak<Database>>>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -149,49 +150,102 @@ impl Storage {
         let mut pool = db_pool()
             .lock()
             .map_err(|_| StorageError::Db("database pool mutex poisoned".into()))?;
-        if let Some(existing) = pool.get(&key) {
-            return Ok(Arc::clone(existing));
+        if let Some(existing) = pool.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
         }
+        pool.retain(|_, weak| weak.strong_count() > 0);
         let db = Arc::new(
             Database::create(&path).map_err(|e| StorageError::Db(e.to_string()))?,
         );
-        pool.insert(key, Arc::clone(&db));
+        pool.insert(key, Arc::downgrade(&db));
         Ok(db)
     }
 
     fn write_atomic(&self, path: &Path, contents: &str) -> Result<(), StorageError> {
         use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
         self.ensure_dir()?;
-        let tmp_path = path.with_extension("json.tmp");
-        let mut opts = fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
+        let parent = path.parent().unwrap_or(&self.data_dir);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("tmp");
+        let pid = std::process::id();
+
+        let (tmp_path, mut file) = loop {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+            let mut opts = fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+
+        let write_result = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
         drop(file);
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+
         if let Err(_err) = fs::rename(&tmp_path, path) {
             #[cfg(windows)]
             {
-                if path.exists() {
-                    let _ = fs::remove_file(path);
+                // Avoid non-atomic pre-delete where possible: try direct rename first,
+                // and only fall back to rename-to-backup with rollback if needed.
+                let backup = parent.join(format!(
+                    ".{file_name}.{pid}.{}.bak",
+                    TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                let had_existing = path.exists() && fs::rename(path, &backup).is_ok();
+                match fs::rename(&tmp_path, path) {
+                    Ok(()) => {
+                        if had_existing {
+                            let _ = fs::remove_file(&backup);
+                        }
+                    }
+                    Err(rename_err) => {
+                        if had_existing {
+                            let _ = fs::rename(&backup, path);
+                        }
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(rename_err.into());
+                    }
                 }
-                fs::rename(&tmp_path, path)?;
             }
             #[cfg(not(windows))]
             {
+                let _ = fs::remove_file(&tmp_path);
                 return Err(_err.into());
             }
         }
+
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+
         Ok(())
     }
 
@@ -304,16 +358,70 @@ impl Storage {
             }
 
             // Persist the current UTXO set and tip hash atomically inside the same write transaction.
-            let _ = write_txn.delete_table(UTXO_TABLE);
-            let mut utxo_tbl = write_txn
-                .open_table(UTXO_TABLE)
-                .map_err(|e| StorageError::Db(e.to_string()))?;
-            for (op, entry) in &chain.utxo_set.utxos {
-                let key = encode_outpoint(op);
-                let encoded = serde_json::to_vec(entry)?;
-                utxo_tbl
-                    .insert(key.as_slice(), encoded.as_slice())
+            // When `meta["utxo_tip_hash"]` matches an ancestor in `chain`, apply incremental diffs
+            // for only the newly appended blocks; fall back to full rewrite on missing tip or reorg.
+            let prev_utxo_tip: Option<[u8; 32]> = meta
+                .get("utxo_tip_hash")
+                .map_err(|e| StorageError::Db(e.to_string()))?
+                .and_then(|v| v.value().try_into().ok());
+            let mut incremental_ok = false;
+            if let Some(saved_height) = prev_utxo_tip.and_then(|h| chain.height_by_hash(&h)) {
+                if saved_height < chain.blocks.len() {
+                    let mut utxo_tbl = write_txn
+                        .open_table(UTXO_TABLE)
+                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                    for block in &chain.blocks[saved_height + 1..] {
+                        for tx in &block.transactions {
+                            if !tx.is_coinbase() {
+                                for inp in &tx.inputs {
+                                    let op = OutPoint::new(inp.prev_txid, inp.prev_vout);
+                                    let key = encode_outpoint(&op);
+                                    utxo_tbl
+                                        .remove(key.as_slice())
+                                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                                }
+                            }
+                            let txid = tx.txid();
+                            for (vout, output) in tx.outputs.iter().enumerate() {
+                                if output.script_pubkey.is_op_return() {
+                                    continue;
+                                }
+                                let op = OutPoint::new(txid, vout as u32);
+                                let key = encode_outpoint(&op);
+                                if let Some(entry) = chain.utxo_set.get(&op) {
+                                    let encoded = serde_json::to_vec(entry)?;
+                                    utxo_tbl
+                                        .insert(key.as_slice(), encoded.as_slice())
+                                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                                } else {
+                                    utxo_tbl
+                                        .remove(key.as_slice())
+                                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                                }
+                            }
+                        }
+                    }
+                    if utxo_tbl
+                        .len()
+                        .map_err(|e| StorageError::Db(e.to_string()))?
+                        == chain.utxo_set.len() as u64
+                    {
+                        incremental_ok = true;
+                    }
+                }
+            }
+            if !incremental_ok {
+                let _ = write_txn.delete_table(UTXO_TABLE);
+                let mut utxo_tbl = write_txn
+                    .open_table(UTXO_TABLE)
                     .map_err(|e| StorageError::Db(e.to_string()))?;
+                for (op, entry) in &chain.utxo_set.utxos {
+                    let key = encode_outpoint(op);
+                    let encoded = serde_json::to_vec(entry)?;
+                    utxo_tbl
+                        .insert(key.as_slice(), encoded.as_slice())
+                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                }
             }
             if let Some(tip) = chain.blocks.last() {
                 let tip_hash = tip.hash();
@@ -478,20 +586,59 @@ impl Storage {
                 if utxo_tip_matches {
                     if let Ok(utxo_tbl) = read_txn.open_table(UTXO_TABLE) {
                         let mut utxos = BTreeMap::new();
-                        for entry in utxo_tbl
-                            .iter()
-                            .map_err(|e| StorageError::Db(e.to_string()))?
-                        {
-                            let (k, v) = entry.map_err(|e| StorageError::Db(e.to_string()))?;
-                            let op = decode_outpoint(k.value())?;
-                            let utxo_entry: UtxoEntry = serde_json::from_slice(v.value())?;
-                            utxos.insert(op, utxo_entry);
+                        let mut corrupt_reason: Option<String> = None;
+                        match utxo_tbl.iter() {
+                            Ok(iter) => {
+                                for entry in iter {
+                                    let (k, v) = match entry {
+                                        Ok(pair) => pair,
+                                        Err(e) => {
+                                            corrupt_reason =
+                                                Some(format!("UTXO_TABLE read error: {e}"));
+                                            break;
+                                        }
+                                    };
+                                    let op = match decode_outpoint(k.value()) {
+                                        Ok(op) => op,
+                                        Err(e) => {
+                                            corrupt_reason = Some(format!(
+                                                "UTXO_TABLE key decode failed: {e}"
+                                            ));
+                                            break;
+                                        }
+                                    };
+                                    let utxo_entry: UtxoEntry =
+                                        match serde_json::from_slice(v.value()) {
+                                            Ok(e) => e,
+                                            Err(e) => {
+                                                corrupt_reason = Some(format!(
+                                                    "UTXO_TABLE JSON deserialize failed: {e}"
+                                                ));
+                                                break;
+                                            }
+                                        };
+                                    utxos.insert(op, utxo_entry);
+                                }
+                            }
+                            Err(e) => {
+                                corrupt_reason = Some(format!("UTXO_TABLE iteration failed: {e}"));
+                            }
                         }
-                        let utxo_set = UtxoSet::from_map(utxos);
-                        let mut chain =
-                            Blockchain::from_trusted_parts(network, blocks, utxo_set, Mempool::new())?;
-                        chain.requeue_mempool_txs(mempool);
-                        return Ok(chain);
+                        if let Some(reason) = corrupt_reason {
+                            eprintln!(
+                                "[Storage] Warning: {reason}; falling back to full replay from BLOCKS_TABLE"
+                            );
+                        } else {
+                            let utxo_set = UtxoSet::from_map(utxos);
+                            let mut chain = Blockchain::from_trusted_parts(
+                                network,
+                                blocks,
+                                utxo_set,
+                                Mempool::new(),
+                            )?;
+                            chain.requeue_mempool_txs(mempool);
+                            return Ok(chain);
+                        }
                     }
                 }
             }

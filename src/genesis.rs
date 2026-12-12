@@ -4,6 +4,8 @@
 //! the genesis coinbase is provably unspendable via OP_RETURN, ensuring a 100% fair launch
 //! where every spendable COIN is mined openly from Block #1 onward).
 
+use std::sync::OnceLock;
+
 use crate::block::{Block, BlockHeader};
 use crate::constants::{Network, GENESIS_MESSAGE};
 use crate::difficulty::hash_meets_target;
@@ -14,9 +16,23 @@ use crate::transaction::{Transaction, TxInput, TxOutput, SEQUENCE_FINAL};
 /// Fixed Unix timestamp for The Coin Mainnet v2 Genesis Reset (2026-12-09 23:00:00 UTC).
 pub const GENESIS_TIMESTAMP: u64 = 1_796_857_200;
 
-/// Build the deterministic fair-launch Genesis Block for `network`.
-/// Every node computes the exact same Block #0 with the same hash!
+static MAINNET_GENESIS: OnceLock<Block> = OnceLock::new();
+static TESTNET_GENESIS: OnceLock<Block> = OnceLock::new();
+static REGTEST_GENESIS: OnceLock<Block> = OnceLock::new();
+
+/// Build (and cache per `Network`) the deterministic fair-launch Genesis Block for `network`.
+/// Every node computes the exact same Block #0 with the same hash without re-mining on each call.
 pub fn canonical_genesis_block(network: Network) -> Block {
+    let cell = match network {
+        Network::Mainnet => &MAINNET_GENESIS,
+        Network::Testnet => &TESTNET_GENESIS,
+        Network::Regtest => &REGTEST_GENESIS,
+    };
+    cell.get_or_init(|| build_canonical_genesis_block(network))
+        .clone()
+}
+
+fn build_canonical_genesis_block(network: Network) -> Block {
     let params = network.params();
     let tag = match network {
         Network::Mainnet => "The Coin Mainnet v2 Genesis - Ultra-Scarce Fair Launch Reset 2026",

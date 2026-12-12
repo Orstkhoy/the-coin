@@ -8,8 +8,8 @@ use thiserror::Error;
 use crate::constants::{Network, WITNESS_SCALE_FACTOR};
 use crate::crypto::{hash_to_hex, sha256, sha256d, tagged_hash, CryptoError, Hash256};
 use crate::script::{
-    execute_bitcoin_script_with_version, verify_script_with_version, Opcode, Script, ScriptContext,
-    ScriptError,
+    execute_bitcoin_script_with_version, execute_tapscript_with_version,
+    verify_script_with_version, Opcode, Script, ScriptContext, ScriptError,
 };
 use crate::wallet::Wallet;
 
@@ -17,6 +17,11 @@ use crate::wallet::Wallet;
 pub const SEQUENCE_RBF_ENABLED: u32 = 0xffff_fffd;
 /// Final sequence number (disables RBF and relative timelocks).
 pub const SEQUENCE_FINAL: u32 = 0xffff_ffff;
+
+#[inline]
+fn checked_len_u32(len: usize, field: &str) -> u32 {
+    u32::try_from(len).unwrap_or_else(|_| panic!("{field} length {len} exceeds u32::MAX"))
+}
 
 #[derive(Debug, Error)]
 pub enum TxError {
@@ -174,20 +179,22 @@ impl Transaction {
     pub fn serialize_base(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.extend_from_slice(&self.version.to_le_bytes());
-        buf.extend_from_slice(&(self.inputs.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&checked_len_u32(self.inputs.len(), "tx inputs").to_le_bytes());
         for inp in &self.inputs {
             buf.extend_from_slice(&inp.prev_txid);
             buf.extend_from_slice(&inp.prev_vout.to_le_bytes());
             let script_bytes = inp.script_sig.to_bytes();
-            buf.extend_from_slice(&(script_bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&checked_len_u32(script_bytes.len(), "script_sig").to_le_bytes());
             buf.extend_from_slice(&script_bytes);
             buf.extend_from_slice(&inp.sequence.to_le_bytes());
         }
-        buf.extend_from_slice(&(self.outputs.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&checked_len_u32(self.outputs.len(), "tx outputs").to_le_bytes());
         for out in &self.outputs {
             buf.extend_from_slice(&out.value.to_le_bytes());
             let script_bytes = out.script_pubkey.to_bytes();
-            buf.extend_from_slice(&(script_bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(
+                &checked_len_u32(script_bytes.len(), "script_pubkey").to_le_bytes(),
+            );
             buf.extend_from_slice(&script_bytes);
         }
         buf.extend_from_slice(&self.lock_time.to_le_bytes());
@@ -203,26 +210,28 @@ impl Transaction {
         buf.extend_from_slice(&self.version.to_le_bytes());
         buf.push(0x00); // SegWit marker
         buf.push(0x01); // SegWit flag
-        buf.extend_from_slice(&(self.inputs.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&checked_len_u32(self.inputs.len(), "tx inputs").to_le_bytes());
         for inp in &self.inputs {
             buf.extend_from_slice(&inp.prev_txid);
             buf.extend_from_slice(&inp.prev_vout.to_le_bytes());
             let script_bytes = inp.script_sig.to_bytes();
-            buf.extend_from_slice(&(script_bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&checked_len_u32(script_bytes.len(), "script_sig").to_le_bytes());
             buf.extend_from_slice(&script_bytes);
             buf.extend_from_slice(&inp.sequence.to_le_bytes());
         }
-        buf.extend_from_slice(&(self.outputs.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&checked_len_u32(self.outputs.len(), "tx outputs").to_le_bytes());
         for out in &self.outputs {
             buf.extend_from_slice(&out.value.to_le_bytes());
             let script_bytes = out.script_pubkey.to_bytes();
-            buf.extend_from_slice(&(script_bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(
+                &checked_len_u32(script_bytes.len(), "script_pubkey").to_le_bytes(),
+            );
             buf.extend_from_slice(&script_bytes);
         }
         for inp in &self.inputs {
-            buf.extend_from_slice(&(inp.witness.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&checked_len_u32(inp.witness.len(), "witness stack").to_le_bytes());
             for item in &inp.witness {
-                buf.extend_from_slice(&(item.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&checked_len_u32(item.len(), "witness item").to_le_bytes());
                 buf.extend_from_slice(item);
             }
         }
@@ -264,7 +273,7 @@ impl Transaction {
     pub fn sighash(&self, input_idx: usize, prev_output: &TxOutput) -> Hash256 {
         let mut buf = Vec::new();
         buf.extend_from_slice(&self.version.to_le_bytes());
-        buf.extend_from_slice(&(self.inputs.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&checked_len_u32(self.inputs.len(), "tx inputs").to_le_bytes());
         for (idx, inp) in self.inputs.iter().enumerate() {
             buf.extend_from_slice(&inp.prev_txid);
             buf.extend_from_slice(&inp.prev_vout.to_le_bytes());
@@ -272,15 +281,15 @@ impl Transaction {
             if idx == input_idx {
                 buf.extend_from_slice(&prev_output.value.to_le_bytes());
                 let spk = prev_output.script_pubkey.to_bytes();
-                buf.extend_from_slice(&(spk.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&checked_len_u32(spk.len(), "prev_output script_pubkey").to_le_bytes());
                 buf.extend_from_slice(&spk);
             }
         }
-        buf.extend_from_slice(&(self.outputs.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&checked_len_u32(self.outputs.len(), "tx outputs").to_le_bytes());
         for out in &self.outputs {
             buf.extend_from_slice(&out.value.to_le_bytes());
             let spk = out.script_pubkey.to_bytes();
-            buf.extend_from_slice(&(spk.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&checked_len_u32(spk.len(), "output script_pubkey").to_le_bytes());
             buf.extend_from_slice(&spk);
         }
         buf.extend_from_slice(&self.lock_time.to_le_bytes());
@@ -437,7 +446,7 @@ impl Transaction {
 
         bitcoin::Transaction {
             version: Version(self.version as i32),
-            lock_time: LockTime::from_consensus(self.lock_time as u32),
+            lock_time: LockTime::from_consensus(u32::try_from(self.lock_time).unwrap_or(u32::MAX)),
             input,
             output,
         }
@@ -598,7 +607,7 @@ impl Transaction {
                     input_sequence: txin.sequence.0,
                     witness: &[],
                 };
-                execute_bitcoin_script_with_version(&parsed.ops, &mut stack, &ctx, self.version)?;
+                execute_tapscript_with_version(&parsed.ops, &mut stack, &ctx, self.version)?;
                 return Ok(());
             }
             return Err(TxError::Script(ScriptError::EvalFalse));
@@ -611,6 +620,11 @@ impl Transaction {
             }
             let sig_raw = &txin.witness[0];
             let pk_raw = &txin.witness[1];
+            if pk_raw.len() != 33 || !matches!(pk_raw[0], 0x02 | 0x03) {
+                return Err(TxError::Script(ScriptError::WitnessError(
+                    "P2WPKH requires a 33-byte compressed public key".into(),
+                )));
+            }
             let expected_pkh = &spk.as_bytes()[2..22];
             if crate::crypto::hash160(pk_raw) != expected_pkh {
                 return Err(TxError::Script(ScriptError::EqualVerifyFailed));
@@ -668,9 +682,20 @@ impl Transaction {
         if spk.is_p2sh() {
             let mut items: Vec<Vec<u8>> = Vec::new();
             for inst in txin.script_sig.instructions() {
+                use bitcoin::opcodes::all::*;
                 match inst {
                     Ok(bitcoin::script::Instruction::PushBytes(b)) => items.push(b.as_bytes().to_vec()),
-                    Ok(bitcoin::script::Instruction::Op(bitcoin::opcodes::all::OP_PUSHBYTES_0)) => items.push(vec![]),
+                    Ok(bitcoin::script::Instruction::Op(OP_PUSHBYTES_0)) => items.push(vec![]),
+                    Ok(bitcoin::script::Instruction::Op(OP_PUSHNUM_NEG1)) => {
+                        items.push(crate::script::encode_script_num(-1));
+                    }
+                    Ok(bitcoin::script::Instruction::Op(op))
+                        if op.to_u8() >= OP_PUSHNUM_1.to_u8()
+                            && op.to_u8() <= OP_PUSHNUM_16.to_u8() =>
+                    {
+                        let n = (op.to_u8() - OP_PUSHNUM_1.to_u8() + 1) as i64;
+                        items.push(crate::script::encode_script_num(n));
+                    }
                     _ => return Err(TxError::Script(ScriptError::EvalFalse)),
                 }
             }
@@ -682,6 +707,11 @@ impl Transaction {
             if redeem_btc.is_p2wpkh() && items.is_empty() && txin.witness.len() == 2 {
                 let sig_raw = &txin.witness[0];
                 let pk_raw = &txin.witness[1];
+                if pk_raw.len() != 33 || !matches!(pk_raw[0], 0x02 | 0x03) {
+                    return Err(TxError::Script(ScriptError::WitnessError(
+                        "P2WPKH requires a 33-byte compressed public key".into(),
+                    )));
+                }
                 if crate::crypto::hash160(pk_raw) != redeem_btc.as_bytes()[2..22] {
                     return Err(TxError::Script(ScriptError::EqualVerifyFailed));
                 }

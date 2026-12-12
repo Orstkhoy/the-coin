@@ -59,7 +59,12 @@ fn real_mempool_accepts_all_four_spends_and_rbf(){
         let v0=parse_psbt_any(r["psbt_v0_base64"].as_str().unwrap()).unwrap();
         let v2=parse_psbt_any(r["psbt_v2_base64"].as_str().unwrap()).unwrap();
         assert_eq!(v0,v2);
-        let mut bad=v0.clone();bad.inputs[0].witness_utxo.as_mut().unwrap().value=bitcoin::Amount::from_sat(1);
+        let mut bad=v0.clone();
+        if let Some(wu) = bad.inputs[0].witness_utxo.as_mut() {
+            wu.value = bitcoin::Amount::from_sat(1);
+        } else if let Some(nwu) = bad.inputs[0].non_witness_utxo.as_mut() {
+            nwu.output[0].value = bitcoin::Amount::from_sat(1);
+        }
         assert!(dispatch(&json!({"op":"sign","network":"regtest","psbt":bad.to_string(),"phrase":PHRASE,"passphrase":""})).is_err());
         let signed=finalize(&sign(&r,""));let tx=Transaction::from_bitcoin_hex(signed["hex"].as_str().unwrap()).unwrap();
         assert!(r["fee"].as_u64().unwrap()>=4*tx.vsize() as u64);

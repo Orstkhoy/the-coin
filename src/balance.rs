@@ -447,7 +447,7 @@ pub fn discover_hd_wallets(
     gap_limit: u32,
 ) -> Result<(usize, usize), String> {
     use crate::crypto::AddressType;
-    use crate::hd_wallet::{mnemonic_to_seed, ExtendedPrivateKey};
+    use crate::hd_wallet::{mnemonic_to_seed_zeroizing, ExtendedPrivateKey};
     use crate::wallet::Wallet;
     use std::collections::HashSet;
 
@@ -455,8 +455,8 @@ pub fn discover_hd_wallets(
         .hd_mnemonic
         .as_deref()
         .ok_or_else(|| "no HD mnemonic initialized".to_string())?;
-    let seed = mnemonic_to_seed(phrase, "").map_err(|e| e.to_string())?;
-    let master = ExtendedPrivateKey::from_seed(&seed).map_err(|e| e.to_string())?;
+    let seed = mnemonic_to_seed_zeroizing(phrase, "").map_err(|e| e.to_string())?;
+    let master = ExtendedPrivateKey::from_seed(&*seed).map_err(|e| e.to_string())?;
 
     // Collect every script_pubkey that has ever appeared on chain or in mempool (encoded as bytes).
     let mut active_scripts: HashSet<Vec<u8>> = HashSet::new();
@@ -491,34 +491,38 @@ pub fn discover_hd_wallets(
         (AddressType::Taproot, 86u32, "Taproot"),
         (AddressType::Legacy, 44u32, "Legacy"),
     ] {
-        let mut consecutive_unused = 0u32;
-        let mut idx = 0u32;
-        while consecutive_unused < gap {
-            let path = format!("m/{purpose}'/{coin_type}'/0'/0/{idx}");
-            let child = master.derive_path(&path).map_err(|e| e.to_string())?;
-            let w = Wallet::from_private_key(
-                child.key,
-                Some(format!("Recovered {kind_label} #{idx}")),
-                addr_type,
-                network,
-                Some(path),
-            )
-            .map_err(|e| e.to_string())?;
-            let spk_bytes = w
-                .script_pubkey()
-                .map_err(|e| e.to_string())?
-                .to_bytes();
-            if active_scripts.contains(&spk_bytes) {
-                if !store.wallets.contains_key(&w.address) {
-                    store.wallets.insert(w.address.clone(), w);
+        for (change, branch_label) in [(0u32, ""), (1u32, " Change")] {
+            let mut consecutive_unused = 0u32;
+            let mut idx = 0u32;
+            while consecutive_unused < gap {
+                let path = format!("m/{purpose}'/{coin_type}'/0'/{change}/{idx}");
+                let child = master.derive_path(&path).map_err(|e| e.to_string())?;
+                let w = Wallet::from_private_key(
+                    child.key,
+                    Some(format!("Recovered {kind_label}{branch_label} #{idx}")),
+                    addr_type,
+                    network,
+                    Some(path),
+                )
+                .map_err(|e| e.to_string())?;
+                let spk_bytes = w
+                    .script_pubkey()
+                    .map_err(|e| e.to_string())?
+                    .to_bytes();
+                if active_scripts.contains(&spk_bytes) {
+                    if !store.wallets.contains_key(&w.address) {
+                        store.wallets.insert(w.address.clone(), w);
+                    }
+                    discovered += 1;
+                    if change == 0 {
+                        highest_index = Some(highest_index.map_or(idx, |h| h.max(idx)));
+                    }
+                    consecutive_unused = 0;
+                } else {
+                    consecutive_unused += 1;
                 }
-                discovered += 1;
-                highest_index = Some(highest_index.map_or(idx, |h| h.max(idx)));
-                consecutive_unused = 0;
-            } else {
-                consecutive_unused += 1;
+                idx += 1;
             }
-            idx += 1;
         }
     }
 
@@ -687,7 +691,7 @@ mod tests {
         for t in [AddressType::Legacy, AddressType::Segwit, AddressType::Taproot] {
             let w = Wallet::generate(None, t, Network::Mainnet);
             let script = w.script_pubkey().unwrap();
-            assert_eq!(script_to_address(&script, Network::Mainnet), Some(w.address));
+            assert_eq!(script_to_address(&script, Network::Mainnet), Some(w.address.clone()));
         }
     }
 
@@ -745,6 +749,37 @@ mod tests {
         assert!(fresh.get(&w0.address).is_some());
         assert!(fresh.get(&w1.address).is_some());
         assert!(fresh.next_hd_index >= 2);
+    }
+
+    #[test]
+    fn hd_discovery_recovers_internal_change_branch_wallets() {
+        use crate::hd_wallet::{mnemonic_to_seed, ExtendedPrivateKey};
+        use crate::wallet::WalletStore;
+
+        let mut orig = WalletStore::new();
+        let phrase = orig.init_hd_seed(None, 12).unwrap();
+        let seed = mnemonic_to_seed(&phrase, "").unwrap();
+        let master = ExtendedPrivateKey::from_seed(&seed).unwrap();
+        let change_path = "m/84'/1'/0'/1/2";
+        let child = master.derive_path(change_path).unwrap();
+        let change_wallet = Wallet::from_private_key(
+            child.key,
+            Some("chg".into()),
+            AddressType::Segwit,
+            Network::Testnet,
+            Some(change_path.into()),
+        )
+        .unwrap();
+
+        let mut chain = Blockchain::init_canonical_genesis(Network::Testnet);
+        chain.mine_block(&change_wallet.address).unwrap();
+
+        let mut fresh = WalletStore::new();
+        fresh.init_hd_seed(Some(phrase), 12).unwrap();
+        let (discovered, total) = discover_hd_wallets(&mut fresh, &chain, 5).unwrap();
+        assert_eq!(discovered, 1);
+        assert_eq!(total, 1);
+        assert!(fresh.get(&change_wallet.address).is_some());
     }
 
     #[test]

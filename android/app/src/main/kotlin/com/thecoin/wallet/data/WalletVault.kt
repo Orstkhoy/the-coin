@@ -62,12 +62,18 @@ private data class EncryptedEnvelope(
 /**
  * Local non-custodial wallet vault encrypted at rest with Android Keystore AES-256-GCM
  * by default on Android, and supporting optional AES-256-GCM + PBKDF2-HMAC-SHA256
- * (600,000 rounds; 100,000 for legacy envelopes) passphrase encryption. Private keys never leave the device.
+ * (600,000 rounds; 100,000 for legacy envelopes, auto-upgraded on unlock) passphrase encryption.
+ * Private keys never leave the device.
  */
-class WalletVault(private val vaultFile: File) {
+class WalletVault(
+    private val vaultFile: File,
+    private val allowPlaintextForTest: Boolean = false,
+) {
     companion object {
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEYSTORE_ALIAS = "the_coin_wallet_vault_aes256_gcm"
+        private const val MIN_PBKDF2_ITERATIONS = 100_000
+        private const val MAX_PBKDF2_ITERATIONS = 5_000_000
         private const val CURRENT_PBKDF2_ITERATIONS = 600_000
         private const val LEGACY_PBKDF2_ITERATIONS = 100_000
     }
@@ -76,8 +82,10 @@ class WalletVault(private val vaultFile: File) {
     private var cachedPassphrase: String? = null
     private var cachedData: VaultData? = null
 
+    @Synchronized
     fun exists(): Boolean = vaultFile.exists()
 
+    @Synchronized
     fun isEncrypted(): Boolean {
         if (!vaultFile.exists()) return false
         return runCatching {
@@ -85,8 +93,10 @@ class WalletVault(private val vaultFile: File) {
         }.getOrDefault(false)
     }
 
+    @Synchronized
     fun isUnlocked(): Boolean = !isEncrypted() || cachedPassphrase != null
 
+    @Synchronized
     fun load(): VaultData {
         cachedData?.let { return it }
         if (!vaultFile.exists()) {
@@ -107,42 +117,54 @@ class WalletVault(private val vaultFile: File) {
         return data
     }
 
+    @Synchronized
     fun save(data: VaultData) {
         val parent = vaultFile.parentFile ?: File(".")
         parent.mkdirs()
-        val env = if (cachedPassphrase != null) {
-            encrypt(data, cachedPassphrase!!)
+        val pass = cachedPassphrase
+        val env = if (pass != null) {
+            encrypt(data, pass)
         } else {
             val ksKey = getOrCreateKeystoreKey()
             if (ksKey != null) {
                 encryptWithKeystore(data, ksKey)
-            } else {
+            } else if (allowPlaintextForTest) {
                 EncryptedEnvelope(encrypted = false, plain = data)
+            } else {
+                throw IllegalStateException(
+                    "Android Keystore is unavailable; refusing to save wallet vault in plaintext.",
+                )
             }
         }
-        val tmp = File(parent, "${vaultFile.name}.tmp")
-        FileOutputStream(tmp).use { fos ->
-            fos.write(json.encodeToString(env).toByteArray(Charsets.UTF_8))
-            fos.flush()
-            fos.fd.sync()
-        }
+        val tmp = File.createTempFile("wallet_vault_", ".tmp", parent)
         try {
-            Files.move(
-                tmp.toPath(),
-                vaultFile.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(
-                tmp.toPath(),
-                vaultFile.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-            )
+            FileOutputStream(tmp).use { fos ->
+                fos.write(json.encodeToString(env).toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    vaultFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tmp.toPath(),
+                    vaultFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } catch (e: Throwable) {
+            tmp.delete()
+            throw e
         }
         cachedData = data
     }
 
+    @Synchronized
     fun encryptWithPassphrase(passphrase: String) {
         require(passphrase.length >= 8) { "Passphrase must be at least 8 characters" }
         val current = load()
@@ -150,10 +172,15 @@ class WalletVault(private val vaultFile: File) {
         save(current)
     }
 
+    @Synchronized
     fun unlock(passphrase: String): VaultData {
         require(passphrase.isNotEmpty()) { "Enter your vault passphrase" }
         if (!isEncrypted()) return load()
         val env = json.decodeFromString<EncryptedEnvelope>(vaultFile.readText())
+        val iterations = env.kdfIterations ?: LEGACY_PBKDF2_ITERATIONS
+        require(iterations in MIN_PBKDF2_ITERATIONS..MAX_PBKDF2_ITERATIONS) {
+            "Unsupported vault KDF iteration count: $iterations"
+        }
         val data = try {
             decrypt(env, passphrase)
         } catch (_: Exception) {
@@ -161,15 +188,20 @@ class WalletVault(private val vaultFile: File) {
         }
         cachedPassphrase = passphrase
         cachedData = data
+        if (iterations < CURRENT_PBKDF2_ITERATIONS) {
+            save(data)
+        }
         return data
     }
 
+    @Synchronized
     fun lock() {
         require(isEncrypted()) { "Encrypt your vault with a passphrase before locking" }
         cachedPassphrase = null
         cachedData = null
     }
 
+    @Synchronized
     fun createQuickHdWallet(
         label: String = "Main Miner",
         bip39Passphrase: String = "",
@@ -183,11 +215,13 @@ class WalletVault(private val vaultFile: File) {
         return phrase to wallet
     }
 
+    @Synchronized
     fun initHdWallet(
         label: String = "Main Miner",
         bip39Passphrase: String = "",
     ): Pair<String, LocalWallet> = createQuickHdWallet(label, bip39Passphrase)
 
+    @Synchronized
     fun deriveNewWallet(label: String?, type: CoinAddress.AddressType): LocalWallet {
         val current = load()
         val (nextData, wallet) = if (current.hdMnemonic != null) {
@@ -209,6 +243,7 @@ class WalletVault(private val vaultFile: File) {
         return wallet
     }
 
+    @Synchronized
     fun restoreFromMnemonic(
         mnemonic: String,
         discovered: List<Pair<CoinAddress.AddressType, Int>> = emptyList(),
@@ -260,12 +295,14 @@ class WalletVault(private val vaultFile: File) {
         return next
     }
 
+    @Synchronized
     fun importMnemonic(
         mnemonic: String,
         discovered: List<Pair<CoinAddress.AddressType, Int>> = emptyList(),
         bip39Passphrase: String = "",
     ): VaultData = restoreFromMnemonic(mnemonic, discovered, bip39Passphrase)
 
+    @Synchronized
     fun renameWallet(address: String, newLabel: String): LocalWallet {
         val trimmed = newLabel.trim()
         require(trimmed.isNotEmpty()) { "Wallet label cannot be empty" }
@@ -278,6 +315,7 @@ class WalletVault(private val vaultFile: File) {
         return updatedWallet
     }
 
+    @Synchronized
     fun deleteWallet(address: String): VaultData {
         val current = load()
         require(current.wallets.any { it.address == address }) { "Wallet not found in vault" }
@@ -287,6 +325,7 @@ class WalletVault(private val vaultFile: File) {
         return next
     }
 
+    @Synchronized
     fun importPrivateKey(hexKey: String, label: String?, type: CoinAddress.AddressType): LocalWallet {
         val bytes = runCatching { hexKey.hexToBytes() }.getOrElse { error("Private key must be 64 valid hex characters") }
         require(CryptoUtils.isValidPrivateKey(bytes)) { "Invalid 32-byte secp256k1 private key" }
@@ -409,6 +448,9 @@ class WalletVault(private val vaultFile: File) {
         val iv = requireNotNull(env.ivHex).hexToBytes()
         val ct = requireNotNull(env.ciphertextHex).hexToBytes()
         val iterations = env.kdfIterations ?: LEGACY_PBKDF2_ITERATIONS
+        require(iterations in MIN_PBKDF2_ITERATIONS..MAX_PBKDF2_ITERATIONS) {
+            "Unsupported vault KDF iteration count: $iterations"
+        }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, deriveAesKey(passphrase, salt, iterations), GCMParameterSpec(128, iv))
         val plain = cipher.doFinal(ct).toString(Charsets.UTF_8)

@@ -31,6 +31,7 @@ pub struct UtxoEntry {
     pub output: TxOutput,
     pub height: u64,
     pub is_coinbase: bool,
+    #[serde(default)]
     pub(crate) parent_mtp: u64,
 }
 
@@ -119,8 +120,7 @@ impl UtxoSet {
             .utxos
             .values()
             .filter(|e| e.output.script_pubkey == script)
-            .map(|e| e.output.value)
-            .sum();
+            .fold(0u64, |acc, e| acc.saturating_add(e.output.value));
         Ok(total)
     }
 
@@ -140,8 +140,7 @@ impl UtxoSet {
                 e.output.script_pubkey == script
                     && (!e.is_coinbase || next_block_height.saturating_sub(e.height) >= maturity)
             })
-            .map(|e| e.output.value)
-            .sum();
+            .fold(0u64, |acc, e| acc.saturating_add(e.output.value));
         Ok(total)
     }
 
@@ -475,13 +474,17 @@ fn converge_fee<F>(fee_rate: u64, mut build: F) -> Result<Transaction, TxError>
 where
     F: FnMut(u64) -> Result<Transaction, TxError>,
 {
+    const MAX_FEE_CONVERGENCE_ITERS: usize = 64;
     let mut fee = 0;
-    loop {
+    for _ in 0..MAX_FEE_CONVERGENCE_ITERS {
         let tx = build(fee)?;
         let needed = fee_rate.checked_mul(tx.vsize() as u64).ok_or(TxError::Overflow)?;
-        if fee >= needed { return Ok(tx); }
+        if fee >= needed {
+            return Ok(tx);
+        }
         fee = needed;
     }
+    Err(TxError::Overflow)
 }
 
 #[cfg(test)]

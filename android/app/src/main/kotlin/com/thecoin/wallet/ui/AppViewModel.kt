@@ -23,6 +23,7 @@ import com.thecoin.wallet.network.AddressBalanceDto
 import com.thecoin.wallet.network.ExplorerClient
 import com.thecoin.wallet.network.NetworkStatusDto
 import com.thecoin.wallet.network.P2pClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -34,6 +35,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 
 data class WalletWithBalance(
     val wallet: LocalWallet,
@@ -126,12 +130,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val ui: StateFlow<AppUiState> = _ui.asStateFlow()
 
     private var pollingJob: Job? = null
+    private var refreshJob: Job? = null
+    private val vaultEpoch = AtomicLong(0L)
+    private val isSendingGuard = AtomicBoolean(false)
     private var wasBackgrounded = false
 
     init {
         attachMinerEngine(savedP2pHost, savedP2pPort)
-        syncVaultState()
-        refreshAll()
+        viewModelScope.launch {
+            syncVaultState()
+            refreshAll()
+        }
         setForeground(true)
     }
 
@@ -274,32 +283,68 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun stopMining() = minerEngine.stop()
 
     fun refreshAll(silent: Boolean = false) {
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        val epochAtStart = vaultEpoch.get()
+        refreshJob = viewModelScope.launch {
             if (!silent) _ui.value = _ui.value.copy(isRefreshing = true)
             try {
                 val status = explorer.fetchStatus()
-                val curWallets = if (vault.isUnlocked()) vault.load().wallets else emptyList()
+                val curWallets = withContext(Dispatchers.IO) {
+                    if (vault.isUnlocked()) vault.load().wallets else emptyList()
+                }
+                if (vaultEpoch.get() != epochAtStart) return@launch
+
                 val enriched = curWallets.map { w ->
                     val bal = runCatching { explorer.fetchAddressBalance(w.address) }
                         .getOrDefault(AddressBalanceDto(address = w.address))
                     WalletWithBalance(w, bal)
                 }
 
-                // Merge & deduplicate activity across all local wallets
-                val seenTx = HashSet<String>()
-                val mergedActivity = ArrayList<ActivityDto>()
+                // Merge & aggregate activity across all local wallets
+                val txById = LinkedHashMap<String, ActivityDto>()
                 for (w in curWallets) {
                     val txs = runCatching { explorer.fetchAddressTxs(w.address) }.getOrDefault(emptyList())
                     for (t in txs) {
-                        if (seenTx.add(t.txid)) mergedActivity.add(t)
+                        val existing = txById[t.txid]
+                        if (existing == null) {
+                            txById[t.txid] = t
+                        } else {
+                            val combinedNet = existing.netUnits + t.netUnits
+                            val isSelfTransfer = (existing.kind == "sent" && t.kind == "received") ||
+                                (existing.kind == "received" && t.kind == "sent") ||
+                                existing.kind == "moved" ||
+                                t.kind == "moved"
+                            val combinedKind = when {
+                                isSelfTransfer -> "moved"
+                                existing.kind == "mined" || t.kind == "mined" -> "mined"
+                                combinedNet < 0L -> "sent"
+                                combinedNet > 0L -> "received"
+                                else -> "moved"
+                            }
+                            txById[t.txid] = existing.copy(
+                                kind = combinedKind,
+                                confirmed = existing.confirmed || t.confirmed,
+                                blockHeight = existing.blockHeight ?: t.blockHeight,
+                                timestamp = existing.timestamp ?: t.timestamp,
+                                confirmations = maxOf(existing.confirmations, t.confirmations),
+                                netUnits = combinedNet,
+                                amountUnits = abs(combinedNet),
+                                feeUnits = existing.feeUnits ?: t.feeUnits,
+                                memo = existing.memo ?: t.memo,
+                                maturingIn = existing.maturingIn ?: t.maturingIn,
+                                rbf = existing.rbf || t.rbf,
+                            )
+                        }
                     }
                 }
+                val mergedActivity = ArrayList(txById.values)
                 mergedActivity.sortWith(
                     compareBy<ActivityDto> { it.confirmed }
                         .thenByDescending { it.blockHeight ?: Long.MAX_VALUE }
                         .thenByDescending { it.timestamp ?: Long.MAX_VALUE },
                 )
 
+                if (vaultEpoch.get() != epochAtStart) return@launch
                 val portfolio = aggregatePortfolio(enriched)
                 val defaultPayout = _ui.value.selectedPayoutAddress.ifBlank {
                     enriched.firstOrNull()?.wallet?.address.orEmpty()
@@ -314,7 +359,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     activity = mergedActivity.take(100),
                     selectedPayoutAddress = defaultPayout,
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (vaultEpoch.get() != epochAtStart) return@launch
                 _ui.value = _ui.value.copy(
                     isRefreshing = false,
                     networkOnline = false,
@@ -391,16 +439,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun backupMnemonic() {
         viewModelScope.launch {
             runCatching {
-                withContext(Dispatchers.IO) { vault.load().hdMnemonic }
-            }.onSuccess { phrase ->
+                withContext(Dispatchers.IO) { vault.load() }
+            }.onSuccess { data ->
+                val phrase = data.hdMnemonic
                 if (phrase.isNullOrBlank()) {
                     toast("No HD seed initialized yet — create a wallet first")
                 } else {
+                    val passWarning = if (data.hdPassphrase.isNotEmpty()) {
+                        "\n\nWARNING: A BIP-39 passphrase is set for this wallet. You must also remember that passphrase to recover your COIN."
+                    } else {
+                        ""
+                    }
                     _ui.value = _ui.value.copy(
                         secretModal = SecretModalState(
                             title = "BIP39 HD Recovery Phrase",
                             secretValue = phrase,
-                            meta = "Write these words down offline in exact order. Anyone with them controls your COIN.",
+                            meta = "Write these words down offline in exact order. Anyone with them controls your COIN.$passWarning",
                         ),
                     )
                 }
@@ -536,11 +590,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun lockVault() {
-        runCatching { vault.lock() }
-            .onSuccess {
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { vault.lock() }
+            }.onSuccess {
+                vaultEpoch.incrementAndGet()
+                refreshJob?.cancel()
+                refreshJob = null
                 syncVaultState()
                 toast("Vault locked — passphrase cleared from memory")
             }.onFailure { toast(it.message ?: "Encrypt vault first") }
+        }
     }
 
     // --- Send COIN Actions ---
@@ -595,6 +655,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         rbf: Boolean,
         memo: String,
     ) {
+        if (!isSendingGuard.compareAndSet(false, true)) return
         viewModelScope.launch {
             _ui.value = _ui.value.copy(isSending = true, sendError = null, sendBroadcastTxid = null)
             try {
@@ -623,7 +684,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     _ui.value = _ui.value.copy(
                         isSending = false,
                         sendPreview = built,
-                        sendBroadcastTxid = resp.txid,
+                        sendBroadcastTxid = null,
                         sendError = mismatchMsg,
                         snackbarMessage = mismatchMsg,
                     )
@@ -640,6 +701,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 refreshAll()
             } catch (e: Exception) {
                 _ui.value = _ui.value.copy(isSending = false, sendError = e.message ?: "Broadcast failed")
+            } finally {
+                isSendingGuard.set(false)
             }
         }
     }
@@ -670,10 +733,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(searchResult = null, searchError = null)
     }
 
-    private fun syncVaultState() {
-        val encrypted = vault.isEncrypted()
-        val unlocked = vault.isUnlocked()
-        val data = if (unlocked) runCatching { vault.load() }.getOrNull() else null
+    private suspend fun syncVaultState() {
+        val (encrypted, unlocked, data) = withContext(Dispatchers.IO) {
+            val enc = vault.isEncrypted()
+            val unl = vault.isUnlocked()
+            val d = if (unl) runCatching { vault.load() }.getOrNull() else null
+            Triple(enc, unl, d)
+        }
         val curBalances = _ui.value.wallets.associate { it.wallet.address to it.balance }
         val walletList = data?.wallets?.map { w ->
             WalletWithBalance(w, curBalances[w.address] ?: AddressBalanceDto(address = w.address))
@@ -728,6 +794,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         super.onCleared()
+        pollingJob?.cancel()
+        refreshJob?.cancel()
         minerTelemetryJob?.cancel()
         if (::minerEngine.isInitialized) {
             minerEngine.stop()

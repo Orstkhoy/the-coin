@@ -22,6 +22,7 @@ use crate::crypto::{decode_address, hash_to_hex, DecodedAddress};
 use crate::difficulty::difficulty_ratio;
 use crate::ledger::networks::currency_spec_json;
 use crate::merkle::verify_merkle_proof;
+use crate::network::RelayHandle;
 use crate::script::{Opcode, Script};
 use crate::storage::Storage;
 use crate::transaction::Transaction;
@@ -32,14 +33,19 @@ const MAX_CONCURRENT_HTTP: usize = 64;
 const MAX_EXPLORER_BODY_BYTES: usize = 524_288;
 const EXPLORER_READ_DEADLINE: Duration = Duration::from_secs(10);
 
-/// Extract the rightmost non-empty IP from an `X-Forwarded-For` header (appended by the trusted proxy)
-/// rather than the client-spoofable leftmost value.
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Extract and validate the rightmost non-empty IP from an `X-Forwarded-For` header (appended by
+/// the trusted proxy) rather than the client-spoofable leftmost value. Rejects non-IP strings.
 fn extract_forwarded_ip(header_val: &str) -> Option<String> {
     header_val
         .rsplit(',')
         .map(str::trim)
         .find(|s| !s.is_empty())
-        .map(String::from)
+        .and_then(|s| s.parse::<IpAddr>().ok())
+        .map(|ip| ip.to_string())
 }
 
 struct HttpConnGuard(Arc<AtomicUsize>);
@@ -69,6 +75,16 @@ pub fn run_explorer_with_state(
     shared_state: Option<Arc<Mutex<Blockchain>>>,
     p2p_relay_addr: Option<String>,
 ) -> Result<(), String> {
+    run_explorer_with_relay(listen_addr, storage, shared_state, p2p_relay_addr, None)
+}
+
+pub fn run_explorer_with_relay(
+    listen_addr: &str,
+    storage: Storage,
+    shared_state: Option<Arc<Mutex<Blockchain>>>,
+    p2p_relay_addr: Option<String>,
+    relay_handle: Option<RelayHandle>,
+) -> Result<(), String> {
     let listener = TcpListener::bind(listen_addr)
         .map_err(|e| format!("failed to bind Block Explorer on {listen_addr}: {e}"))?;
     println!(
@@ -77,6 +93,7 @@ pub fn run_explorer_with_state(
 
     let rate_map: Arc<Mutex<HashMap<String, (Instant, u32)>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let tx_write_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
     let active_conns = Arc::new(AtomicUsize::new(0));
     let storage = Arc::new(storage);
     let p2p_relay_addr = Arc::new(p2p_relay_addr);
@@ -99,14 +116,18 @@ pub fn run_explorer_with_state(
         let rm = Arc::clone(&rate_map);
         let shared = shared_state.as_ref().map(Arc::clone);
         let relay = Arc::clone(&p2p_relay_addr);
+        let handle = relay_handle.clone();
+        let write_lock = Arc::clone(&tx_write_lock);
         thread::spawn(move || {
             let _guard = guard;
-            handle_request_with_state(
+            handle_request_full(
                 &mut stream,
                 &st,
                 &rm,
                 shared.as_ref(),
                 relay.as_deref(),
+                handle.as_ref(),
+                &write_lock,
             );
         });
     }
@@ -137,7 +158,7 @@ where
     F: FnOnce(&Blockchain) -> T,
 {
     if let Some(state) = shared_state {
-        let guard = state.lock().unwrap();
+        let guard = lock_unpoisoned(state);
         Ok(f(&guard))
     } else {
         let chain = storage.load_chain().map_err(|e| e.to_string())?;
@@ -154,12 +175,34 @@ fn handle_request(
     handle_request_with_state(stream, storage, rate_map, None, None);
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn handle_request_with_state(
     stream: &mut TcpStream,
     storage: &Storage,
     rate_map: &Mutex<HashMap<String, (Instant, u32)>>,
     shared_state: Option<&Arc<Mutex<Blockchain>>>,
     p2p_relay_addr: Option<&str>,
+) {
+    static STANDALONE_TX_LOCK: Mutex<()> = Mutex::new(());
+    handle_request_full(
+        stream,
+        storage,
+        rate_map,
+        shared_state,
+        p2p_relay_addr,
+        None,
+        &STANDALONE_TX_LOCK,
+    );
+}
+
+fn handle_request_full(
+    stream: &mut TcpStream,
+    storage: &Storage,
+    rate_map: &Mutex<HashMap<String, (Instant, u32)>>,
+    shared_state: Option<&Arc<Mutex<Blockchain>>>,
+    p2p_relay_addr: Option<&str>,
+    relay_handle: Option<&RelayHandle>,
+    tx_write_lock: &Mutex<()>,
 ) {
     let deadline = Instant::now() + EXPLORER_READ_DEADLINE;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -241,7 +284,7 @@ fn handle_request_with_state(
         (None, _) => "unknown".into(),
     };
     let allowed = {
-        let mut guard = rate_map.lock().unwrap();
+        let mut guard = lock_unpoisoned(rate_map);
         allow_ip(&mut guard, &client_ip)
     };
     if !allowed {
@@ -296,9 +339,9 @@ fn handle_request_with_state(
             }
         };
         let txid = tx.txid_hex();
-        let relay_info: Result<(Network, String), (&'static str, String)> =
+        let relay_info: Result<(Network, String, bool), (&'static str, String)> =
             if let Some(state) = shared_state {
-                let mut guard = state.lock().unwrap();
+                let mut guard = lock_unpoisoned(state);
                 if let Err(e) = guard.add_to_mempool(tx.clone()) {
                     Err(("400 Bad Request", e.to_string()))
                 } else if let Err(e) = storage.save_chain(&guard) {
@@ -308,9 +351,10 @@ fn handle_request_with_state(
                     let local_p2p = p2p_relay_addr
                         .map(String::from)
                         .unwrap_or_else(|| format!("127.0.0.1:{}", net.params().default_p2p_port));
-                    Ok((net, local_p2p))
+                    Ok((net, local_p2p, true))
                 }
             } else {
+                let _write_guard = lock_unpoisoned(tx_write_lock);
                 match storage.load_chain() {
                     Ok(mut chain) => {
                         if let Err(e) = chain.add_to_mempool(tx.clone()) {
@@ -322,16 +366,29 @@ fn handle_request_with_state(
                             let local_p2p = p2p_relay_addr.map(String::from).unwrap_or_else(|| {
                                 format!("127.0.0.1:{}", net.params().default_p2p_port)
                             });
-                            Ok((net, local_p2p))
+                            Ok((net, local_p2p, false))
                         }
                     }
                     Err(e) => Err(("500 Internal Server Error", e.to_string())),
                 }
             };
         match relay_info {
-            Ok((net, local_p2p)) => {
-                // Lock is already dropped before relaying to co-located/configured P2P node.
-                let _ = crate::network::broadcast_tx(&local_p2p, &tx, net);
+            Ok((net, local_p2p, used_shared_state)) => {
+                // Lock is already dropped before relaying to peers.
+                // When co-located with P2P (`shared_state` + `relay_handle`), enqueue directly
+                // into the P2P relay worker instead of looping back via TCP `NewTx` (which would
+                // drop relay as "tx already known").
+                if used_shared_state {
+                    if let Some(handle) = relay_handle {
+                        let _ = handle.relay_tx(tx);
+                    } else {
+                        let _ = crate::network::broadcast_tx(&local_p2p, &tx, net);
+                    }
+                } else if let Some(handle) = relay_handle {
+                    let _ = handle.relay_tx(tx);
+                } else {
+                    let _ = crate::network::broadcast_tx(&local_p2p, &tx, net);
+                }
                 send_json(stream, "200 OK", &json!({ "txid": txid, "status": "queued" }));
             }
             Err((status, msg)) => send_json(stream, status, &json!({ "error": msg })),
@@ -381,7 +438,7 @@ fn handle_request_with_state(
                 }
             }
             let headers_res: Result<Vec<String>, String> = if let Some(state) = shared_state {
-                let guard = state.lock().unwrap();
+                let guard = lock_unpoisoned(state);
                 Ok(guard
                     .blocks
                     .get(start..)
@@ -539,9 +596,44 @@ fn build_prometheus_metrics(chain: &Blockchain) -> String {
     let total_supply_units: u64 = chain.utxo_set.utxos.values().map(|e| e.output.value).sum();
 
     format!(
-        "# HELP thecoin_block_height Current best blockchain height.\n         # TYPE thecoin_block_height gauge\n         thecoin_block_height {height}\n         # HELP thecoin_mempool_tx_count Number of transactions currently in the mempool.\n         # TYPE thecoin_mempool_tx_count gauge\n         thecoin_mempool_tx_count {mempool_tx_count}\n         # HELP thecoin_mempool_weight_bytes Total weight of transactions in the mempool in weight units.\n         # TYPE thecoin_mempool_weight_bytes gauge\n         thecoin_mempool_weight_bytes {mempool_weight_bytes}\n         # HELP thecoin_utxo_count Number of unspent transaction outputs in the UTXO set.\n         # TYPE thecoin_utxo_count gauge\n         thecoin_utxo_count {utxo_count}\n         # HELP thecoin_difficulty_bits Compact nBits target for the next block.\n         # TYPE thecoin_difficulty_bits gauge\n         thecoin_difficulty_bits {difficulty_bits}\n         # HELP thecoin_emission_24h_units Units mined in the rolling 24-hour window.\n         # TYPE thecoin_emission_24h_units gauge\n         thecoin_emission_24h_units {}\n         # HELP thecoin_emission_ceiling_units Dynamic 24-hour emission ceiling in base units.\n         # TYPE thecoin_emission_ceiling_units gauge\n         thecoin_emission_ceiling_units {}\n         # HELP thecoin_throttle_active Whether the 24-hour emission difficulty throttle is active (1) or inactive (0).\n         # TYPE thecoin_throttle_active gauge\n         thecoin_throttle_active {throttle_active}\n         # HELP thecoin_total_supply_units Total circulating supply in base units across the UTXO set.\n         # TYPE thecoin_total_supply_units gauge\n         thecoin_total_supply_units {total_supply_units}\n",
-        emission.mined_24h_units,
-        emission.ceiling_24h_units,
+        concat!(
+            "# HELP thecoin_block_height Current best blockchain height.\n",
+            "# TYPE thecoin_block_height gauge\n",
+            "thecoin_block_height {height}\n",
+            "# HELP thecoin_mempool_tx_count Number of transactions currently in the mempool.\n",
+            "# TYPE thecoin_mempool_tx_count gauge\n",
+            "thecoin_mempool_tx_count {mempool_tx_count}\n",
+            "# HELP thecoin_mempool_weight_bytes Total weight of transactions in the mempool in weight units.\n",
+            "# TYPE thecoin_mempool_weight_bytes gauge\n",
+            "thecoin_mempool_weight_bytes {mempool_weight_bytes}\n",
+            "# HELP thecoin_utxo_count Number of unspent transaction outputs in the UTXO set.\n",
+            "# TYPE thecoin_utxo_count gauge\n",
+            "thecoin_utxo_count {utxo_count}\n",
+            "# HELP thecoin_difficulty_bits Compact nBits target for the next block.\n",
+            "# TYPE thecoin_difficulty_bits gauge\n",
+            "thecoin_difficulty_bits {difficulty_bits}\n",
+            "# HELP thecoin_emission_24h_units Units mined in the rolling 24-hour window.\n",
+            "# TYPE thecoin_emission_24h_units gauge\n",
+            "thecoin_emission_24h_units {mined_24h}\n",
+            "# HELP thecoin_emission_ceiling_units Dynamic 24-hour emission ceiling in base units.\n",
+            "# TYPE thecoin_emission_ceiling_units gauge\n",
+            "thecoin_emission_ceiling_units {ceiling_24h}\n",
+            "# HELP thecoin_throttle_active Whether the 24-hour emission difficulty throttle is active (1) or inactive (0).\n",
+            "# TYPE thecoin_throttle_active gauge\n",
+            "thecoin_throttle_active {throttle_active}\n",
+            "# HELP thecoin_total_supply_units Total circulating supply in base units across the UTXO set.\n",
+            "# TYPE thecoin_total_supply_units gauge\n",
+            "thecoin_total_supply_units {total_supply_units}\n",
+        ),
+        height = height,
+        mempool_tx_count = mempool_tx_count,
+        mempool_weight_bytes = mempool_weight_bytes,
+        utxo_count = utxo_count,
+        difficulty_bits = difficulty_bits,
+        mined_24h = emission.mined_24h_units,
+        ceiling_24h = emission.ceiling_24h_units,
+        throttle_active = throttle_active,
+        total_supply_units = total_supply_units,
     )
 }
 
@@ -757,6 +849,13 @@ fn find_block<'a>(chain: &'a Blockchain, id: &str) -> Option<&'a Block> {
         return chain.blocks.get(h as usize);
     }
     let q = id.to_ascii_lowercase();
+    if q.len() == 64 {
+        if let Ok(bytes) = hex::decode(&q) {
+            if let Ok(hash) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                return chain.block_by_hash(&hash);
+            }
+        }
+    }
     chain.blocks.iter().find(|b| b.hash_hex().starts_with(&q))
 }
 
@@ -1099,6 +1198,12 @@ mod header_endpoint_tests {
             extract_forwarded_ip("203.0.113.5, ").as_deref(),
             Some("203.0.113.5")
         );
+        assert_eq!(
+            extract_forwarded_ip("1.2.3.4, 2001:db8::1").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(extract_forwarded_ip("1.2.3.4, not-an-ip"), None);
+        assert_eq!(extract_forwarded_ip("spoofed;header"), None);
         assert_eq!(extract_forwarded_ip("   "), None);
     }
 
@@ -1263,7 +1368,16 @@ mod header_endpoint_tests {
         let (headers1, body1) = resp1.split_once("\r\n\r\n").unwrap();
         assert!(headers1.starts_with("HTTP/1.1 200 OK"));
         assert!(headers1.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
+        assert!(!body1.is_empty());
+        for line in body1.lines() {
+            assert!(
+                !line.starts_with(char::is_whitespace),
+                "Prometheus line must start at column 0, got: {line:?}"
+            );
+        }
         for metric in [
+            "# HELP thecoin_block_height ",
+            "# TYPE thecoin_block_height gauge",
             "thecoin_block_height 1",
             "thecoin_mempool_tx_count 0",
             "thecoin_mempool_weight_bytes 0",
@@ -1275,8 +1389,8 @@ mod header_endpoint_tests {
             "thecoin_total_supply_units ",
         ] {
             assert!(
-                body1.contains(metric),
-                "expected metric '{metric}' in /metrics output:\n{body1}"
+                body1.lines().any(|line| line.starts_with(metric)),
+                "expected line starting with '{metric}' in /metrics output:\n{body1}"
             );
         }
 
@@ -1304,7 +1418,7 @@ mod header_endpoint_tests {
         let mut resp3 = String::new();
         c3.read_to_string(&mut resp3).unwrap();
         let (_, body3) = resp3.split_once("\r\n\r\n").unwrap();
-        assert!(body3.contains("thecoin_block_height 2"));
+        assert!(body3.lines().any(|line| line == "thecoin_block_height 2"));
 
         server.join().unwrap();
     }

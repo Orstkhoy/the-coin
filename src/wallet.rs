@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::constants::Network;
 use crate::crypto::{
@@ -29,6 +29,12 @@ pub struct Wallet {
     pub public_key_hex: String,
     /// Hex-encoded 32-byte BIP340 x-only public key (for Taproot).
     pub xonly_pubkey_hex: String,
+}
+
+impl Drop for Wallet {
+    fn drop(&mut self) {
+        self.private_key_hex.zeroize();
+    }
 }
 
 impl fmt::Debug for Wallet {
@@ -139,6 +145,15 @@ pub struct WalletStore {
     pub wallets: BTreeMap<String, Wallet>,
 }
 
+impl Drop for WalletStore {
+    fn drop(&mut self) {
+        if let Some(ref mut phrase) = self.hd_mnemonic {
+            phrase.zeroize();
+        }
+        self.hd_mnemonic = None;
+    }
+}
+
 impl fmt::Debug for WalletStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WalletStore")
@@ -210,21 +225,41 @@ impl WalletStore {
         Ok(wallet)
     }
 
+    /// Create a new wallet, propagating HD derivation errors instead of silently falling back
+    /// to an unrecoverable random non-HD key when an HD mnemonic is initialized.
+    pub fn try_create_wallet(
+        &mut self,
+        label: Option<String>,
+        address_type: AddressType,
+        network: Network,
+    ) -> Result<&Wallet, String> {
+        let addr = if self.hd_mnemonic.is_some() {
+            let w = self
+                .derive_next_hd_wallet(label, address_type, network)
+                .map_err(|e| format!("HD wallet derivation failed: {e}"))?;
+            w.address.clone()
+        } else {
+            let wallet = Wallet::generate(label, address_type, network);
+            let addr = wallet.address.clone();
+            self.wallets.insert(addr.clone(), wallet);
+            addr
+        };
+        self.wallets
+            .get(&addr)
+            .ok_or_else(|| "newly created wallet missing from store".to_string())
+    }
+
     /// Create a new wallet (derives from HD seed if initialized, otherwise generates a random key).
+    /// Fails loudly if HD derivation fails rather than silently creating an unrecoverable non-HD key.
     pub fn create_wallet(
         &mut self,
         label: Option<String>,
         address_type: AddressType,
         network: Network,
     ) -> Wallet {
-        if self.hd_mnemonic.is_some() {
-            if let Ok(w) = self.derive_next_hd_wallet(label.clone(), address_type, network) {
-                return w;
-            }
-        }
-        let wallet = Wallet::generate(label, address_type, network);
-        self.wallets.insert(wallet.address.clone(), wallet.clone());
-        wallet
+        self.try_create_wallet(label, address_type, network)
+            .expect("wallet creation failed: HD derivation error")
+            .clone()
     }
 
     /// Import an existing raw 32-byte hex private key (e.g., generated offline in browser) into the store.
@@ -281,5 +316,14 @@ mod tests {
         assert!(s_dbg.contains("<redacted>"));
         assert!(!s_dbg.contains(&phrase));
         assert!(!s_dbg.contains(&w.private_key_hex));
+    }
+
+    #[test]
+    fn try_create_wallet_propagates_hd_error_instead_of_falling_back() {
+        let mut store = WalletStore::new();
+        store.hd_mnemonic = Some("not a valid bip39 mnemonic phrase".into());
+        let err = store.try_create_wallet(Some("bad".into()), AddressType::Segwit, Network::Regtest);
+        assert!(err.is_err());
+        assert!(store.wallets.is_empty());
     }
 }

@@ -709,6 +709,11 @@ impl<'a> Psbt<'a> {
         }
 
         if let Some(wutxo) = wutxo_opt {
+            // BIP-174: Legacy (non-witness, non-P2SH) inputs must supply `non_witness_utxo`,
+            // never only `witness_utxo`.
+            if !wutxo.script_pubkey.is_witness_program() && !wutxo.script_pubkey.is_p2sh() {
+                return Err(PsbtError::BadValue);
+            }
             return Ok(wutxo.clone());
         }
 
@@ -765,12 +770,18 @@ impl<'a> Psbt<'a> {
 
         match output_type {
             OutputType::Bare => {
+                if input.non_witness_utxo.is_none() {
+                    return Err(PsbtError::BadValue);
+                }
                 let sighash = cache
                     .legacy_signature_hash(input_index, spk, hash_ty.to_u32())
                     .map_err(|_| PsbtError::OutOfRange)?;
                 Ok((Message::from(sighash), hash_ty))
             }
             OutputType::Sh => {
+                if input.non_witness_utxo.is_none() {
+                    return Err(PsbtError::BadValue);
+                }
                 let script_code = input
                     .redeem_script
                     .as_ref()
@@ -1357,5 +1368,23 @@ mod tests {
         let raw_ok = build_psbt_with_utxos(real_txid, Some(matching_wutxo.clone()), Some(prev_tx));
         let fast_ok = Psbt::parse(&raw_ok).unwrap();
         assert_eq!(fast_ok.spend_utxo(0), Ok(matching_wutxo));
+    }
+
+    #[test]
+    fn spend_utxo_rejects_legacy_p2pkh_with_only_witness_utxo() {
+        let p2pkh_spk = ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::from_byte_array([0x44; 20]));
+        let prev_tx = sample_prev_tx(100_000, p2pkh_spk.clone());
+        let real_txid = prev_tx.compute_txid();
+        let wutxo_only = prev_tx.output[0].clone();
+
+        // Legacy P2PKH with witness_utxo only must be rejected
+        let raw_bad = build_psbt_with_utxos(real_txid, Some(wutxo_only.clone()), None);
+        let fast_bad = Psbt::parse(&raw_bad).unwrap();
+        assert_eq!(fast_bad.spend_utxo(0), Err(PsbtError::BadValue));
+
+        // Legacy P2PKH with non_witness_utxo (and no witness_utxo) must succeed
+        let raw_ok = build_psbt_with_utxos(real_txid, None, Some(prev_tx));
+        let fast_ok = Psbt::parse(&raw_ok).unwrap();
+        assert_eq!(fast_ok.spend_utxo(0), Ok(wutxo_only));
     }
 }

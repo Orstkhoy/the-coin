@@ -16,10 +16,29 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: Run Rust clippy
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets --locked
+      - name: Verify docker-compose.yml CLI flags match the-coin serve --help
+        run: |
+          set -euo pipefail
+          if grep -q -- "--explorer-listen" docker-compose.yml; then
+            echo "ERROR: docker-compose.yml contains deprecated --explorer-listen flag"
+            exit 1
+          fi
+          grep -q -- "--web-listen" docker-compose.yml
+          SERVE_HELP=$(cargo run --locked --bin the-coin -- serve --help)
+          for flag in $(grep -oE '"--[a-z0-9-]+"' docker-compose.yml | tr -d '"' | sort -u); do
+            case "$flag" in
+              --network|--data-dir) continue ;;
+            esac
+            echo "$SERVE_HELP" | grep -q -- "$flag" || {
+              echo "ERROR: docker-compose.yml flag '$flag' not found in 'the-coin serve --help'"
+              exit 1
+            }
+          done
 
   android:
     runs-on: ubuntu-latest
@@ -29,6 +48,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
       - name: Install Android SDK Platform 36
         run: |
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
@@ -48,6 +68,9 @@ jobs:
           cache: npm
           cache-dependency-path: mobile/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mobile/core
       - name: Install Mobile dependencies and typecheck
         working-directory: mobile
         run: |

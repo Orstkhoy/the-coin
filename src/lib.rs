@@ -744,7 +744,7 @@ mod tests {
             chain.next_bits(),
             tip.header.timestamp + 1,
         );
-        bad_block.mine();
+        bad_block.mine().unwrap();
         assert!(
             chain.append_block(bad_block).is_err(),
             "coinbase output u64 overflow must be rejected"

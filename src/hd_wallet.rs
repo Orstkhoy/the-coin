@@ -76,9 +76,18 @@ pub fn generate_mnemonic(word_count: usize) -> Result<String, HdError> {
 
 /// Derive a 64-byte BIP39 seed from a mnemonic phrase and optional passphrase.
 pub fn mnemonic_to_seed(phrase: &str, passphrase: &str) -> Result<[u8; 64], HdError> {
+    let seed = mnemonic_to_seed_zeroizing(phrase, passphrase)?;
+    Ok(*seed)
+}
+
+/// Derive a zeroize-on-drop 64-byte BIP39 seed from a mnemonic phrase and optional passphrase.
+pub fn mnemonic_to_seed_zeroizing(
+    phrase: &str,
+    passphrase: &str,
+) -> Result<Zeroizing<[u8; 64]>, HdError> {
     let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase)
         .map_err(|e| HdError::Mnemonic(e.to_string()))?;
-    Ok(mnemonic.to_seed(passphrase))
+    Ok(Zeroizing::new(mnemonic.to_seed(passphrase)))
 }
 
 fn parse_valid_scalar(bytes: &[u8; 32], label: &str) -> Result<Scalar, HdError> {
@@ -105,7 +114,7 @@ impl ExtendedPrivateKey {
         mac.update(seed);
         let result = Zeroizing::new(mac.finalize().into_bytes());
         let mut key = Zeroizing::new([0u8; 32]);
-        let mut chain_code = [0u8; 32];
+        let mut chain_code = Zeroizing::new([0u8; 32]);
         key.copy_from_slice(&result[..32]);
         chain_code.copy_from_slice(&result[32..]);
 
@@ -114,7 +123,7 @@ impl ExtendedPrivateKey {
 
         Ok(Self {
             key: *key,
-            chain_code,
+            chain_code: *chain_code,
         })
     }
 
@@ -146,12 +155,12 @@ impl ExtendedPrivateKey {
             return Err(HdError::Derivation("derived zero scalar".into()));
         }
 
-        let child_bytes: [u8; 32] = child_scalar.to_repr().into();
-        let mut chain_code = [0u8; 32];
+        let child_bytes = Zeroizing::new(<[u8; 32]>::from(child_scalar.to_repr()));
+        let mut chain_code = Zeroizing::new([0u8; 32]);
         chain_code.copy_from_slice(&result[32..]);
         Ok(Self {
-            key: child_bytes,
-            chain_code,
+            key: *child_bytes,
+            chain_code: *chain_code,
         })
     }
 
@@ -327,17 +336,28 @@ pub fn decrypt_with_passphrase(blob: &EncryptedBlob, passphrase: &str) -> Result
     pbkdf2_hmac::<Sha256>(passphrase.as_bytes(), &salt, iterations, &mut *key);
 
     let cipher = ChaCha20Poly1305::new((&*key).into());
-    cipher
-        .decrypt(
-            (&nonce_arr).into(),
-            Payload {
-                msg: ciphertext.as_ref(),
-                aad: &aad,
-            },
-        )
-        .map_err(|_| {
-            HdError::Encryption("decryption failed (wrong passphrase or corrupted data)".into())
-        })
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                (&nonce_arr).into(),
+                Payload {
+                    msg: ciphertext.as_ref(),
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| {
+                HdError::Encryption("decryption failed (wrong passphrase or corrupted data)".into())
+            })?,
+    );
+    Ok(plaintext.to_vec())
+}
+
+/// Decrypt an `EncryptedBlob` into a zeroize-on-drop plaintext buffer.
+pub fn decrypt_with_passphrase_zeroizing(
+    blob: &EncryptedBlob,
+    passphrase: &str,
+) -> Result<Zeroizing<Vec<u8>>, HdError> {
+    decrypt_with_passphrase(blob, passphrase).map(Zeroizing::new)
 }
 
 #[cfg(test)]

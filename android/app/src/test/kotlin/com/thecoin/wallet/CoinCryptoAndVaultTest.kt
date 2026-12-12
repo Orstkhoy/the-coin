@@ -12,12 +12,18 @@ import com.thecoin.wallet.crypto.hexToBytes
 import com.thecoin.wallet.crypto.parseCoins
 import com.thecoin.wallet.crypto.toHex
 import com.thecoin.wallet.data.WalletVault
+import com.thecoin.wallet.network.ExplorerClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 import kotlin.io.path.createTempDirectory
 
 class CoinCryptoAndVaultTest {
@@ -58,6 +64,9 @@ class CoinCryptoAndVaultTest {
         assertEquals("0.10000000 COIN", formatCoins(CoinParams.INITIAL_SUBSIDY))
         assertEquals(10_000_000L, parseCoins("0.1"))
         assertEquals(123_456_789L, parseCoins("1.23456789"))
+        assertEquals(CoinParams.MAX_SUPPLY, parseCoins("42000"))
+        assertTrue(runCatching { parseCoins("42000.00000001") }.isFailure)
+        assertTrue(runCatching { parseCoins("50000") }.isFailure)
 
         val target = CryptoUtils.bitsToTarget(0x1f00ffff)
         val lowHash = ByteArray(32)
@@ -144,8 +153,13 @@ class CoinCryptoAndVaultTest {
     fun encryptedVaultLockUnlockAndSeedRecovery() {
         val dir = createTempDirectory("the-coin-android-vault-").toFile()
         try {
+            // Default constructor must refuse silent plaintext fallback when Android Keystore is absent
+            val strictVault = WalletVault(File(dir, "strict_vault.json"))
+            val strictErr = runCatching { strictVault.createQuickHdWallet("Strict") }.exceptionOrNull()
+            assertTrue("Expected IllegalStateException, got $strictErr", strictErr is IllegalStateException)
+
             val vaultFile = File(dir, "wallet_vault.json")
-            val vault = WalletVault(vaultFile)
+            val vault = WalletVault(vaultFile, allowPlaintextForTest = true)
             val (phrase, mainWallet) = vault.createQuickHdWallet("Main Miner")
             assertTrue(mainWallet.address.startsWith("coin1q"))
 
@@ -163,11 +177,116 @@ class CoinCryptoAndVaultTest {
             assertEquals(mainWallet.address, unlocked.wallets.first().address)
 
             // Restore same mnemonic in a brand-new vault -> identical address #0
-            val vault2 = WalletVault(File(dir, "vault2.json"))
+            val vault2 = WalletVault(File(dir, "vault2.json"), allowPlaintextForTest = true)
             val restored = vault2.restoreFromMnemonic(phrase)
             assertEquals(mainWallet.address, restored.wallets.first().address)
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun vaultRenameDeleteAndBip39Passphrase() {
+        val dir = createTempDirectory("the-coin-android-vault-ops-").toFile()
+        try {
+            val vault = WalletVault(File(dir, "ops_vault.json"), allowPlaintextForTest = true)
+            val (phrase, w1) = vault.createQuickHdWallet("Primary", bip39Passphrase = "secret-25th-word")
+            val w2 = vault.deriveNewWallet("Secondary", CoinAddress.AddressType.LEGACY)
+
+            // Rename wallet
+            val renamed = vault.renameWallet(w1.address, "Cold Vault")
+            assertEquals("Cold Vault", renamed.label)
+            assertEquals("Cold Vault", vault.load().wallets.first { it.address == w1.address }.label)
+            assertTrue(runCatching { vault.renameWallet(w1.address, "   ") }.isFailure)
+
+            // Delete wallet
+            val afterDelete = vault.deleteWallet(w2.address)
+            assertEquals(1, afterDelete.wallets.size)
+            assertEquals(w1.address, afterDelete.wallets.first().address)
+            assertTrue(runCatching { vault.deleteWallet(w2.address) }.isFailure)
+
+            // BIP-39 passphrase changes derived address and restores identically with matching passphrase
+            val noPassVault = WalletVault(File(dir, "nopass_vault.json"), allowPlaintextForTest = true)
+            val noPassRestored = noPassVault.restoreFromMnemonic(phrase, bip39Passphrase = "")
+            assertNotEquals(w1.address, noPassRestored.wallets.first().address)
+
+            val withPassVault = WalletVault(File(dir, "withpass_vault.json"), allowPlaintextForTest = true)
+            val withPassRestored = withPassVault.restoreFromMnemonic(phrase, bip39Passphrase = "secret-25th-word")
+            assertEquals(w1.address, withPassRestored.wallets.first().address)
+            assertEquals("secret-25th-word", withPassRestored.hdPassphrase)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun vaultKdfBoundsAndLegacyUpgrade() {
+        val dir = createTempDirectory("the-coin-android-vault-kdf-").toFile()
+        try {
+            val salt = CryptoUtils.randomBytes(16)
+            val iv = CryptoUtils.randomBytes(12)
+            val passphrase = "legacy-passphrase-123"
+            val plainJson = """{"hdMnemonic":null,"hdPassphrase":"","nextHdIndex":0,"wallets":[]}"""
+
+            fun makeEnvelope(iterations: Int): String {
+                val spec = PBEKeySpec(passphrase.toCharArray(), salt, iterations, 256)
+                val key = SecretKeySpec(
+                    SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded,
+                    "AES",
+                )
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+                val ct = cipher.doFinal(plainJson.toByteArray(Charsets.UTF_8))
+                return """
+                    {
+                      "encrypted": true,
+                      "kdfIterations": $iterations,
+                      "saltHex": "${salt.toHex()}",
+                      "ivHex": "${iv.toHex()}",
+                      "ciphertextHex": "${ct.toHex()}"
+                    }
+                """.trimIndent()
+            }
+
+            // 1. Legacy 100k-round vault unlocks and auto-upgrades on disk to 600,000 rounds
+            val legacyFile = File(dir, "legacy_100k.json")
+            legacyFile.writeText(makeEnvelope(100_000))
+            val legacyVault = WalletVault(legacyFile, allowPlaintextForTest = true)
+            legacyVault.unlock(passphrase)
+            val upgradedText = legacyFile.readText()
+            assertTrue("Expected upgraded kdfIterations 600000, got $upgradedText", upgradedText.contains("600000"))
+
+            // 2. Below minimum (50,000) is rejected
+            val tooLowFile = File(dir, "low_kdf.json")
+            tooLowFile.writeText(makeEnvelope(50_000))
+            val lowErr = runCatching { WalletVault(tooLowFile, allowPlaintextForTest = true).unlock(passphrase) }.exceptionOrNull()
+            assertTrue("Expected IllegalArgumentException for low KDF, got $lowErr", lowErr is IllegalArgumentException)
+
+            // 3. Above maximum (6,000,000) is rejected before deriving
+            val tooHighFile = File(dir, "high_kdf.json")
+            tooHighFile.writeText(
+                """{"encrypted":true,"kdfIterations":6000000,"saltHex":"${salt.toHex()}","ivHex":"${iv.toHex()}","ciphertextHex":"00"}""",
+            )
+            val highErr = runCatching { WalletVault(tooHighFile, allowPlaintextForTest = true).unlock(passphrase) }.exceptionOrNull()
+            assertTrue("Expected IllegalArgumentException for high KDF, got $highErr", highErr is IllegalArgumentException)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun explorerClientNormalizeBaseUrlValidation() {
+        assertEquals(
+            "https://explorer.example.com",
+            ExplorerClient.normalizeBaseUrl("  https://explorer.example.com/  "),
+        )
+        assertEquals(
+            "https://explorer.example.com/v2",
+            ExplorerClient.normalizeBaseUrl("https://explorer.example.com/v2/"),
+        )
+        assertTrue(runCatching { ExplorerClient.normalizeBaseUrl("http://explorer.example.com") }.isFailure)
+        assertTrue(runCatching { ExplorerClient.normalizeBaseUrl("https://user:pass@explorer.example.com") }.isFailure)
+        assertTrue(runCatching { ExplorerClient.normalizeBaseUrl("https://explorer.example.com?foo=bar") }.isFailure)
+        assertTrue(runCatching { ExplorerClient.normalizeBaseUrl("https://explorer.example.com#frag") }.isFailure)
     }
 }

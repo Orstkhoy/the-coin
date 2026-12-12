@@ -12,13 +12,14 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint, Xpriv, Xpub};
+use bitcoin::bip32::{ChainCode, ChildNumber, DerivationPath, Fingerprint, Xpriv, Xpub};
 use bitcoin::consensus::encode::Encodable;
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::Network as BtcNetwork;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use zeroize::{Zeroize, Zeroizing};
 
 use ledger_bitcoin_client::apdu::{
     APDUCommand, BitcoinCommandCode, Cla, ClientCommandCode, FrameworkCommandCode, StatusWord,
@@ -303,6 +304,12 @@ enum SessionPhase {
         change: bool,
         address_index: u32,
     },
+    SignFetchPolicyBytes,
+    SignFetchPolicyKeys {
+        n_keys: usize,
+        keys_root: [u8; 32],
+        collected_keys: Vec<String>,
+    },
     FetchGlobalKeys,
     FetchGlobalVals,
     FetchInputCommitments,
@@ -314,7 +321,6 @@ enum SessionPhase {
     Yielding,
 }
 
-#[derive(Debug)]
 struct ActivePsbtSession {
     phase: SessionPhase,
     current_fetch: Option<FetchKind>,
@@ -335,6 +341,7 @@ struct ActivePsbtSession {
     input_maps: Vec<V2Input>,
     output_maps: Vec<V2Output>,
     tmp_keys: Vec<Vec<u8>>,
+    sign_policy_keys: Vec<WalletPubKey>,
     yield_queue: VecDeque<Vec<u8>>,
 }
 
@@ -381,10 +388,18 @@ pub struct SoftwareLedgerDevice {
     session: Mutex<Option<ActivePsbtSession>>,
 }
 
+impl Drop for SoftwareLedgerDevice {
+    fn drop(&mut self) {
+        self.master_xprv.private_key.non_secure_erase();
+        self.master_xprv.chain_code = ChainCode::from([0u8; 32]);
+        self.hmac_key.zeroize();
+    }
+}
+
 impl SoftwareLedgerDevice {
     pub fn from_xprv(master_xprv: Xpriv) -> Self {
         let secp = Secp256k1::new();
-        let mut hmac_material = Vec::from(&b"ledger-software-hmac:"[..]);
+        let mut hmac_material = Zeroizing::new(Vec::from(&b"ledger-software-hmac:"[..]));
         hmac_material.extend_from_slice(&master_xprv.private_key.secret_bytes());
         hmac_material.extend_from_slice(&master_xprv.fingerprint(&secp).to_bytes());
         let hmac_key = sha256::Hash::hash(&hmac_material).to_byte_array();
@@ -409,6 +424,13 @@ impl SoftwareLedgerDevice {
         let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.hmac_key).expect("hmac key");
         mac.update(wallet_id);
         mac.finalize().into_bytes().into()
+    }
+
+    /// Constant-time HMAC verification using `hmac::Mac::verify_slice`.
+    fn verify_wallet_hmac(&self, wallet_id: &[u8; 32], expected_hmac: &[u8; 32]) -> bool {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.hmac_key).expect("hmac key");
+        mac.update(wallet_id);
+        mac.verify_slice(expected_hmac).is_ok()
     }
 
     fn handle_exchange(&self, cmd: &APDUCommand) -> Result<(StatusWord, Vec<u8>), String> {
@@ -479,7 +501,7 @@ impl SoftwareLedgerDevice {
             wallet_id.copy_from_slice(&cmd.data[1..33]);
             let mut hmac = [0u8; 32];
             hmac.copy_from_slice(&cmd.data[33..65]);
-            if hmac != [0u8; 32] && hmac != self.compute_wallet_hmac(&wallet_id) {
+            if hmac != [0u8; 32] && !self.verify_wallet_hmac(&wallet_id, &hmac) {
                 return Ok((StatusWord::IncorrectData, Vec::new()));
             }
             let change = cmd.data[65] != 0;
@@ -505,6 +527,7 @@ impl SoftwareLedgerDevice {
                 input_maps: Vec::new(),
                 output_maps: Vec::new(),
                 tmp_keys: Vec::new(),
+                sign_policy_keys: Vec::new(),
                 yield_queue: VecDeque::new(),
             };
             // Store address params inside GetWalletKeys placeholder on policy completion via initial values:
@@ -545,27 +568,18 @@ impl SoftwareLedgerDevice {
             wallet_id.copy_from_slice(&s[32..64]);
             let mut hmac = [0u8; 32];
             hmac.copy_from_slice(&s[64..96]);
-            if hmac != [0u8; 32] && hmac != self.compute_wallet_hmac(&wallet_id) {
+            if hmac != [0u8; 32] && !self.verify_wallet_hmac(&wallet_id, &hmac) {
                 return Ok((StatusWord::IncorrectData, Vec::new()));
             }
 
-            let (fk, ccmd) = if global_n > 0 {
-                ActivePsbtSession::start_merkle_leaf(global_keys_root, global_n as u64, 0)
-            } else if n_inputs > 0 {
-                ActivePsbtSession::start_merkle_leaf(inputs_root, n_inputs as u64, 0)
-            } else {
+            if global_n == 0 && n_inputs == 0 {
                 return Ok((StatusWord::IncorrectData, Vec::new()));
-            };
-
-            let phase = if global_n > 0 {
-                SessionPhase::FetchGlobalKeys
-            } else {
-                SessionPhase::FetchInputCommitments
-            };
+            }
+            let (fk, ccmd) = ActivePsbtSession::start_preimage(wallet_id, false);
             let target_count = if global_n > 0 { global_n } else { n_inputs };
 
             *self.session.lock().map_err(|_| "software ledger session lock poisoned".to_string())? = Some(ActivePsbtSession {
-                phase,
+                phase: SessionPhase::SignFetchPolicyBytes,
                 current_fetch: Some(fk),
                 pending_list_items: Vec::new(),
                 target_count,
@@ -583,6 +597,7 @@ impl SoftwareLedgerDevice {
                 input_maps: Vec::new(),
                 output_maps: Vec::new(),
                 tmp_keys: Vec::new(),
+                sign_policy_keys: Vec::new(),
                 yield_queue: VecDeque::new(),
             });
             return Ok((StatusWord::InterruptedExecution, ccmd));
@@ -946,6 +961,83 @@ impl SoftwareLedgerDevice {
                 *guard = None;
                 return Ok((StatusWord::OK, addr.to_string().into_bytes()));
             }
+            SessionPhase::SignFetchPolicyBytes => {
+                let version = *item.first().ok_or("empty policy")?;
+                let name_len = *item.get(1).ok_or("missing name len")? as usize;
+                if item.len() < 2 + name_len {
+                    return Err("truncated policy name".into());
+                }
+                let mut rest = &item[2 + name_len..];
+                let desc_len = decode_varint(&mut rest)? as usize;
+                if version == 2 {
+                    if rest.len() < 32 {
+                        return Err("truncated V2 descriptor hash".into());
+                    }
+                    let _ = desc_len;
+                    rest = &rest[32..];
+                } else {
+                    if rest.len() < desc_len {
+                        return Err("truncated V1 descriptor".into());
+                    }
+                    rest = &rest[desc_len..];
+                }
+                let n_keys = decode_varint(&mut rest)? as usize;
+                if n_keys == 0 {
+                    return Err("wallet policy has 0 keys".into());
+                }
+                if rest.len() != 32 {
+                    return Err("missing keys root".into());
+                }
+                let mut keys_root = [0u8; 32];
+                keys_root.copy_from_slice(rest);
+                sess.phase = SessionPhase::SignFetchPolicyKeys {
+                    n_keys,
+                    keys_root,
+                    collected_keys: Vec::with_capacity(n_keys),
+                };
+                let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(keys_root, n_keys as u64, 0);
+                sess.current_fetch = Some(fk);
+                return Ok((StatusWord::InterruptedExecution, ccmd));
+            }
+            SessionPhase::SignFetchPolicyKeys {
+                n_keys,
+                keys_root,
+                collected_keys,
+            } => {
+                let key_str = String::from_utf8(item).map_err(|e| e.to_string())?;
+                collected_keys.push(key_str);
+                if collected_keys.len() < *n_keys {
+                    let idx = collected_keys.len() as u64;
+                    let root = *keys_root;
+                    let total = *n_keys as u64;
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(root, total, idx);
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+                let keys: Vec<WalletPubKey> = collected_keys
+                    .iter()
+                    .map(|k| WalletPubKey::from_str(k).map_err(|e| format!("{e}")))
+                    .collect::<Result<_, _>>()?;
+                sess.sign_policy_keys = keys;
+                if sess.global_n > 0 {
+                    sess.phase = SessionPhase::FetchGlobalKeys;
+                    let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(
+                        sess.global_keys_root,
+                        sess.global_n as u64,
+                        0,
+                    );
+                    sess.current_fetch = Some(fk);
+                    return Ok((StatusWord::InterruptedExecution, ccmd));
+                }
+                sess.phase = SessionPhase::FetchInputCommitments;
+                let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(
+                    sess.inputs_root,
+                    sess.n_inputs as u64,
+                    0,
+                );
+                sess.current_fetch = Some(fk);
+                return Ok((StatusWord::InterruptedExecution, ccmd));
+            }
             SessionPhase::FetchGlobalKeys => {
                 sess.global_keys.push(item);
                 if sess.global_keys.len() < sess.global_n {
@@ -1175,6 +1267,48 @@ impl SoftwareLedgerDevice {
             outputs: std::mem::take(&mut sess.output_maps),
         };
         let mut btc_psbt = v2.to_bitcoin_psbt().map_err(|e| e.to_string())?;
+
+        // Verify every input derivation path belonging to this device matches the
+        // registered `wallet_id` policy keys before signing.
+        let secp = Secp256k1::new();
+        let master_fpr = self.master_xprv.fingerprint(&secp);
+        let mut allowed_prefixes: Vec<DerivationPath> = Vec::new();
+        for wpk in &sess.sign_policy_keys {
+            if let Some((fpr, acct_path)) = &wpk.source {
+                if *fpr == master_fpr {
+                    let derived_child = self
+                        .master_xprv
+                        .derive_priv(&secp, acct_path)
+                        .map_err(|e| e.to_string())?;
+                    if Xpub::from_priv(&secp, &derived_child) == wpk.inner {
+                        allowed_prefixes.push(acct_path.clone());
+                    }
+                }
+            }
+        }
+        for inp in &btc_psbt.inputs {
+            for (fpr, path) in inp.bip32_derivation.values() {
+                if *fpr == master_fpr
+                    && !allowed_prefixes
+                        .iter()
+                        .any(|pref| path_matches_policy_prefix(path, pref))
+                {
+                    *guard = None;
+                    return Ok((StatusWord::IncorrectData, Vec::new()));
+                }
+            }
+            for (_, (fpr, path)) in inp.tap_key_origins.values() {
+                if *fpr == master_fpr
+                    && !allowed_prefixes
+                        .iter()
+                        .any(|pref| path_matches_policy_prefix(path, pref))
+                {
+                    *guard = None;
+                    return Ok((StatusWord::IncorrectData, Vec::new()));
+                }
+            }
+        }
+
         sign_psbt_with_xpriv(&mut btc_psbt, &self.master_xprv)?;
 
         let mut yields = VecDeque::new();
@@ -1225,6 +1359,19 @@ impl SoftwareLedgerDevice {
             Ok((StatusWord::OK, Vec::new()))
         }
     }
+}
+
+fn path_matches_policy_prefix(path: &DerivationPath, prefix: &DerivationPath) -> bool {
+    let p_steps = path.as_ref();
+    let pref_steps = prefix.as_ref();
+    if p_steps.len() != pref_steps.len() + 2 {
+        return false;
+    }
+    if &p_steps[..pref_steps.len()] != pref_steps {
+        return false;
+    }
+    matches!(p_steps[pref_steps.len()], ChildNumber::Normal { index } if index <= 1)
+        && matches!(p_steps[pref_steps.len() + 1], ChildNumber::Normal { .. })
 }
 
 fn parse_map_commitment(mut data: &[u8]) -> Result<(usize, [u8; 32], [u8; 32]), String> {
@@ -1385,5 +1532,62 @@ mod tests {
             data: resp,
         };
         assert!(dev.handle_exchange(&cont).is_err());
+    }
+
+    #[test]
+    fn software_ledger_enforces_policy_path_match_on_sign_psbt() {
+        use bitcoin::{absolute::LockTime, Amount, OutPoint, PublicKey, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+        use bitcoin::psbt::Psbt as BitcoinPsbt;
+        use ledger_bitcoin_client::client::BitcoinClient;
+
+        let master = Xpriv::new_master(BtcNetwork::Testnet, &[0x88u8; 32]).unwrap();
+        let secp = Secp256k1::new();
+        let fpr = master.fingerprint(&secp);
+        let acct0_path = DerivationPath::from_str("m/84'/1'/0'").unwrap();
+        let acct0_xpub = Xpub::from_priv(&secp, &master.derive_priv(&secp, &acct0_path).unwrap());
+        let wpk0 = WalletPubKey::from_str(&format!("[{fpr}/84'/1'/0']{acct0_xpub}")).unwrap();
+        let policy = WalletPolicy::new(
+            "acct0".to_string(),
+            PolicyVersion::V2,
+            "wpkh(@0/**)".to_string(),
+            vec![wpk0],
+        );
+
+        let client = BitcoinClient::new(SoftwareLedgerDevice::from_xprv(master));
+        let (_wid, hmac) = client.register_wallet(&policy).unwrap();
+
+        // Build a PSBT whose input derivation path belongs to a DIFFERENT account (m/84'/1'/99'/0/0)
+        let foreign_path = DerivationPath::from_str("m/84'/1'/99'/0/0").unwrap();
+        let foreign_child = master.derive_priv(&secp, &foreign_path).unwrap();
+        let foreign_pk = PublicKey::new(foreign_child.private_key.public_key(&secp));
+        let foreign_spk = ScriptBuf::new_p2wpkh(&foreign_pk.wpubkey_hash().unwrap());
+        let unsigned = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([0x12; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(90_000),
+                script_pubkey: foreign_spk.clone(),
+            }],
+        };
+        let mut psbt = BitcoinPsbt::from_unsigned_tx(unsigned).unwrap();
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: foreign_spk,
+        });
+        psbt.inputs[0]
+            .bip32_derivation
+            .insert(foreign_pk.inner, (fpr, foreign_path));
+
+        // Signing with acct0 policy must reject the mismatched account 99' input path
+        assert!(client.sign_psbt(&psbt, &policy, Some(&hmac)).is_err());
     }
 }
