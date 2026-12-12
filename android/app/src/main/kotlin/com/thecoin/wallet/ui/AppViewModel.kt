@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.thecoin.wallet.crypto.Bip39
 import com.thecoin.wallet.crypto.BuiltTransaction
 import com.thecoin.wallet.crypto.CoinAddress
+import com.thecoin.wallet.crypto.CoinParams
 import com.thecoin.wallet.crypto.CryptoUtils
 import com.thecoin.wallet.crypto.ExtendedKey
 import com.thecoin.wallet.crypto.TxBuilder
@@ -62,6 +63,9 @@ data class AppUiState(
     val isRefreshing: Boolean = false,
     val networkOnline: Boolean = false,
     val networkError: String? = null,
+    val explorerUrl: String = CoinParams.DEFAULT_EXPLORER_URL,
+    val p2pHost: String = CoinParams.DEFAULT_SEED_HOST,
+    val p2pPort: Int = CoinParams.DEFAULT_SEED_PORT,
     val status: NetworkStatusDto = NetworkStatusDto(),
     val vaultEncrypted: Boolean = false,
     val vaultUnlocked: Boolean = true,
@@ -83,22 +87,40 @@ data class AppUiState(
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
+    companion object {
+        private const val PREF_EXPLORER_URL = "explorer_url"
+        private const val PREF_P2P_HOST = "p2p_host"
+        private const val PREF_P2P_PORT = "p2p_port"
+    }
+
     private val prefs = app.getSharedPreferences("the_coin_prefs", Context.MODE_PRIVATE)
     private val vault = WalletVault(File(app.filesDir, "wallet_vault.json"))
-    private val explorer = ExplorerClient()
-    private val p2p = P2pClient()
 
-    private val minerEngine = CoinMinerEngine(
-        explorer = explorer,
-        p2p = p2p,
-        scope = viewModelScope,
-        onBlockAccepted = { refreshAll() },
-    )
+    private val savedExplorerUrl = prefs.getString(PREF_EXPLORER_URL, null)
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: CoinParams.DEFAULT_EXPLORER_URL
+    private val savedP2pHost = prefs.getString(PREF_P2P_HOST, null)
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: CoinParams.DEFAULT_SEED_HOST
+    private val savedP2pPort = prefs.getInt(PREF_P2P_PORT, CoinParams.DEFAULT_SEED_PORT)
+        .takeIf { it in 1..65535 }
+        ?: CoinParams.DEFAULT_SEED_PORT
+
+    private val explorer = runCatching { ExplorerClient(savedExplorerUrl) }
+        .getOrElse { ExplorerClient(CoinParams.DEFAULT_EXPLORER_URL) }
+    private lateinit var p2p: P2pClient
+    private lateinit var minerEngine: CoinMinerEngine
+    private var minerTelemetryJob: Job? = null
 
     private val _ui = MutableStateFlow(
         AppUiState(
             darkTheme = prefs.getBoolean("dark_theme", true),
             selectedPayoutAddress = prefs.getString("payout_address", "").orEmpty(),
+            explorerUrl = explorer.getBaseUrl(),
+            p2pHost = savedP2pHost,
+            p2pPort = savedP2pPort,
         ),
     )
     val ui: StateFlow<AppUiState> = _ui.asStateFlow()
@@ -107,14 +129,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var wasBackgrounded = false
 
     init {
-        viewModelScope.launch {
+        attachMinerEngine(savedP2pHost, savedP2pPort)
+        syncVaultState()
+        refreshAll()
+        setForeground(true)
+    }
+
+    private fun attachMinerEngine(host: String, port: Int) {
+        val prevThreads = if (::minerEngine.isInitialized) minerEngine.state.value.threads else null
+        if (::minerEngine.isInitialized) {
+            minerEngine.stop()
+        }
+        minerTelemetryJob?.cancel()
+        p2p = P2pClient(host = host, port = port)
+        minerEngine = CoinMinerEngine(
+            explorer = explorer,
+            p2p = p2p,
+            scope = viewModelScope,
+            onBlockAccepted = { refreshAll() },
+        )
+        if (prevThreads != null) {
+            minerEngine.setThreads(prevThreads)
+        }
+        minerTelemetryJob = viewModelScope.launch {
             minerEngine.state.collect { telemetry ->
                 _ui.value = _ui.value.copy(miner = telemetry)
             }
         }
-        syncVaultState()
-        refreshAll()
-        setForeground(true)
     }
 
     fun setForeground(active: Boolean) {
@@ -142,6 +183,65 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val next = !_ui.value.darkTheme
         prefs.edit().putBoolean("dark_theme", next).apply()
         _ui.value = _ui.value.copy(darkTheme = next)
+    }
+
+    fun updateEndpoints(explorerUrl: String, p2pHost: String, p2pPort: Int) {
+        val cleanHost = p2pHost.trim()
+        if (cleanHost.isEmpty()) {
+            toast("P2P seed host cannot be empty")
+            return
+        }
+        if (p2pPort !in 1..65535) {
+            toast("P2P port must be between 1 and 65535")
+            return
+        }
+        val normalizedUrl = runCatching {
+            explorer.setBaseUrl(explorerUrl)
+            explorer.getBaseUrl()
+        }.getOrElse { err ->
+            toast(err.message ?: "Invalid Explorer URL")
+            return
+        }
+
+        prefs.edit()
+            .putString(PREF_EXPLORER_URL, normalizedUrl)
+            .putString(PREF_P2P_HOST, cleanHost)
+            .putInt(PREF_P2P_PORT, p2pPort)
+            .apply()
+
+        val p2pChanged = cleanHost != _ui.value.p2pHost || p2pPort != _ui.value.p2pPort
+        if (p2pChanged) {
+            attachMinerEngine(cleanHost, p2pPort)
+        }
+        _ui.value = _ui.value.copy(
+            explorerUrl = normalizedUrl,
+            p2pHost = cleanHost,
+            p2pPort = p2pPort,
+        )
+        toast("Network endpoints saved — syncing...")
+        refreshAll()
+    }
+
+    fun resetEndpointsToDefaults() {
+        explorer.setBaseUrl(CoinParams.DEFAULT_EXPLORER_URL)
+        prefs.edit()
+            .remove(PREF_EXPLORER_URL)
+            .remove(PREF_P2P_HOST)
+            .remove(PREF_P2P_PORT)
+            .apply()
+        val p2pChanged =
+            _ui.value.p2pHost != CoinParams.DEFAULT_SEED_HOST ||
+                _ui.value.p2pPort != CoinParams.DEFAULT_SEED_PORT
+        if (p2pChanged) {
+            attachMinerEngine(CoinParams.DEFAULT_SEED_HOST, CoinParams.DEFAULT_SEED_PORT)
+        }
+        _ui.value = _ui.value.copy(
+            explorerUrl = CoinParams.DEFAULT_EXPLORER_URL,
+            p2pHost = CoinParams.DEFAULT_SEED_HOST,
+            p2pPort = CoinParams.DEFAULT_SEED_PORT,
+        )
+        toast("Reset endpoints to Mainnet v2 defaults")
+        refreshAll()
     }
 
     fun clearSnackbar() {
@@ -226,18 +326,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- Wallet & Vault Actions ---
 
-    fun quickCreateWallet() {
+    fun quickCreateWallet(bip39Passphrase: String = "") {
         viewModelScope.launch {
             runCatching {
-                withContext(Dispatchers.IO) { vault.createQuickHdWallet("Main Miner") }
+                withContext(Dispatchers.IO) { vault.createQuickHdWallet("Main Miner", bip39Passphrase) }
             }.onSuccess { (phrase, wallet) ->
                 setPayoutAddress(wallet.address)
                 syncVaultState()
+                val passNote = if (bip39Passphrase.isNotEmpty()) "\nBIP-39 Passphrase: Set (required for recovery)" else ""
                 _ui.value = _ui.value.copy(
                     secretModal = SecretModalState(
                         title = "Your 12-Word BIP39 Recovery Phrase",
                         secretValue = phrase,
-                        meta = "Primary Mining Address:\n${wallet.address}\nPath: ${wallet.derivationPath ?: "m/84'/0'/0'/0/0"}",
+                        meta = "Primary Mining Address:\n${wallet.address}\nPath: ${wallet.derivationPath ?: "m/84'/0'/0'/0/0"}$passNote",
                     ),
                     snackbarMessage = "Wallet created and set as mining payout!",
                 )
@@ -255,6 +356,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 toast("Created ${type.label} wallet: ${w.address.take(16)}...")
                 refreshAll()
             }.onFailure { toast(it.message ?: "Failed to create wallet") }
+        }
+    }
+
+    fun renameWallet(address: String, newLabel: String) {
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { vault.renameWallet(address, newLabel) }
+            }.onSuccess { updated ->
+                syncVaultState()
+                toast("Renamed wallet to '${updated.label}'")
+            }.onFailure { toast(it.message ?: "Failed to rename wallet") }
+        }
+    }
+
+    fun deleteWallet(address: String) {
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { vault.deleteWallet(address) }
+            }.onSuccess { updatedVault ->
+                if (minerEngine.state.value.running && minerEngine.state.value.payoutAddress == address) {
+                    minerEngine.stop()
+                }
+                if (_ui.value.selectedPayoutAddress == address) {
+                    setPayoutAddress(updatedVault.wallets.firstOrNull()?.address.orEmpty())
+                }
+                syncVaultState()
+                toast("Wallet deleted from local vault")
+                refreshAll(silent = true)
+            }.onFailure { toast(it.message ?: "Failed to delete wallet") }
         }
     }
 
@@ -288,12 +418,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    fun restoreFromSeed(mnemonic: String, onError: (String) -> Unit, onSuccess: () -> Unit) {
+    fun restoreFromSeed(
+        mnemonic: String,
+        onError: (String) -> Unit,
+        onSuccess: () -> Unit,
+        bip39Passphrase: String = "",
+    ) {
         viewModelScope.launch {
             try {
                 val normalized = Bip39.validate(mnemonic).getOrThrow()
                 val master = withContext(Dispatchers.IO) {
-                    ExtendedKey.fromSeed(Bip39.mnemonicToSeed(normalized))
+                    ExtendedKey.fromSeed(Bip39.mnemonicToSeed(normalized, bip39Passphrase))
                 }
                 // Scan BIP84 (SegWit) and BIP44 (Legacy) with gap limit 5 against Mainnet Explorer
                 val discovered = ArrayList<Pair<CoinAddress.AddressType, Int>>()
@@ -318,7 +453,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 val restored = withContext(Dispatchers.IO) {
-                    vault.restoreFromMnemonic(normalized, discovered)
+                    vault.restoreFromMnemonic(normalized, discovered, bip39Passphrase)
                 }
                 syncVaultState()
                 onSuccess()
@@ -482,11 +617,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 val resp = explorer.broadcastRawTx(built.rawHex)
+                if (!resp.txid.equals(built.txidHex, ignoreCase = true)) {
+                    val mismatchMsg =
+                        "Broadcast TXID mismatch! Expected ${built.txidHex.take(16)}..., node returned ${resp.txid.take(16)}..."
+                    _ui.value = _ui.value.copy(
+                        isSending = false,
+                        sendPreview = built,
+                        sendBroadcastTxid = resp.txid,
+                        sendError = mismatchMsg,
+                        snackbarMessage = mismatchMsg,
+                    )
+                    refreshAll()
+                    return@launch
+                }
                 _ui.value = _ui.value.copy(
                     isSending = false,
                     sendPreview = built,
                     sendBroadcastTxid = resp.txid,
-                    snackbarMessage = "Sent ${formatCoins(built.sentUnits)}! Queued in Mainnet mempool.",
+                    sendError = null,
+                    snackbarMessage = "Sent ${formatCoins(built.sentUnits)}! Verified TXID queued in Mainnet mempool.",
                 )
                 refreshAll()
             } catch (e: Exception) {
@@ -529,6 +678,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val walletList = data?.wallets?.map { w ->
             WalletWithBalance(w, curBalances[w.address] ?: AddressBalanceDto(address = w.address))
         }.orEmpty()
+        var nextPayout = _ui.value.selectedPayoutAddress
+        if (unlocked && nextPayout.isNotBlank() && walletList.none { it.wallet.address == nextPayout }) {
+            nextPayout = walletList.firstOrNull()?.wallet?.address.orEmpty()
+            prefs.edit().putString("payout_address", nextPayout).apply()
+        }
         _ui.value = _ui.value.copy(
             vaultEncrypted = encrypted,
             vaultUnlocked = unlocked,
@@ -536,6 +690,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             wallets = walletList,
             portfolio = if (unlocked) aggregatePortfolio(walletList) else PortfolioSummary(),
             activity = if (unlocked) _ui.value.activity else emptyList(),
+            selectedPayoutAddress = nextPayout,
         )
     }
 
@@ -573,6 +728,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         super.onCleared()
-        minerEngine.stop()
+        minerTelemetryJob?.cancel()
+        if (::minerEngine.isInitialized) {
+            minerEngine.stop()
+        }
     }
 }

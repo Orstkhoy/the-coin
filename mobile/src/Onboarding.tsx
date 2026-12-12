@@ -1,7 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {View} from 'react-native';
 import {Account,engine,Kind,Network,Profile,Scheme,Secret} from './engine';
-import {Button,Card,Choices,Field,Page,Row,Run,Txt} from './ui';
+import {Button,Card,Choices,Field,Page,Row,Run,ScanButton,Txt} from './ui';
 import {pair,scan} from './ledger';
 
 const methods=['Create','Restore','Watch-only','Ledger','WIF','Policy'] as const;
@@ -30,12 +30,11 @@ export function Onboarding({network,run,finish,switchNetwork}:{network:Network;r
       {!phrase?<Button title="Generate recovery phrase" onPress={()=>run(async()=>{setPhrase(await engine<string>('mnemonic',{words:Number(words)}));})}/>:!backupStep?<><Txt tone="muted">Write down each word in order. Anyone with these words and your passphrase can spend your COIN.</Txt><Txt tone="mono">{phrase}</Txt><Button title="I wrote down the words" onPress={()=>setBackupStep(true)}/></>:<Field label="Confirm your recovery words in order" secret value={confirmation} set={confirm}/>}</>}
     {mode==='Restore'&&<Field label="Recovery words" value={input} set={setInput} secret/>}
     {(mode==='Create'||mode==='Restore')&&<Field label="BIP39 passphrase (optional)" secret value={pass} set={setPass}/>}
-    {mode==='Watch-only'&&<Field label="Account xpub / tpub, optionally with [fingerprint/path]" value={input} set={setInput} multi/>}
-    {mode==='WIF'&&<Field label="Private key in WIF format" value={input} set={setInput} secret/>}
-    {mode==='Policy'&&<><Field label="Public descriptor or BIP388 template" placeholder="wsh(sortedmulti(2,@0/**,@1/**))" value={input} set={setInput} multi/><Field label="Policy xpubs with origins, one per line" value={keys} set={setKeys} multi/></>}
+    {mode==='Watch-only'&&<><Field label="Account xpub / tpub, optionally with [fingerprint/path]" value={input} set={setInput} multi/><ScanButton onData={d=>setInput(d.trim())}/></>}
+    {mode==='WIF'&&<><Field label="Private key in WIF format" value={input} set={setInput} secret/><ScanButton onData={d=>setInput(d.trim())}/></>}
+    {mode==='Policy'&&<><Field label="Public descriptor or BIP388 template" placeholder="wsh(sortedmulti(2,@0/**,@1/**))" value={input} set={setInput} multi/><ScanButton onData={d=>setInput(d.trim())}/><Field label="Policy xpubs with origins, one per line" value={keys} set={setKeys} multi/><ScanButton onData={d=>setKeys(prev=>prev.trim()?prev.trim()+'\n'+d.trim():d.trim())}/></>}
     {mode==='Ledger'?<><Txt tone="muted">Unlock your Ledger and open Bitcoin or Bitcoin Test. The device displays Bitcoin-formatted addresses for the same scripts.</Txt><Button title={scanning?'Stop scanning':'Scan nearby Ledgers'} onPress={()=>scanning?stop():run(async()=>{
       setDevices({});setScanError('');const s=await scan((id,name)=>setDevices(d=>({...d,[id]:name})),e=>{setScanError(e.message);stop();});if(!alive.current){s.unsubscribe();return;}sub.current=s;setScanning(true);
     })}/>{!!scanError&&<Txt>{scanError}</Txt>}{Object.entries(devices).map(([id,name])=><Button key={id} title={name+' · '+id.slice(-6)} onPress={()=>run(async()=>{stop();await save(id);})}/>)}</>:<Button title={mode==='Create'?'Create wallet':'Open wallet'} primary disabled={mode==='Create'?!backupStep:!input.trim()} onPress={()=>run(()=>save())}/>}
     </Card></Page>;
 }
-

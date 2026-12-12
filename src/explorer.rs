@@ -359,6 +359,15 @@ fn handle_request_with_state(
         "/" | "/index.html" => {
             send_http(stream, "200 OK", "text/html; charset=utf-8", EXPLORER_HTML);
         }
+        "/metrics" => match with_chain(storage, shared_state, build_prometheus_metrics) {
+            Ok(body) => send_http(
+                stream,
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                &body,
+            ),
+            Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
+        },
         "/api/headers" => {
             let query = raw_path.split_once('?').map_or("", |(_, query)| query);
             let mut start = 0usize;
@@ -517,6 +526,23 @@ fn handle_request_with_state(
         }
         _ => send_http(stream, "404 Not Found", "text/plain; charset=utf-8", "Not Found"),
     }
+}
+
+fn build_prometheus_metrics(chain: &Blockchain) -> String {
+    let height = chain.height();
+    let mempool_tx_count = chain.mempool.len();
+    let mempool_weight_bytes: usize = chain.mempool.entries.values().map(|e| e.weight).sum();
+    let utxo_count = chain.utxo_set.len();
+    let emission = chain.emission_status();
+    let difficulty_bits = emission.effective_bits;
+    let throttle_active = if emission.throttled { 1 } else { 0 };
+    let total_supply_units: u64 = chain.utxo_set.utxos.values().map(|e| e.output.value).sum();
+
+    format!(
+        "# HELP thecoin_block_height Current best blockchain height.\n         # TYPE thecoin_block_height gauge\n         thecoin_block_height {height}\n         # HELP thecoin_mempool_tx_count Number of transactions currently in the mempool.\n         # TYPE thecoin_mempool_tx_count gauge\n         thecoin_mempool_tx_count {mempool_tx_count}\n         # HELP thecoin_mempool_weight_bytes Total weight of transactions in the mempool in weight units.\n         # TYPE thecoin_mempool_weight_bytes gauge\n         thecoin_mempool_weight_bytes {mempool_weight_bytes}\n         # HELP thecoin_utxo_count Number of unspent transaction outputs in the UTXO set.\n         # TYPE thecoin_utxo_count gauge\n         thecoin_utxo_count {utxo_count}\n         # HELP thecoin_difficulty_bits Compact nBits target for the next block.\n         # TYPE thecoin_difficulty_bits gauge\n         thecoin_difficulty_bits {difficulty_bits}\n         # HELP thecoin_emission_24h_units Units mined in the rolling 24-hour window.\n         # TYPE thecoin_emission_24h_units gauge\n         thecoin_emission_24h_units {}\n         # HELP thecoin_emission_ceiling_units Dynamic 24-hour emission ceiling in base units.\n         # TYPE thecoin_emission_ceiling_units gauge\n         thecoin_emission_ceiling_units {}\n         # HELP thecoin_throttle_active Whether the 24-hour emission difficulty throttle is active (1) or inactive (0).\n         # TYPE thecoin_throttle_active gauge\n         thecoin_throttle_active {throttle_active}\n         # HELP thecoin_total_supply_units Total circulating supply in base units across the UTXO set.\n         # TYPE thecoin_total_supply_units gauge\n         thecoin_total_supply_units {total_supply_units}\n",
+        emission.mined_24h_units,
+        emission.ceiling_24h_units,
+    )
 }
 
 fn build_status(chain: &Blockchain) -> Value {
@@ -1191,6 +1217,94 @@ mod header_endpoint_tests {
             .into_json()
             .unwrap();
         assert_eq!(hdrs, json!({ "from": 2, "headers": [new_tip_hdr_hex] }));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn prometheus_metrics_endpoint_supports_get_head_and_shared_state() {
+        use crate::crypto::AddressType;
+        use crate::wallet::Wallet;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "coin-explorer-metrics-{}-{}",
+            std::process::id(),
+            addr.port()
+        ));
+        let storage = Storage::new(dir);
+        let miner = Wallet::generate(Some("m".into()), AddressType::Segwit, Network::Regtest);
+        let mut chain = Blockchain::init_canonical_genesis(Network::Regtest);
+        chain.mine_block(&miner.address).unwrap();
+        let shared = Arc::new(Mutex::new(chain));
+
+        let srv_shared = Arc::clone(&shared);
+        let server = thread::spawn(move || {
+            let limits = Mutex::new(HashMap::new());
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                handle_request_with_state(
+                    &mut stream,
+                    &storage,
+                    &limits,
+                    Some(&srv_shared),
+                    None,
+                );
+            }
+        });
+
+        // 1. GET /metrics reads from shared_state and returns Prometheus text format.
+        let mut c1 = TcpStream::connect(addr).unwrap();
+        c1.write_all(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut resp1 = String::new();
+        c1.read_to_string(&mut resp1).unwrap();
+        let (headers1, body1) = resp1.split_once("\r\n\r\n").unwrap();
+        assert!(headers1.starts_with("HTTP/1.1 200 OK"));
+        assert!(headers1.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
+        for metric in [
+            "thecoin_block_height 1",
+            "thecoin_mempool_tx_count 0",
+            "thecoin_mempool_weight_bytes 0",
+            "thecoin_utxo_count ",
+            "thecoin_difficulty_bits ",
+            "thecoin_emission_24h_units ",
+            "thecoin_emission_ceiling_units ",
+            "thecoin_throttle_active 0",
+            "thecoin_total_supply_units ",
+        ] {
+            assert!(
+                body1.contains(metric),
+                "expected metric '{metric}' in /metrics output:\n{body1}"
+            );
+        }
+
+        // 2. Mutate shared_state in memory without disk write.
+        {
+            let mut guard = shared.lock().unwrap();
+            guard.mine_block(&miner.address).unwrap();
+        }
+
+        // 3. HEAD /metrics returns 200 OK with Prometheus Content-Type, positive Content-Length, empty body.
+        let mut c2 = TcpStream::connect(addr).unwrap();
+        c2.write_all(b"HEAD /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut resp2 = String::new();
+        c2.read_to_string(&mut resp2).unwrap();
+        let (headers2, body2) = resp2.split_once("\r\n\r\n").unwrap();
+        assert!(headers2.starts_with("HTTP/1.1 200 OK"));
+        assert!(headers2.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
+        assert!(body2.is_empty());
+
+        // 4. Subsequent GET /metrics immediately reflects height 2 from shared_state.
+        let mut c3 = TcpStream::connect(addr).unwrap();
+        c3.write_all(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut resp3 = String::new();
+        c3.read_to_string(&mut resp3).unwrap();
+        let (_, body3) = resp3.split_once("\r\n\r\n").unwrap();
+        assert!(body3.contains("thecoin_block_height 2"));
 
         server.join().unwrap();
     }

@@ -21,9 +21,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -42,14 +45,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.thecoin.wallet.crypto.CoinAddress
+import com.thecoin.wallet.crypto.CoinParams
 import com.thecoin.wallet.crypto.formatCoins
 import com.thecoin.wallet.data.LocalWallet
 import com.thecoin.wallet.ui.AppUiState
+import com.thecoin.wallet.ui.AppViewModel
 import com.thecoin.wallet.ui.WalletWithBalance
 import com.thecoin.wallet.ui.components.CoinCard
 import com.thecoin.wallet.ui.components.QrCodeMatrix
@@ -73,12 +82,65 @@ fun WalletScreen(
     onCopyText: (String, String) -> Unit,
     onMineToAddress: (String) -> Unit,
     onExportKey: (LocalWallet) -> Unit,
+    onRenameWallet: ((address: String, newLabel: String) -> Unit)? = null,
+    onDeleteWallet: ((address: String) -> Unit)? = null,
+    onUpdateEndpoints: ((explorerUrl: String, p2pHost: String, p2pPort: Int) -> Unit)? = null,
+    onResetEndpoints: (() -> Unit)? = null,
+    onQuickCreateWithPassphrase: ((bip39Passphrase: String) -> Unit)? = null,
+    onRestoreSeedWithPassphrase: ((mnemonic: String, bip39Passphrase: String, onError: (String) -> Unit, onSuccess: () -> Unit) -> Unit)? = null,
 ) {
     val p = LocalCoinPalette.current
     val port = state.portfolio
+    val fallbackVm: AppViewModel? = if (LocalInspectionMode.current) null else viewModel()
+
+    val renameWalletAction: (String, String) -> Unit = onRenameWallet ?: { addr, lbl ->
+        fallbackVm?.renameWallet(addr, lbl)
+    }
+    val deleteWalletAction: (String) -> Unit = onDeleteWallet ?: { addr ->
+        fallbackVm?.deleteWallet(addr)
+    }
+    val updateEndpointsAction: (String, String, Int) -> Unit = onUpdateEndpoints ?: { url, host, portNum ->
+        fallbackVm?.updateEndpoints(url, host, portNum)
+    }
+    val resetEndpointsAction: () -> Unit = onResetEndpoints ?: {
+        fallbackVm?.resetEndpointsToDefaults()
+    }
+    val quickCreateWithPassphraseAction: (String) -> Unit = onQuickCreateWithPassphrase ?: { pass ->
+        if (pass.isEmpty()) onQuickCreate() else fallbackVm?.quickCreateWallet(bip39Passphrase = pass)
+    }
+    val restoreWithPassphraseAction: (String, String, (String) -> Unit, () -> Unit) -> Unit =
+        onRestoreSeedWithPassphrase ?: { mnemonic, pass, onErr, onOk ->
+            fallbackVm?.restoreFromSeed(
+                mnemonic = mnemonic,
+                onError = onErr,
+                onSuccess = onOk,
+                bip39Passphrase = pass,
+            )
+        }
+
     var newLabel by remember { mutableStateOf("") }
     var newType by remember { mutableStateOf(CoinAddress.AddressType.SEGWIT) }
     var qrWallet by remember { mutableStateOf<LocalWallet?>(null) }
+    var renameTarget by remember { mutableStateOf<LocalWallet?>(null) }
+    var renameInput by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<LocalWallet?>(null) }
+
+    var showEndpointsDialog by remember { mutableStateOf(false) }
+    var endpointUrlInput by remember { mutableStateOf(state.explorerUrl) }
+    var endpointHostInput by remember { mutableStateOf(state.p2pHost) }
+    var endpointPortInput by remember { mutableStateOf(state.p2pPort.toString()) }
+    var endpointError by remember { mutableStateOf<String?>(null) }
+
+    var showCreateHdDialog by remember { mutableStateOf(false) }
+    var createBip39Passphrase by remember { mutableStateOf("") }
+    var showCreatePass by remember { mutableStateOf(false) }
+
+    var showRestoreHdDialog by remember { mutableStateOf(false) }
+    var restoreMnemonic by remember { mutableStateOf("") }
+    var restoreBip39Passphrase by remember { mutableStateOf("") }
+    var showRestorePass by remember { mutableStateOf(false) }
+    var restoreError by remember { mutableStateOf<String?>(null) }
+    var isRestoring by remember { mutableStateOf(false) }
 
     qrWallet?.let { w ->
         AlertDialog(
@@ -107,6 +169,313 @@ fun WalletScreen(
             },
             dismissButton = {
                 TextButton(onClick = { qrWallet = null }) { Text("Close", color = p.soft) }
+            },
+        )
+    }
+
+    renameTarget?.let { w ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            containerColor = p.card,
+            title = { Text("Rename Wallet", color = p.text, fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        w.address,
+                        fontFamily = MonoFont,
+                        fontSize = 11.sp,
+                        color = p.muted,
+                    )
+                    OutlinedTextField(
+                        value = renameInput,
+                        onValueChange = { renameInput = it },
+                        label = { Text("Wallet Label") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        renameWalletAction(w.address, renameInput.trim())
+                        renameTarget = null
+                    },
+                    enabled = renameInput.trim().isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
+                ) { Text("Save", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("Cancel", color = p.soft) }
+            },
+        )
+    }
+
+    deleteTarget?.let { w ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            containerColor = p.card,
+            title = { Text("Delete Wallet?", color = p.red, fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Remove '${w.label}' from this device's local vault?",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = p.text,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        w.address,
+                        fontFamily = MonoFont,
+                        fontSize = 11.sp,
+                        color = p.soft,
+                    )
+                    Text(
+                        "Make sure you have backed up your BIP39 recovery phrase or private key first. This cannot be undone.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = p.muted,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        deleteWalletAction(w.address)
+                        deleteTarget = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = p.red, contentColor = Color.White),
+                ) { Text("Delete", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) { Text("Cancel", color = p.soft) }
+            },
+        )
+    }
+
+    if (showEndpointsDialog) {
+        AlertDialog(
+            onDismissRequest = { showEndpointsDialog = false },
+            containerColor = p.card,
+            title = { Text("Network / Endpoints", color = p.text, fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Configure custom Explorer HTTP API and TCP P2P seed endpoints. Defaults to Mainnet v2.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = p.soft,
+                    )
+                    if (endpointError != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(p.redDim)
+                                .padding(10.dp),
+                        ) {
+                            Text(endpointError!!, color = p.red, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = endpointUrlInput,
+                        onValueChange = { endpointUrlInput = it; endpointError = null },
+                        label = { Text("Explorer API URL") },
+                        placeholder = { Text(CoinParams.DEFAULT_EXPLORER_URL) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = endpointHostInput,
+                        onValueChange = { endpointHostInput = it; endpointError = null },
+                        label = { Text("P2P Seed Host") },
+                        placeholder = { Text(CoinParams.DEFAULT_SEED_HOST) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = endpointPortInput,
+                        onValueChange = { endpointPortInput = it.filter { ch -> ch.isDigit() }; endpointError = null },
+                        label = { Text("P2P Seed Port") },
+                        placeholder = { Text(CoinParams.DEFAULT_SEED_PORT.toString()) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            endpointUrlInput = CoinParams.DEFAULT_EXPLORER_URL
+                            endpointHostInput = CoinParams.DEFAULT_SEED_HOST
+                            endpointPortInput = CoinParams.DEFAULT_SEED_PORT.toString()
+                            endpointError = null
+                            resetEndpointsAction()
+                            showEndpointsDialog = false
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        border = BorderStroke(1.dp, p.borderStrong),
+                    ) {
+                        Text("Reset Defaults", fontSize = 12.sp, color = p.text)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val url = endpointUrlInput.trim()
+                        val host = endpointHostInput.trim()
+                        val parsedPort = endpointPortInput.trim().toIntOrNull()
+                        when {
+                            !(url.startsWith("http://") || url.startsWith("https://")) ->
+                                endpointError = "Explorer URL must start with http:// or https://"
+                            host.isEmpty() ->
+                                endpointError = "P2P seed host cannot be empty"
+                            parsedPort == null || parsedPort !in 1..65535 ->
+                                endpointError = "P2P port must be between 1 and 65535"
+                            else -> {
+                                updateEndpointsAction(url, host, parsedPort)
+                                showEndpointsDialog = false
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
+                ) { Text("Save", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEndpointsDialog = false }) { Text("Cancel", color = p.soft) }
+            },
+        )
+    }
+
+    if (showCreateHdDialog) {
+        AlertDialog(
+            onDismissRequest = { showCreateHdDialog = false },
+            containerColor = p.card,
+            title = { Text("Create 12-Word HD Wallet", color = p.text, fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Generates a new BIP-39 12-word recovery phrase and derives your first Native SegWit address.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = p.soft,
+                    )
+                    OutlinedTextField(
+                        value = createBip39Passphrase,
+                        onValueChange = { createBip39Passphrase = it },
+                        label = { Text("BIP-39 Passphrase (optional)") },
+                        placeholder = { Text("Leave blank for standard seed") },
+                        singleLine = true,
+                        visualTransformation = if (showCreatePass) VisualTransformation.None else PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        "If set, this passphrase is required alongside your 12-word phrase to recover your funds.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = p.muted,
+                    )
+                    TextButton(onClick = { showCreatePass = !showCreatePass }) {
+                        Text(if (showCreatePass) "Hide Passphrase" else "Show Passphrase", color = p.sky)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val pass = createBip39Passphrase
+                        createBip39Passphrase = ""
+                        showCreatePass = false
+                        showCreateHdDialog = false
+                        quickCreateWithPassphraseAction(pass)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
+                ) { Text("Create Wallet", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCreateHdDialog = false }) { Text("Cancel", color = p.soft) }
+            },
+        )
+    }
+
+    if (showRestoreHdDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!isRestoring) showRestoreHdDialog = false },
+            containerColor = p.card,
+            title = { Text("Restore HD Seed", color = p.text, fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (restoreError != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(p.redDim)
+                                .padding(10.dp),
+                        ) {
+                            Text(restoreError!!, color = p.red, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = restoreMnemonic,
+                        onValueChange = { restoreMnemonic = it; restoreError = null },
+                        label = { Text("BIP39 Recovery Phrase") },
+                        placeholder = { Text("word1 word2 word3 ...") },
+                        minLines = 3,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = restoreBip39Passphrase,
+                        onValueChange = { restoreBip39Passphrase = it; restoreError = null },
+                        label = { Text("BIP-39 Passphrase (optional)") },
+                        placeholder = { Text("Leave blank if none was used") },
+                        singleLine = true,
+                        visualTransformation = if (showRestorePass) VisualTransformation.None else PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        TextButton(onClick = { showRestorePass = !showRestorePass }) {
+                            Text(if (showRestorePass) "Hide Passphrase" else "Show Passphrase", color = p.sky, fontSize = 12.sp)
+                        }
+                        TextButton(
+                            onClick = {
+                                showRestoreHdDialog = false
+                                onOpenImport()
+                            },
+                            enabled = !isRestoring,
+                        ) {
+                            Text("Import Private Key", color = p.soft, fontSize = 12.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        isRestoring = true
+                        restoreError = null
+                        restoreWithPassphraseAction(
+                            restoreMnemonic,
+                            restoreBip39Passphrase,
+                            { err ->
+                                isRestoring = false
+                                restoreError = err
+                            },
+                            {
+                                isRestoring = false
+                                restoreMnemonic = ""
+                                restoreBip39Passphrase = ""
+                                showRestorePass = false
+                                showRestoreHdDialog = false
+                            },
+                        )
+                    },
+                    enabled = !isRestoring && restoreMnemonic.trim().isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
+                ) { Text(if (isRestoring) "Scanning..." else "Restore Seed", fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showRestoreHdDialog = false },
+                    enabled = !isRestoring,
+                ) { Text("Cancel", color = p.soft) }
             },
         )
     }
@@ -220,8 +589,17 @@ fun WalletScreen(
                         OutlinedButton(onClick = onBackupSeed, border = BorderStroke(1.dp, p.borderStrong)) {
                             Text("Backup Seed", fontSize = 12.sp, color = p.text)
                         }
+                        OutlinedButton(
+                            onClick = {
+                                restoreError = null
+                                showRestoreHdDialog = true
+                            },
+                            border = BorderStroke(1.dp, p.borderStrong),
+                        ) {
+                            Text("Restore HD Seed", fontSize = 12.sp, color = p.text)
+                        }
                         OutlinedButton(onClick = onOpenImport, border = BorderStroke(1.dp, p.borderStrong)) {
-                            Text("Log In / Import", fontSize = 12.sp, color = p.text)
+                            Text("Import Key", fontSize = 12.sp, color = p.text)
                         }
                         OutlinedButton(onClick = onOpenEncrypt, border = BorderStroke(1.dp, p.borderStrong)) {
                             Text(if (state.vaultEncrypted) "Change Passphrase" else "Encrypt Vault", fontSize = 12.sp, color = p.text)
@@ -233,6 +611,20 @@ fun WalletScreen(
                                 Text("Lock", fontSize = 12.sp, color = p.red)
                             }
                         }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            endpointUrlInput = state.explorerUrl
+                            endpointHostInput = state.p2pHost
+                            endpointPortInput = state.p2pPort.toString()
+                            endpointError = null
+                            showEndpointsDialog = true
+                        },
+                        border = BorderStroke(1.dp, p.borderStrong),
+                    ) {
+                        Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(15.dp), tint = p.text)
+                        Spacer(Modifier.padding(2.dp))
+                        Text("Endpoints", fontSize = 12.sp, color = p.text)
                     }
                 }
             }
@@ -253,11 +645,21 @@ fun WalletScreen(
                     Text("Generate a fresh 12-word BIP39 HD wallet or log in with your existing seed phrase.", style = MaterialTheme.typography.bodySmall, color = p.soft)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = onQuickCreate,
+                            onClick = {
+                                createBip39Passphrase = ""
+                                showCreatePass = false
+                                showCreateHdDialog = true
+                            },
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
                         ) { Text("Create 12-Word HD Wallet", fontWeight = FontWeight.Bold) }
-                        OutlinedButton(onClick = onOpenImport, modifier = Modifier.weight(1f)) {
+                        OutlinedButton(
+                            onClick = {
+                                restoreError = null
+                                showRestoreHdDialog = true
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
                             Text("Log In / Restore", color = p.text)
                         }
                     }
@@ -272,6 +674,11 @@ fun WalletScreen(
                     onShowQr = { qrWallet = item.wallet },
                     onMineTo = { onMineToAddress(item.wallet.address) },
                     onExportKey = { onExportKey(item.wallet) },
+                    onRename = {
+                        renameInput = item.wallet.label
+                        renameTarget = item.wallet
+                    },
+                    onDelete = { deleteTarget = item.wallet },
                 )
             }
 
@@ -344,6 +751,7 @@ private fun BreakdownTile(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WalletItemCard(
     item: WalletWithBalance,
@@ -351,6 +759,8 @@ private fun WalletItemCard(
     onShowQr: () -> Unit,
     onMineTo: () -> Unit,
     onExportKey: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     val p = LocalCoinPalette.current
     val w = item.wallet
@@ -402,7 +812,11 @@ private fun WalletItemCard(
             Text(w.address, fontFamily = MonoFont, fontSize = 11.sp, color = p.text)
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
             OutlinedButton(
                 onClick = onShowQr,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -431,7 +845,25 @@ private fun WalletItemCard(
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 border = BorderStroke(1.dp, p.borderStrong),
             ) {
-                Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(15.dp), tint = p.soft)
+                Icon(Icons.Rounded.Key, contentDescription = "Export Private Key", modifier = Modifier.size(15.dp), tint = p.soft)
+            }
+            OutlinedButton(
+                onClick = onRename,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                border = BorderStroke(1.dp, p.borderStrong),
+            ) {
+                Icon(Icons.Rounded.Edit, contentDescription = "Rename Wallet", modifier = Modifier.size(15.dp), tint = p.text)
+                Spacer(Modifier.padding(2.dp))
+                Text("Rename", fontSize = 12.sp, color = p.text)
+            }
+            OutlinedButton(
+                onClick = onDelete,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                border = BorderStroke(1.dp, p.red.copy(alpha = 0.5f)),
+            ) {
+                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete Wallet", modifier = Modifier.size(15.dp), tint = p.red)
+                Spacer(Modifier.padding(2.dp))
+                Text("Delete", fontSize = 12.sp, color = p.red)
             }
         }
     }

@@ -73,6 +73,47 @@ fn real_mempool_accepts_all_four_spends_and_rbf(){
 }
 
 #[test]
+fn sweep_spends_entire_balance_without_change_and_mempool_accepts(){
+    for (scheme,memo) in [("legacy",""),("nested","sweep-memo"),("segwit",""),("taproot","max")]{
+        let a=account(scheme,"regtest","");
+        let mut chain=Blockchain::init_canonical_genesis(Network::Regtest);
+        let a0=addr(&a,false,0);
+        let a1=addr(&a,false,1);
+        let (b1,_)=chain.mine_block(a0["address"].as_str().unwrap()).unwrap();
+        let (b2,_)=chain.mine_block(a1["address"].as_str().unwrap()).unwrap();
+        let tx1=&b1.transactions[0];
+        let tx2=&b2.transactions[0];
+        let u0=json!({"txid":tx1.txid_hex(),"vout":0,"value":tx1.outputs[0].value,"height":1,"is_coinbase":true,"spendable":true,
+            "address":a0["address"],"is_change":false,"index":0,"raw_tx_hex":tx1.to_bitcoin_hex()});
+        let u1=json!({"txid":tx2.txid_hex(),"vout":0,"value":tx2.outputs[0].value,"height":2,"is_coinbase":true,"spendable":true,
+            "address":a1["address"],"is_change":false,"index":1,"raw_tx_hex":tx2.to_bitcoin_hex()});
+        let total_in=tx1.outputs[0].value+tx2.outputs[0].value;
+        let recipient=addr(&a,false,2)["address"].as_str().unwrap().to_string();
+        let r=call(json!({"op":"build","network":"regtest","account":a,"utxos":[u0.clone(),u1.clone()],"recipient":recipient,"rate":5,"rbf":true,"memo":memo,"sweep":true}));
+        assert_eq!(r["inputs"].as_array().unwrap().len(),2);
+        let expected_outputs=if memo.is_empty(){1}else{2};
+        assert_eq!(r["outputs"].as_array().unwrap().len(),expected_outputs);
+        let fee=r["fee"].as_u64().unwrap();
+        let out_val=r["outputs"][0]["value"].as_u64().unwrap();
+        assert_eq!(out_val+fee,total_in);
+        assert_eq!(r["total_in"].as_u64().unwrap(),total_in);
+        let signed=finalize(&sign(&r,""));
+        let tx=Transaction::from_bitcoin_hex(signed["hex"].as_str().unwrap()).unwrap();
+        assert!(fee>=5*tx.vsize() as u64);
+        assert_eq!(chain.add_to_mempool(tx).unwrap().0,fee);
+    }
+    // Reject sweep when fee consumes the balance or leaves dust.
+    let a=account("segwit","regtest","");
+    let mut chain=Blockchain::init_canonical_genesis(Network::Regtest);
+    let a0=addr(&a,false,0);
+    let (b1,_)=chain.mine_block(a0["address"].as_str().unwrap()).unwrap();
+    let tx1=&b1.transactions[0];
+    let dust_utxo=json!({"txid":tx1.txid_hex(),"vout":0,"value":600,"height":1,"is_coinbase":true,"spendable":true,
+        "address":a0["address"],"is_change":false,"index":0,"raw_tx_hex":tx1.to_bitcoin_hex()});
+    assert!(dispatch(&json!({"op":"build","network":"regtest","account":a,"utxos":[dust_utxo],"recipient":addr(&a,false,1)["address"],"rate":10,"rbf":true,"memo":"","sweep":true})).is_err());
+}
+
+#[test]
 fn sortedmulti_requires_two_distinct_cosigners(){
     let a=account("segwit","regtest","a");let b=account("segwit","regtest","b");
     for template in ["wsh(sortedmulti(2,@0/**,@1/**))","sh(wsh(sortedmulti(2,@0/**,@1/**)))"] {
@@ -108,4 +149,3 @@ fn ledger_requests_drive_upstream_transport_and_paranoid_verification(){
     let signed=exchange(json!({"command":"sign","account":a,"psbt":r["psbt_v0_base64"]}));
     assert!(chain.add_to_mempool(Transaction::from_bitcoin_hex(finalize(&signed)["hex"].as_str().unwrap()).unwrap()).is_ok());
 }
-
