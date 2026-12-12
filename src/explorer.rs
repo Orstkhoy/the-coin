@@ -30,6 +30,17 @@ const EXPLORER_HTML: &str = include_str!("explorer.html");
 const MAX_HTTP_REQ_PER_MIN: u32 = 180;
 const MAX_CONCURRENT_HTTP: usize = 64;
 const MAX_EXPLORER_BODY_BYTES: usize = 524_288;
+const EXPLORER_READ_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Extract the rightmost non-empty IP from an `X-Forwarded-For` header (appended by the trusted proxy)
+/// rather than the client-spoofable leftmost value.
+fn extract_forwarded_ip(header_val: &str) -> Option<String> {
+    header_val
+        .rsplit(',')
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(String::from)
+}
 
 struct HttpConnGuard(Arc<AtomicUsize>);
 impl Drop for HttpConnGuard {
@@ -104,11 +115,17 @@ fn handle_request(
     storage: &Storage,
     rate_map: &Mutex<HashMap<String, (Instant, u32)>>,
 ) {
+    let deadline = Instant::now() + EXPLORER_READ_DEADLINE;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => return,
             Ok(n) => {
@@ -126,26 +143,47 @@ fn handle_request(
     let mut lines = head_str.lines();
     let mut parts = lines.next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
+    let is_head = method == "HEAD";
     let raw_path = parts.next().unwrap_or("/");
     let path = raw_path.split('?').next().unwrap_or("/").to_string();
 
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     let mut forwarded_ip: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                if content_length.is_some() {
+                    send_json_opts(
+                        stream,
+                        "400 Bad Request",
+                        &json!({ "error": "Duplicate Content-Length header" }),
+                        is_head,
+                    );
+                    return;
+                }
+                let Ok(parsed) = v.trim().parse::<usize>() else {
+                    send_json_opts(
+                        stream,
+                        "400 Bad Request",
+                        &json!({ "error": "Invalid Content-Length header" }),
+                        is_head,
+                    );
+                    return;
+                };
+                content_length = Some(parsed);
             } else if k.trim().eq_ignore_ascii_case("x-forwarded-for") {
-                forwarded_ip = v.split(',').next().map(|s| s.trim().to_string());
+                forwarded_ip = extract_forwarded_ip(v);
             }
         }
     }
 
+    let content_length = content_length.unwrap_or(0);
     if content_length > MAX_EXPLORER_BODY_BYTES {
-        send_json(
+        send_json_opts(
             stream,
             "413 Payload Too Large",
             &json!({ "error": "Request body exceeds 512 KiB limit" }),
+            is_head,
         );
         return;
     }
@@ -161,16 +199,27 @@ fn handle_request(
         allow_ip(&mut guard, &client_ip)
     };
     if !allowed {
-        send_json(
+        send_json_opts(
             stream,
             "429 Too Many Requests",
             &json!({ "error": "Rate limit exceeded — slow down requests" }),
+            is_head,
         );
         return;
     }
 
     if method == "POST" && (path == "/api/tx" || path == "/transactions/send") {
         while raw.len() - header_end < content_length {
+            let now = Instant::now();
+            if now >= deadline {
+                send_json(
+                    stream,
+                    "408 Request Timeout",
+                    &json!({ "error": "Request read deadline exceeded" }),
+                );
+                return;
+            }
+            let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
             match stream.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => raw.extend_from_slice(&chunk[..n]),
@@ -237,6 +286,13 @@ fn handle_request(
         );
         return;
     }
+
+    let send_json = |s: &mut TcpStream, status: &str, value: &Value| {
+        send_json_opts(s, status, value, is_head);
+    };
+    let send_http = |s: &mut TcpStream, status: &str, content_type: &str, body: &str| {
+        send_http_opts(s, status, content_type, body, is_head);
+    };
 
     match path.as_str() {
         "/" | "/index.html" => {
@@ -589,11 +645,10 @@ fn tx_summary_json(tx: &Transaction, network: Network) -> Value {
         .filter_map(|o| {
             if o.script_pubkey.is_op_return() {
                 if let Some(Opcode::PushBytes(bytes)) = o.script_pubkey.ops.get(1) {
-                    if bytes.starts_with(&[0xaa, 0x21, 0xa9, 0xed]) {
-                        return Some(format!(
-                            "BIP141 Witness Commitment ({}...)",
-                            &hex::encode(&bytes[4..])[..16]
-                        ));
+                    if tx.is_coinbase() && bytes.starts_with(&[0xaa, 0x21, 0xa9, 0xed]) {
+                        let h = hex::encode(&bytes[4..]);
+                        let prefix = &h[..h.len().min(16)];
+                        return Some(format!("BIP141 Witness Commitment ({prefix}...)"));
                     }
                     return Some(String::from_utf8_lossy(bytes).into_owned());
                 }
@@ -868,15 +923,27 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn send_json(stream: &mut TcpStream, status: &str, value: &Value) {
-    send_http(
+    send_json_opts(stream, status, value, false);
+}
+
+fn send_json_opts(stream: &mut TcpStream, status: &str, value: &Value, head_only: bool) {
+    send_http_opts(
         stream,
         status,
         "application/json; charset=utf-8",
         &value.to_string(),
+        head_only,
     );
 }
 
-fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+fn send_http_opts(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+    head_only: bool,
+) {
+    let payload = if head_only { "" } else { body };
     let resp = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
@@ -887,7 +954,7 @@ fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &st
          Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n\
          Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\r\n{body}",
+         Connection: close\r\n\r\n{payload}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -919,6 +986,121 @@ mod header_endpoint_tests {
         let end: Value = page(1, 512).unwrap().into_json().unwrap();
         assert_eq!(end,json!({"from":1,"headers":[]}));
         assert!(matches!(page(0, 513), Err(ureq::Error::Status(400, _))));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn short_witness_commitment_op_return_does_not_panic() {
+        use crate::transaction::{TxInput, TxOutput};
+        // Non-coinbase tx with 4-byte aa21a9ed OP_RETURN
+        let non_cb = Transaction {
+            version: 2,
+            inputs: vec![TxInput {
+                prev_txid: [1u8; 32],
+                prev_vout: 0,
+                script_sig: Script::new(vec![]),
+                sequence: 0xffff_ffff,
+                witness: vec![],
+            }],
+            outputs: vec![TxOutput {
+                value: 0,
+                script_pubkey: Script::new(vec![
+                    Opcode::OpReturn,
+                    Opcode::PushBytes(vec![0xaa, 0x21, 0xa9, 0xed]),
+                ]),
+            }],
+            lock_time: 0,
+        };
+        let summary = tx_summary_json(&non_cb, Network::Regtest);
+        assert_eq!(summary["is_coinbase"], false);
+
+        // Coinbase tx with short 6-byte aa21a9ed OP_RETURN
+        let short_cb = Transaction {
+            version: 2,
+            inputs: vec![TxInput {
+                prev_txid: [0u8; 32],
+                prev_vout: 0xffff_ffff,
+                script_sig: Script::new(vec![Opcode::PushBytes(vec![1, 2, 3, 4])]),
+                sequence: 0xffff_ffff,
+                witness: vec![],
+            }],
+            outputs: vec![TxOutput {
+                value: 0,
+                script_pubkey: Script::new(vec![
+                    Opcode::OpReturn,
+                    Opcode::PushBytes(vec![0xaa, 0x21, 0xa9, 0xed, 0xde, 0xad]),
+                ]),
+            }],
+            lock_time: 0,
+        };
+        let cb_summary = tx_summary_json(&short_cb, Network::Regtest);
+        assert_eq!(
+            cb_summary["memos"][0],
+            json!("BIP141 Witness Commitment (dead...)")
+        );
+    }
+
+    #[test]
+    fn x_forwarded_for_uses_rightmost_ip() {
+        assert_eq!(
+            extract_forwarded_ip("1.2.3.4, 5.6.7.8, 9.10.11.12").as_deref(),
+            Some("9.10.11.12")
+        );
+        assert_eq!(
+            extract_forwarded_ip("203.0.113.5, ").as_deref(),
+            Some("203.0.113.5")
+        );
+        assert_eq!(extract_forwarded_ip("   "), None);
+    }
+
+    #[test]
+    fn head_request_omits_body_and_duplicate_content_length_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "coin-explorer-sec-{}-{}",
+            std::process::id(),
+            addr.port()
+        ));
+        let storage = Storage::new(dir);
+        let chain = Blockchain::init_canonical_genesis(Network::Regtest);
+        storage.save_chain(&chain).unwrap();
+        let server = thread::spawn(move || {
+            let limits = Mutex::new(HashMap::new());
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                handle_request(&mut stream, &storage, &limits);
+            }
+        });
+
+        // 1. HEAD /api/status -> 200 OK, positive Content-Length, empty body
+        let mut c1 = TcpStream::connect(addr).unwrap();
+        c1.write_all(b"HEAD /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut resp1 = String::new();
+        c1.read_to_string(&mut resp1).unwrap();
+        let (headers1, body1) = resp1.split_once("\r\n\r\n").unwrap();
+        assert!(headers1.starts_with("HTTP/1.1 200 OK"));
+        let cl: usize = headers1
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(cl > 0);
+        assert!(body1.is_empty());
+
+        // 2. Duplicate Content-Length -> 400 Bad Request
+        let mut c2 = TcpStream::connect(addr).unwrap();
+        c2.write_all(
+            b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp2 = String::new();
+        c2.read_to_string(&mut resp2).unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 400 Bad Request"));
+
         server.join().unwrap();
     }
 }

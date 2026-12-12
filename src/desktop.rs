@@ -9,7 +9,10 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_DESKTOP_BODY_BYTES: usize = 1_048_576;
+const DESKTOP_READ_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Parsed local HTTP/1.1 request from a desktop app UI.
 #[derive(Debug, Clone)]
@@ -60,13 +63,31 @@ pub fn query_token_matches(query: Option<&str>, expected_token: &str) -> bool {
     })
 }
 
+fn send_error_response(stream: &mut TcpStream, status: &str, msg: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{msg}",
+        msg.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
 /// Read and parse a bounded HTTP/1.1 request (max 64 KiB headers, max 1 MiB body).
 pub fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    let deadline = Instant::now() + DESKTOP_READ_DEADLINE;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => return None,
             Ok(n) => {
@@ -92,14 +113,30 @@ pub fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     };
 
     let mut headers = Vec::new();
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
     let mut expect_continue = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             let vt = v.trim().to_string();
             if kl == "content-length" {
-                content_length = vt.parse().unwrap_or(0).min(1_048_576);
+                if content_length.is_some() {
+                    send_error_response(
+                        stream,
+                        "400 Bad Request",
+                        r#"{"error":"Duplicate Content-Length header"}"#,
+                    );
+                    return None;
+                }
+                let Ok(parsed) = vt.parse::<usize>() else {
+                    send_error_response(
+                        stream,
+                        "400 Bad Request",
+                        r#"{"error":"Invalid Content-Length header"}"#,
+                    );
+                    return None;
+                };
+                content_length = Some(parsed);
             } else if kl == "expect" && vt.to_ascii_lowercase().contains("100-continue") {
                 expect_continue = true;
             }
@@ -107,11 +144,26 @@ pub fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
         }
     }
 
+    let content_length = content_length.unwrap_or(0);
+    if content_length > MAX_DESKTOP_BODY_BYTES {
+        send_error_response(
+            stream,
+            "413 Payload Too Large",
+            r#"{"error":"Request payload exceeds 1 MiB limit"}"#,
+        );
+        return None;
+    }
+
     if expect_continue && raw.len() - header_end < content_length {
         let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let _ = stream.flush();
     }
     while raw.len() - header_end < content_length {
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => raw.extend_from_slice(&chunk[..n]),
@@ -206,4 +258,32 @@ pub fn open_folder_in_file_manager(dir: &str) {
     let _ = Command::new("open").arg(dir).spawn();
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = Command::new("xdg-open").arg(dir).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn oversized_content_length_returns_413() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_http_request(&mut stream).is_none());
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /api/test HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_DESKTOP_BODY_BYTES + 1
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"));
+        server.join().unwrap();
+    }
 }

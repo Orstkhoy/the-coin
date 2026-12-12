@@ -1,5 +1,7 @@
 package com.thecoin.wallet.data
 
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import com.thecoin.wallet.crypto.Bip39
 import com.thecoin.wallet.crypto.CoinAddress
 import com.thecoin.wallet.crypto.CryptoUtils
@@ -10,7 +12,14 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.KeyStore
 import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
@@ -41,6 +50,8 @@ data class VaultData(
 @Serializable
 private data class EncryptedEnvelope(
     val encrypted: Boolean,
+    val keystoreEncrypted: Boolean = false,
+    val kdfIterations: Int? = null,
     val saltHex: String? = null,
     val ivHex: String? = null,
     val ciphertextHex: String? = null,
@@ -48,10 +59,18 @@ private data class EncryptedEnvelope(
 )
 
 /**
- * Local non-custodial wallet vault supporting optional AES-256-GCM + PBKDF2-HMAC-SHA256
- * (100,000 rounds) passphrase encryption. Private keys never leave the device.
+ * Local non-custodial wallet vault encrypted at rest with Android Keystore AES-256-GCM
+ * by default on Android, and supporting optional AES-256-GCM + PBKDF2-HMAC-SHA256
+ * (600,000 rounds; 100,000 for legacy envelopes) passphrase encryption. Private keys never leave the device.
  */
 class WalletVault(private val vaultFile: File) {
+    companion object {
+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val KEYSTORE_ALIAS = "the_coin_wallet_vault_aes256_gcm"
+        private const val CURRENT_PBKDF2_ITERATIONS = 600_000
+        private const val LEGACY_PBKDF2_ITERATIONS = 100_000
+    }
+
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
     private var cachedPassphrase: String? = null
     private var cachedData: VaultData? = null
@@ -75,28 +94,50 @@ class WalletVault(private val vaultFile: File) {
             return empty
         }
         val env = json.decodeFromString<EncryptedEnvelope>(vaultFile.readText())
-        val data = if (!env.encrypted) {
-            env.plain ?: VaultData()
-        } else {
-            val pass = cachedPassphrase ?: error("Vault is locked — enter your passphrase to unlock")
-            decrypt(env, pass)
+        val data = when {
+            env.encrypted -> {
+                val pass = cachedPassphrase ?: error("Vault is locked — enter your passphrase to unlock")
+                decrypt(env, pass)
+            }
+            env.keystoreEncrypted -> decryptWithKeystore(env)
+            else -> env.plain ?: VaultData()
         }
         cachedData = data
         return data
     }
 
     fun save(data: VaultData) {
-        vaultFile.parentFile?.mkdirs()
+        val parent = vaultFile.parentFile ?: File(".")
+        parent.mkdirs()
         val env = if (cachedPassphrase != null) {
             encrypt(data, cachedPassphrase!!)
         } else {
-            EncryptedEnvelope(encrypted = false, plain = data)
+            val ksKey = getOrCreateKeystoreKey()
+            if (ksKey != null) {
+                encryptWithKeystore(data, ksKey)
+            } else {
+                EncryptedEnvelope(encrypted = false, plain = data)
+            }
         }
-        val tmp = File(vaultFile.parentFile, "${vaultFile.name}.tmp")
-        tmp.writeText(json.encodeToString(env))
-        if (!tmp.renameTo(vaultFile)) {
-            vaultFile.writeText(tmp.readText())
-            tmp.delete()
+        val tmp = File(parent, "${vaultFile.name}.tmp")
+        FileOutputStream(tmp).use { fos ->
+            fos.write(json.encodeToString(env).toByteArray(Charsets.UTF_8))
+            fos.flush()
+            fos.fd.sync()
+        }
+        try {
+            Files.move(
+                tmp.toPath(),
+                vaultFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(
+                tmp.toPath(),
+                vaultFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
         }
         cachedData = data
     }
@@ -253,20 +294,71 @@ class WalletVault(private val vaultFile: File) {
         return next to w
     }
 
-    private fun deriveAesKey(passphrase: String, salt: ByteArray): SecretKeySpec {
-        val spec = PBEKeySpec(passphrase.toCharArray(), salt, 100_000, 256)
-        val sk = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
-        return SecretKeySpec(sk, "AES")
+    private fun getOrCreateKeystoreKey(): SecretKey? = runCatching {
+        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER)
+        ks.load(null)
+        val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+        if (existing != null) return@runCatching existing
+
+        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+        val spec = KeyGenParameterSpec.Builder(
+            KEYSTORE_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        keyGenerator.init(spec)
+        keyGenerator.generateKey()
+    }.getOrNull()
+
+    private fun encryptWithKeystore(data: VaultData, key: SecretKey): EncryptedEnvelope {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val ct = cipher.doFinal(json.encodeToString(data).toByteArray(Charsets.UTF_8))
+        return EncryptedEnvelope(
+            encrypted = false,
+            keystoreEncrypted = true,
+            ivHex = cipher.iv.toHex(),
+            ciphertextHex = ct.toHex(),
+        )
+    }
+
+    private fun decryptWithKeystore(env: EncryptedEnvelope): VaultData {
+        val key = getOrCreateKeystoreKey()
+            ?: error("Android Keystore key unavailable to decrypt vault")
+        val iv = requireNotNull(env.ivHex).hexToBytes()
+        val ct = requireNotNull(env.ciphertextHex).hexToBytes()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+        val plain = cipher.doFinal(ct).toString(Charsets.UTF_8)
+        return json.decodeFromString(plain)
+    }
+
+    private fun deriveAesKey(passphrase: String, salt: ByteArray, iterations: Int): SecretKeySpec {
+        val spec = PBEKeySpec(passphrase.toCharArray(), salt, iterations, 256)
+        return try {
+            val sk = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+            SecretKeySpec(sk, "AES")
+        } finally {
+            spec.clearPassword()
+        }
     }
 
     private fun encrypt(data: VaultData, passphrase: String): EncryptedEnvelope {
         val salt = CryptoUtils.randomBytes(16)
         val iv = CryptoUtils.randomBytes(12)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, deriveAesKey(passphrase, salt), GCMParameterSpec(128, iv))
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            deriveAesKey(passphrase, salt, CURRENT_PBKDF2_ITERATIONS),
+            GCMParameterSpec(128, iv),
+        )
         val ct = cipher.doFinal(json.encodeToString(data).toByteArray(Charsets.UTF_8))
         return EncryptedEnvelope(
             encrypted = true,
+            kdfIterations = CURRENT_PBKDF2_ITERATIONS,
             saltHex = salt.toHex(),
             ivHex = iv.toHex(),
             ciphertextHex = ct.toHex(),
@@ -277,8 +369,9 @@ class WalletVault(private val vaultFile: File) {
         val salt = requireNotNull(env.saltHex).hexToBytes()
         val iv = requireNotNull(env.ivHex).hexToBytes()
         val ct = requireNotNull(env.ciphertextHex).hexToBytes()
+        val iterations = env.kdfIterations ?: LEGACY_PBKDF2_ITERATIONS
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, deriveAesKey(passphrase, salt), GCMParameterSpec(128, iv))
+        cipher.init(Cipher.DECRYPT_MODE, deriveAesKey(passphrase, salt, iterations), GCMParameterSpec(128, iv))
         val plain = cipher.doFinal(ct).toString(Charsets.UTF_8)
         return json.decodeFromString(plain)
     }

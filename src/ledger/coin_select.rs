@@ -48,11 +48,24 @@ impl ScriptFormat {
     }
 }
 
+/// Exact serialized output virtual bytes for a given `scriptPubKey` length (`8 + varint(len) + len`).
+pub fn output_vbytes_for_script_len(script_len: usize) -> u64 {
+    let varint_len: u64 = match script_len {
+        0..=0xFC => 1,
+        0xFD..=0xFFFF => 3,
+        0x10000..=0xFFFF_FFFF => 5,
+        _ => 9,
+    };
+    8u64.saturating_add(varint_len)
+        .saturating_add(script_len as u64)
+}
+
 /// Estimate transaction virtual bytes (`vbytes`) for `n_inputs` and `n_outputs`.
 pub fn estimate_tx_vbytes(n_inputs: usize, n_outputs: usize, format: ScriptFormat) -> u64 {
-    format.fixed_overhead_vbytes()
-        + (n_inputs as u64) * format.input_vbytes()
-        + (n_outputs as u64) * format.output_vbytes()
+    format
+        .fixed_overhead_vbytes()
+        .saturating_add((n_inputs as u64).saturating_mul(format.input_vbytes()))
+        .saturating_add((n_outputs as u64).saturating_mul(format.output_vbytes()))
 }
 
 /// A spendable UTXO candidate passed into Ledger's picking strategies.
@@ -99,13 +112,38 @@ pub fn select_coins(
     change_format: ScriptFormat,
     strategy: PickingStrategy,
 ) -> Result<CoinSelectionResult, String> {
+    let non_change_outputs_vbytes = (nb_outputs_without_change as u64)
+        .checked_mul(change_format.output_vbytes())
+        .ok_or_else(|| "output vbytes calculation overflow".to_string())?;
+    select_coins_with_outputs_vbytes(
+        candidates,
+        target_amount,
+        fee_rate_sat_per_vb,
+        non_change_outputs_vbytes,
+        input_format,
+        change_format,
+        strategy,
+    )
+}
+
+/// Select UTXOs accounting for exact pre-computed non-change output vbytes
+/// (e.g. recipient output script weight + actual `OP_RETURN` memo output weight).
+pub fn select_coins_with_outputs_vbytes(
+    candidates: &[CoinCandidate],
+    target_amount: u64,
+    fee_rate_sat_per_vb: u64,
+    non_change_outputs_vbytes: u64,
+    input_format: ScriptFormat,
+    change_format: ScriptFormat,
+    strategy: PickingStrategy,
+) -> Result<CoinSelectionResult, String> {
     let fee_rate = fee_rate_sat_per_vb.max(1);
     match strategy {
         PickingStrategy::CoinSelectBnb => select_coins_bnb(
             candidates,
             target_amount,
             fee_rate,
-            nb_outputs_without_change,
+            non_change_outputs_vbytes,
             input_format,
             change_format,
         ),
@@ -113,7 +151,7 @@ pub fn select_coins(
             candidates,
             target_amount,
             fee_rate,
-            nb_outputs_without_change,
+            non_change_outputs_vbytes,
             input_format,
             change_format,
             true,
@@ -122,7 +160,7 @@ pub fn select_coins(
             candidates,
             target_amount,
             fee_rate,
-            nb_outputs_without_change,
+            non_change_outputs_vbytes,
             input_format,
             change_format,
             false,
@@ -135,7 +173,7 @@ fn select_coins_bnb(
     candidates: &[CoinCandidate],
     amount: u64,
     fee_per_vb: u64,
-    nb_outputs_without_change: usize,
+    non_change_outputs_vbytes: u64,
     input_format: ScriptFormat,
     change_format: ScriptFormat,
 ) -> Result<CoinSelectionResult, String> {
@@ -149,7 +187,23 @@ fn select_coins_bnb(
     let change_size = one_output_size;
     let signed_change_size = signed_utxo_size;
     let effective_fees = fee_per_vb as i128;
-    let cost_of_change = effective_fees * (signed_change_size + change_size) as i128;
+    let change_vbytes = signed_change_size
+        .checked_add(change_size)
+        .ok_or_else(|| "fee calculation overflow".to_string())?;
+    let cost_of_change = effective_fees
+        .checked_mul(change_vbytes as i128)
+        .ok_or_else(|| "fee calculation overflow".to_string())?;
+
+    let base_vbytes = fixed_size
+        .checked_add(non_change_outputs_vbytes)
+        .ok_or_else(|| "fee calculation overflow".to_string())?;
+    // Ensure base fee does not overflow u64 either.
+    let _ = base_vbytes
+        .checked_mul(fee_per_vb)
+        .ok_or_else(|| "fee calculation overflow".to_string())?;
+    let _ = signed_utxo_size
+        .checked_mul(fee_per_vb)
+        .ok_or_else(|| "fee calculation overflow".to_string())?;
 
     #[derive(Clone, Copy)]
     struct EffectiveUtxo {
@@ -162,7 +216,9 @@ fn select_coins_bnb(
     let mut current_available_value: i128 = 0;
     let mut effective_utxos = Vec::new();
     for (i, c) in candidates.iter().enumerate() {
-        let out_effective_fees = effective_fees * signed_utxo_size as i128;
+        let out_effective_fees = effective_fees
+            .checked_mul(signed_utxo_size as i128)
+            .ok_or_else(|| "fee calculation overflow".to_string())?;
         let out_effective_value = c.value as i128 - out_effective_fees;
         if out_effective_value > 0 {
             let out_long_term_fees = LONG_TERM_FEES * signed_utxo_size as i128;
@@ -172,20 +228,25 @@ fn select_coins_bnb(
                 long_term_fees: out_long_term_fees,
                 effective_value: out_effective_value,
             });
-            current_available_value += out_effective_value;
+            current_available_value = current_available_value
+                .checked_add(out_effective_value)
+                .ok_or_else(|| "value calculation overflow".to_string())?;
         }
     }
 
-    let not_input_fees =
-        effective_fees * (fixed_size + one_output_size * nb_outputs_without_change as u64) as i128;
-    let actual_target = not_input_fees + amount as i128;
+    let not_input_fees = effective_fees
+        .checked_mul(base_vbytes as i128)
+        .ok_or_else(|| "fee calculation overflow".to_string())?;
+    let actual_target = not_input_fees
+        .checked_add(amount as i128)
+        .ok_or_else(|| "target calculation overflow".to_string())?;
 
     if current_available_value < actual_target {
         return select_coins_ordered(
             candidates,
             amount,
             fee_per_vb,
-            nb_outputs_without_change,
+            non_change_outputs_vbytes,
             input_format,
             change_format,
             false,
@@ -207,18 +268,18 @@ fn select_coins_bnb(
             && effective_utxos[0].effective_fees - effective_utxos[0].long_term_fees > 0;
 
         if current_value + current_available_value < actual_target
-            || current_value > actual_target + cost_of_change
+            || current_value > actual_target.saturating_add(cost_of_change)
             || waste_gt_best
         {
             backtrack = true;
         } else if current_value >= actual_target {
-            current_waste += current_value - actual_target;
+            current_waste = current_waste.saturating_add(current_value - actual_target);
             if current_waste <= best_waste {
                 best_selection = current_selection.clone();
                 best_selection.resize(effective_utxos.len(), false);
                 best_waste = current_waste;
             }
-            current_waste -= current_value - actual_target;
+            current_waste = current_waste.saturating_sub(current_value - actual_target);
             backtrack = true;
         }
 
@@ -264,11 +325,18 @@ fn select_coins_bnb(
         for (i, take) in best_selection.iter().enumerate() {
             if *take {
                 let c = candidates[effective_utxos[i].index].clone();
-                total = total.saturating_add(c.value);
+                total = total
+                    .checked_add(c.value)
+                    .ok_or_else(|| "input total overflow".to_string())?;
                 selected.push(c);
             }
         }
-        let vbytes = estimate_tx_vbytes(selected.len(), nb_outputs_without_change, input_format);
+        let inputs_vbytes = (selected.len() as u64)
+            .checked_mul(signed_utxo_size)
+            .ok_or_else(|| "vbytes calculation overflow".to_string())?;
+        let vbytes = base_vbytes
+            .checked_add(inputs_vbytes)
+            .ok_or_else(|| "vbytes calculation overflow".to_string())?;
         let fee = total.saturating_sub(amount);
         return Ok(CoinSelectionResult {
             selected,
@@ -285,7 +353,7 @@ fn select_coins_bnb(
         candidates,
         amount,
         fee_per_vb,
-        nb_outputs_without_change,
+        non_change_outputs_vbytes,
         input_format,
         change_format,
         false,
@@ -298,7 +366,7 @@ fn select_coins_ordered(
     candidates: &[CoinCandidate],
     amount: u64,
     fee_per_vb: u64,
-    nb_outputs_without_change: usize,
+    non_change_outputs_vbytes: u64,
     input_format: ScriptFormat,
     change_format: ScriptFormat,
     by_height: bool,
@@ -314,31 +382,55 @@ fn select_coins_ordered(
     let per_in = input_format.input_vbytes();
     let per_out = change_format.output_vbytes();
 
-    let mut vbytes = fixed + per_out * nb_outputs_without_change as u64;
-    let mut fee = vbytes * fee_per_vb;
+    let mut vbytes = fixed
+        .checked_add(non_change_outputs_vbytes)
+        .ok_or_else(|| "vbytes calculation overflow".to_string())?;
+    let mut fee = vbytes
+        .checked_mul(fee_per_vb)
+        .ok_or_else(|| "fee calculation overflow".to_string())?;
+    let per_in_fee = per_in
+        .checked_mul(fee_per_vb)
+        .ok_or_else(|| "fee calculation overflow".to_string())?;
+    let per_out_fee = per_out
+        .checked_mul(fee_per_vb)
+        .ok_or_else(|| "fee calculation overflow".to_string())?;
+
     let mut total: u64 = 0;
     let mut selected = Vec::new();
 
     for c in ordered {
-        if total >= amount.saturating_add(fee) {
+        let required = amount
+            .checked_add(fee)
+            .ok_or_else(|| "required amount overflow".to_string())?;
+        if total >= required {
             break;
         }
-        total = total.saturating_add(c.value);
+        total = total
+            .checked_add(c.value)
+            .ok_or_else(|| "input total overflow".to_string())?;
         selected.push(c);
-        vbytes += per_in;
-        fee += per_in * fee_per_vb;
+        vbytes = vbytes
+            .checked_add(per_in)
+            .ok_or_else(|| "vbytes calculation overflow".to_string())?;
+        fee = fee
+            .checked_add(per_in_fee)
+            .ok_or_else(|| "fee calculation overflow".to_string())?;
     }
 
-    if total < amount.saturating_add(fee) {
+    let required = amount
+        .checked_add(fee)
+        .ok_or_else(|| "required amount overflow".to_string())?;
+    if total < required {
         return Err(format!(
             "insufficient funds: available={}, required={}",
-            total,
-            amount.saturating_add(fee)
+            total, required
         ));
     }
 
-    let dust_or_change_cost = per_out * fee_per_vb + 546;
-    let leftover = total.saturating_sub(amount.saturating_add(fee));
+    let dust_or_change_cost = per_out_fee
+        .checked_add(546)
+        .ok_or_else(|| "fee calculation overflow".to_string())?;
+    let leftover = total.saturating_sub(required);
     if leftover < dust_or_change_cost {
         // Absorb small leftover into fee (no change output)
         let final_fee = total.saturating_sub(amount);
@@ -351,9 +443,16 @@ fn select_coins_ordered(
             estimated_vbytes: vbytes,
         })
     } else {
-        vbytes += per_out;
-        fee += per_out * fee_per_vb;
-        let change_amount = total.saturating_sub(amount.saturating_add(fee));
+        vbytes = vbytes
+            .checked_add(per_out)
+            .ok_or_else(|| "vbytes calculation overflow".to_string())?;
+        fee = fee
+            .checked_add(per_out_fee)
+            .ok_or_else(|| "fee calculation overflow".to_string())?;
+        let final_required = amount
+            .checked_add(fee)
+            .ok_or_else(|| "required amount overflow".to_string())?;
+        let change_amount = total.saturating_sub(final_required);
         Ok(CoinSelectionResult {
             selected,
             total_input_value: total,
@@ -362,5 +461,70 @@ fn select_coins_ordered(
             change_amount,
             estimated_vbytes: vbytes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fee_rate_overflow_returns_error_instead_of_panicking() {
+        let candidates = vec![CoinCandidate {
+            txid: [1u8; 32],
+            vout: 0,
+            value: 100_000_000,
+            height: 1,
+            script_format: ScriptFormat::NativeSegwit,
+        }];
+        for strat in [
+            PickingStrategy::CoinSelectBnb,
+            PickingStrategy::DeepFirst,
+            PickingStrategy::Merge,
+        ] {
+            let res = select_coins(
+                &candidates,
+                10_000,
+                u64::MAX,
+                1,
+                ScriptFormat::NativeSegwit,
+                ScriptFormat::NativeSegwit,
+                strat,
+            );
+            assert!(res.is_err(), "expected overflow error for {strat:?}");
+        }
+    }
+
+    #[test]
+    fn outputs_vbytes_accounts_for_larger_memo_and_recipient_script() {
+        let candidates = vec![CoinCandidate {
+            txid: [2u8; 32],
+            vout: 0,
+            value: 100_000,
+            height: 1,
+            script_format: ScriptFormat::NativeSegwit,
+        }];
+        let small = select_coins_with_outputs_vbytes(
+            &candidates,
+            50_000,
+            10,
+            31, // P2WPKH only
+            ScriptFormat::NativeSegwit,
+            ScriptFormat::NativeSegwit,
+            PickingStrategy::Merge,
+        )
+        .unwrap();
+        let with_memo = select_coins_with_outputs_vbytes(
+            &candidates,
+            50_000,
+            10,
+            43 + 92, // P2TR recipient (43 vB) + 80-byte OP_RETURN (92 vB)
+            ScriptFormat::NativeSegwit,
+            ScriptFormat::NativeSegwit,
+            PickingStrategy::Merge,
+        )
+        .unwrap();
+        assert_eq!(with_memo.estimated_vbytes - small.estimated_vbytes, (43 + 92) - 31);
+        assert_eq!(with_memo.fee - small.fee, ((43 + 92) - 31) * 10);
     }
 }

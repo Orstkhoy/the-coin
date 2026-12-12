@@ -1,5 +1,6 @@
 package com.thecoin.wallet.crypto
 
+import java.text.Normalizer
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
@@ -59,7 +60,12 @@ object Bip39 {
     }
 
     fun normalize(mnemonic: String): String =
-        mnemonic.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+        Normalizer.normalize(mnemonic, Normalizer.Form.NFKD)
+            .trim()
+            .lowercase()
+            .split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
 
     /** Validate word count, dictionary membership, and SHA-256 checksum bits. */
     fun validate(mnemonic: String): Result<String> = runCatching {
@@ -99,10 +105,15 @@ object Bip39 {
 
     /** Derive the standard 64-byte BIP-39 master seed using PBKDF2-HMAC-SHA512 (2048 iterations). */
     fun mnemonicToSeed(mnemonic: String, passphrase: String = ""): ByteArray {
-        val normalized = normalize(mnemonic)
-        val salt = ("mnemonic$passphrase").toByteArray(Charsets.UTF_8)
-        val spec = PBEKeySpec(normalized.toCharArray(), salt, 2048, 512)
-        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512")
-        return factory.generateSecret(spec).encoded
+        val normalizedMnemonic = Normalizer.normalize(normalize(mnemonic), Normalizer.Form.NFKD)
+        val normalizedPassphrase = Normalizer.normalize(passphrase, Normalizer.Form.NFKD)
+        val salt = ("mnemonic$normalizedPassphrase").toByteArray(Charsets.UTF_8)
+        val spec = PBEKeySpec(normalizedMnemonic.toCharArray(), salt, 2048, 512)
+        return try {
+            val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512")
+            factory.generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
     }
 }

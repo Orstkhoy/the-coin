@@ -969,7 +969,7 @@
                 <div style="font-size:11px;color:var(--text-tertiary);">Spendable: ${esc(a.balance?.spendable_formatted || '0.00000000 COIN')}</div>
               </div>
             </div>
-            ${a.receive_address ? `<div class="addr-box"><span>${esc(a.receive_address)}</span><button class="btn btn-sm" onclick="copyText('${esc(a.receive_address)}')">Copy</button></div>` : ''}
+            ${a.receive_address ? `<div class="addr-box"><span>${esc(a.receive_address)}</span><button class="btn btn-sm" data-copy="${esc(a.receive_address)}">Copy</button></div>` : ''}
             <div style="font-size:11.5px;color:var(--text-tertiary);" class="mono">Policy: ${esc(a.policy_template || a.descriptor || '—')}</div>
           </div>
         `).join('');
@@ -992,7 +992,7 @@
                 <div style="font-size:11px;color:var(--text-tertiary);">Spendable: ${esc(w.spendable_formatted || '0.00000000 COIN')}</div>
               </div>
             </div>
-            <div class="addr-box"><span>${esc(w.address)}</span><button class="btn btn-sm" onclick="copyText('${esc(w.address)}')">Copy</button></div>
+            <div class="addr-box"><span>${esc(w.address)}</span><button class="btn btn-sm" data-copy="${esc(w.address)}">Copy</button></div>
           </div>
         `).join('');
       }
@@ -1226,6 +1226,11 @@
     async function openDataDir() {
       try { await api('/api/open-data-dir', 'POST', {}); } catch (_) {}
     }
+
+    document.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-copy]');
+      if (btn) copyText(btn.getAttribute('data-copy'));
+    });
 
     window.addEventListener('pagehide', () => {
       if (TOKEN && navigator.sendBeacon) {

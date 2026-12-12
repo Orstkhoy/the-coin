@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
+use zeroize::Zeroizing;
 
 use crate::constants::Network;
 use crate::crypto::{
@@ -13,7 +15,7 @@ use crate::crypto::{
 use crate::hd_wallet::{generate_mnemonic, mnemonic_to_seed, ExtendedPrivateKey, HdError};
 use crate::script::Script;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Wallet {
     pub label: Option<String>,
     pub address: String,
@@ -29,6 +31,21 @@ pub struct Wallet {
     pub xonly_pubkey_hex: String,
 }
 
+impl fmt::Debug for Wallet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Wallet")
+            .field("label", &self.label)
+            .field("address", &self.address)
+            .field("address_type", &self.address_type)
+            .field("network", &self.network)
+            .field("derivation_path", &self.derivation_path)
+            .field("private_key_hex", &"<redacted>")
+            .field("public_key_hex", &self.public_key_hex)
+            .field("xonly_pubkey_hex", &self.xonly_pubkey_hex)
+            .finish()
+    }
+}
+
 impl Wallet {
     /// Construct a wallet from a raw 32-byte private key, address type, and network.
     pub fn from_private_key(
@@ -38,6 +55,7 @@ impl Wallet {
         network: Network,
         derivation_path: Option<String>,
     ) -> Result<Self, CryptoError> {
+        let privkey = Zeroizing::new(privkey);
         let pubkey = public_key_from_private(&privkey)?;
         let pkh = hash160(&pubkey);
         let xonly = xonly_pubkey_from_private(&privkey)?;
@@ -54,7 +72,7 @@ impl Wallet {
             address_type,
             network,
             derivation_path,
-            private_key_hex: hex::encode(privkey),
+            private_key_hex: hex::encode(&*privkey),
             public_key_hex: hex::encode(pubkey),
             xonly_pubkey_hex: hex::encode(xonly),
         })
@@ -68,9 +86,14 @@ impl Wallet {
     }
 
     pub fn private_key_bytes(&self) -> Result<[u8; 32], CryptoError> {
-        let raw =
-            hex::decode(&self.private_key_hex).map_err(|_| CryptoError::InvalidPrivateKey)?;
-        raw.try_into().map_err(|_| CryptoError::InvalidPrivateKey)
+        let raw = Zeroizing::new(
+            hex::decode(&self.private_key_hex).map_err(|_| CryptoError::InvalidPrivateKey)?,
+        );
+        let arr: [u8; 32] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPrivateKey)?;
+        Ok(arr)
     }
 
     pub fn public_key_bytes(&self) -> Result<Vec<u8>, CryptoError> {
@@ -96,17 +119,17 @@ impl Wallet {
     }
 
     pub fn sign_ecdsa(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let privkey = self.private_key_bytes()?;
+        let privkey = Zeroizing::new(self.private_key_bytes()?);
         sign_ecdsa(&privkey, message)
     }
 
     pub fn sign_schnorr(&self, msg_hash: &Hash256) -> Result<Vec<u8>, CryptoError> {
-        let privkey = self.private_key_bytes()?;
+        let privkey = Zeroizing::new(self.private_key_bytes()?);
         sign_schnorr(&privkey, msg_hash)
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct WalletStore {
     /// Optional BIP39 master mnemonic phrase for HD key derivation.
     pub hd_mnemonic: Option<String>,
@@ -114,6 +137,19 @@ pub struct WalletStore {
     pub next_hd_index: u32,
     /// Map of Address -> Wallet.
     pub wallets: BTreeMap<String, Wallet>,
+}
+
+impl fmt::Debug for WalletStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalletStore")
+            .field(
+                "hd_mnemonic",
+                &self.hd_mnemonic.as_ref().map(|_| "<redacted>"),
+            )
+            .field("next_hd_index", &self.next_hd_index)
+            .field("wallets", &self.wallets)
+            .finish()
+    }
 }
 
 impl WalletStore {
@@ -126,7 +162,7 @@ impl WalletStore {
         let phrase = match mnemonic {
             Some(p) => {
                 // Validate phrase via mnemonic_to_seed.
-                let _ = mnemonic_to_seed(&p, "")?;
+                let _ = Zeroizing::new(mnemonic_to_seed(&p, "")?);
                 p
             }
             None => generate_mnemonic(word_count)?,
@@ -146,8 +182,8 @@ impl WalletStore {
             .hd_mnemonic
             .as_deref()
             .ok_or_else(|| HdError::Mnemonic("no HD mnemonic initialized — run `wallet init-hd` first".into()))?;
-        let seed = mnemonic_to_seed(phrase, "")?;
-        let master = ExtendedPrivateKey::from_seed(&seed)?;
+        let seed = Zeroizing::new(mnemonic_to_seed(phrase, "")?);
+        let master = ExtendedPrivateKey::from_seed(&*seed)?;
 
         let purpose = match address_type {
             AddressType::Legacy => 44,
@@ -199,8 +235,13 @@ impl WalletStore {
         address_type: AddressType,
         network: Network,
     ) -> Result<Wallet, CryptoError> {
-        let raw = hex::decode(privkey_hex.trim()).map_err(|_| CryptoError::InvalidPrivateKey)?;
-        let arr: [u8; 32] = raw.try_into().map_err(|_| CryptoError::InvalidPrivateKey)?;
+        let raw = Zeroizing::new(
+            hex::decode(privkey_hex.trim()).map_err(|_| CryptoError::InvalidPrivateKey)?,
+        );
+        let arr: [u8; 32] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPrivateKey)?;
         let wallet = Wallet::from_private_key(arr, label, address_type, network, Some("imported".into()))?;
         self.wallets.insert(wallet.address.clone(), wallet.clone());
         Ok(wallet)
@@ -218,5 +259,27 @@ impl WalletStore {
         self.wallets
             .values()
             .find(|w| w.label.as_deref() == Some(address_or_label))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wallet_and_store_debug_redact_secrets() {
+        let mut store = WalletStore::new();
+        let phrase = store.init_hd_seed(None, 12).unwrap();
+        let w = store
+            .derive_next_hd_wallet(Some("alice".into()), AddressType::Segwit, Network::Regtest)
+            .unwrap();
+        let w_dbg = format!("{w:?}");
+        assert!(w_dbg.contains("<redacted>"));
+        assert!(!w_dbg.contains(&w.private_key_hex));
+
+        let s_dbg = format!("{store:?}");
+        assert!(s_dbg.contains("<redacted>"));
+        assert!(!s_dbg.contains(&phrase));
+        assert!(!s_dbg.contains(&w.private_key_hex));
     }
 }

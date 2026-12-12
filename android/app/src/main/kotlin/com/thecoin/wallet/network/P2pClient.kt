@@ -31,9 +31,18 @@ class P2pClient(
     private val host: String = CoinParams.DEFAULT_SEED_HOST,
     private val port: Int = CoinParams.DEFAULT_SEED_PORT,
 ) {
+    companion object {
+        const val MAX_CONTROL_BYTES = 64 * 1024
+        const val MAX_BLOCK_BYTES = 4 * 1024 * 1024
+    }
+
     private val json = Json { ignoreUnknownKeys = true }
 
-    private fun exchange(requestJson: String, timeoutMs: Int = 10_000): JsonElement {
+    private fun exchange(
+        requestJson: String,
+        timeoutMs: Int = 10_000,
+        maxBytes: Int = MAX_CONTROL_BYTES,
+    ): JsonElement {
         Socket().use { socket ->
             socket.connect(InetSocketAddress(host, port), 5_000)
             socket.soTimeout = timeoutMs
@@ -54,7 +63,7 @@ class P2pClient(
             val respLenBytes = ByteArray(4)
             inp.readFully(respLenBytes)
             val respLen = ByteBuffer.wrap(respLenBytes).order(ByteOrder.LITTLE_ENDIAN).int
-            require(respLen in 1..(16 * 1024 * 1024)) { "Invalid P2P frame size: $respLen" }
+            require(respLen in 1..maxBytes) { "Invalid P2P frame size: $respLen (max $maxBytes)" }
             val respPayload = ByteArray(respLen)
             inp.readFully(respPayload)
             return json.parseToJsonElement(respPayload.toString(Charsets.UTF_8))
@@ -62,7 +71,7 @@ class P2pClient(
     }
 
     suspend fun fetchTip(): PeerTipInfo = withContext(Dispatchers.IO) {
-        val resp = exchange("\"GetTip\"").jsonObject
+        val resp = exchange("\"GetTip\"", maxBytes = MAX_CONTROL_BYTES).jsonObject
         val tipObj = resp["Tip"]?.jsonObject ?: error("Unexpected P2P response: $resp")
         PeerTipInfo(
             height = tipObj["height"]!!.jsonPrimitive.long,
@@ -72,7 +81,7 @@ class P2pClient(
     }
 
     suspend fun broadcastBlockJson(blockJson: String): String = withContext(Dispatchers.IO) {
-        val resp = exchange("""{"NewBlock":$blockJson}""", timeoutMs = 15_000)
+        val resp = exchange("""{"NewBlock":$blockJson}""", timeoutMs = 15_000, maxBytes = MAX_CONTROL_BYTES)
         if (resp is JsonObject && resp.containsKey("Ack")) {
             resp["Ack"]!!.jsonPrimitive.content
         } else {

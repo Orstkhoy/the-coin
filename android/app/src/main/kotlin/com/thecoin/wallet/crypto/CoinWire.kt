@@ -21,7 +21,12 @@ internal object CoinWire {
         while (i < wire.size) {
             val op = wire[i++].toInt() and 255
             if (op in 1..76) {
-                val size = if (op == 76) wire[i++].toInt() and 255 else op
+                val size = if (op == 76) {
+                    require(i < wire.size) { "Truncated OP_PUSHDATA1 length" }
+                    wire[i++].toInt() and 255
+                } else {
+                    op
+                }
                 require(size <= wire.size - i)
                 write(push(wire.copyOfRange(i, i + size)))
                 i += size

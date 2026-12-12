@@ -1,12 +1,19 @@
 package com.thecoin.wallet
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PersistableBundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -69,11 +76,24 @@ import com.thecoin.wallet.ui.theme.MonoFont
 import com.thecoin.wallet.ui.theme.TheCoinTheme
 
 class MainActivity : ComponentActivity() {
+    private val viewModel: AppViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE,
+        )
         enableEdgeToEdge()
         setContent {
-            TheCoinApp()
+            TheCoinApp(vm = viewModel)
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (viewModel.ui.value.vaultEncrypted && viewModel.ui.value.vaultUnlocked) {
+            viewModel.lockVault()
         }
     }
 }
@@ -86,6 +106,8 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
     val state by vm.ui.collectAsState()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    var pendingClearRunnable by remember { mutableStateOf<Runnable?>(null) }
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var showImportDialog by remember { mutableStateOf(false) }
@@ -101,9 +123,27 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
         )
     }
 
-    fun copyToClipboard(text: String, label: String) {
+    fun copyToClipboard(text: String, label: String, sensitive: Boolean = false) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        val clip = ClipData.newPlainText(label, text)
+        if (sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        cm.setPrimaryClip(clip)
+        if (sensitive) {
+            pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
+            val clearRunnable = Runnable {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    cm.clearPrimaryClip()
+                } else {
+                    cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                }
+            }
+            pendingClearRunnable = clearRunnable
+            mainHandler.postDelayed(clearRunnable, 45_000L)
+        }
     }
 
     LaunchedEffect(state.snackbarMessage) {
@@ -118,7 +158,7 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
         state.secretModal?.let { modal ->
             SecretDialog(
                 state = modal,
-                onCopy = { copyToClipboard(it, "Secret") },
+                onCopy = { copyToClipboard(it, "Secret", sensitive = true) },
                 onDismiss = vm::dismissSecretModal,
             )
         }

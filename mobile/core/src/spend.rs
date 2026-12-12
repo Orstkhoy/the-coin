@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::str::FromStr;
 use miniscript::{Descriptor,DescriptorPublicKey};
 use the_coin::standalone_wallet::AccountScheme;
-use the_coin::{constants::{parse_coins, MAX_SUPPLY}, ledger::{coin_select::PickingStrategy, psbt_signer::{combine_psbts,decode_psbt_json,finalize_psbt,parse_psbt_any,sign_psbt_with_raw_key,sign_psbt_with_xpriv}}, standalone_wallet::create_psbt_for_account, transaction::{Transaction,TxOutput}};
+use the_coin::{constants::{parse_coins, MAX_SUPPLY}, ledger::{coin_select::PickingStrategy, networks::to_bitcoin_network, psbt_signer::{combine_psbts,decode_psbt_json,finalize_psbt,parse_psbt_any,sign_psbt_with_raw_key,sign_psbt_with_xpriv}}, standalone_wallet::create_psbt_for_account, transaction::{Transaction,TxOutput}};
 
 pub(super) fn parse(v:&Value)->Result<Psbt>{
     let s=string(v,"psbt")?;
@@ -108,6 +108,7 @@ pub(super) fn run(v:&Value)->Result<Value>{
             prevouts(&p)?;
             let n=if let Some(w)=v["wif"].as_str(){
                 let k=bitcoin::PrivateKey::from_wif(w).map_err(|_|"Invalid WIF")?;
+                if k.network!=to_bitcoin_network(net).into(){return Err("WIF belongs to another network".into());}
                 if !k.compressed {
                     // The shared raw-key signer uses compressed public keys. Retain the WIF
                     // encoding when building the legacy unlocking script.
@@ -160,4 +161,3 @@ pub(super) fn run(v:&Value)->Result<Value>{
     }
     Ok(review(&p,net))
 }
-

@@ -7,7 +7,10 @@ use thiserror::Error;
 
 use crate::constants::{Network, WITNESS_SCALE_FACTOR};
 use crate::crypto::{hash_to_hex, sha256, sha256d, tagged_hash, CryptoError, Hash256};
-use crate::script::{execute_bitcoin_script, verify_script, Opcode, Script, ScriptContext, ScriptError};
+use crate::script::{
+    execute_bitcoin_script_with_version, verify_script_with_version, Opcode, Script, ScriptContext,
+    ScriptError,
+};
 use crate::wallet::Wallet;
 
 /// Default sequence number signaling BIP125 Replace-By-Fee (RBF) opt-in.
@@ -371,21 +374,35 @@ impl Transaction {
 
     /// The original verifier is retained only for block history before the consensus upgrade.
     pub(crate) fn verify_historical_input(&self, input_idx: usize, prevouts: &[TxOutput]) -> Result<(), TxError> {
+        if input_idx >= self.inputs.len()
+            || prevouts.len() != self.inputs.len()
+            || self.lock_time > u32::MAX as u64
+        {
+            return Err(TxError::Script(ScriptError::EvalFalse));
+        }
         if self.verify_bitcoin_input(input_idx, prevouts).is_ok() { return Ok(()); }
         if self.version == 2 { return self.verify_private_digest(input_idx, &prevouts[input_idx]); }
         Err(TxError::Script(ScriptError::EvalFalse))
     }
 
     fn verify_private_digest(&self, input_idx: usize, prev_output: &TxOutput) -> Result<(), TxError> {
-            let inp = &self.inputs[input_idx];
-            let sighash = self.sighash(input_idx, prev_output);
-            let ctx = ScriptContext {
-                sighash,
-                tx_lock_time: self.lock_time,
-                input_sequence: inp.sequence,
-                witness: &inp.witness,
-            };
-            Ok(verify_script(&inp.script_sig, &prev_output.script_pubkey, &ctx)?)
+        if input_idx >= self.inputs.len() || self.lock_time > u32::MAX as u64 {
+            return Err(TxError::Script(ScriptError::EvalFalse));
+        }
+        let inp = &self.inputs[input_idx];
+        let sighash = self.sighash(input_idx, prev_output);
+        let ctx = ScriptContext {
+            sighash,
+            tx_lock_time: self.lock_time,
+            input_sequence: inp.sequence,
+            witness: &inp.witness,
+        };
+        Ok(verify_script_with_version(
+            &inp.script_sig,
+            &prev_output.script_pubkey,
+            &ctx,
+            self.version,
+        )?)
     }
 
     /// Convert this `Transaction` to a canonical Bitcoin consensus `bitcoin::Transaction`.
@@ -479,6 +496,12 @@ impl Transaction {
     }
 
     fn verify_bitcoin_input(&self, input_idx: usize, prevouts: &[TxOutput]) -> Result<(), TxError> {
+        if input_idx >= self.inputs.len()
+            || prevouts.len() != self.inputs.len()
+            || self.lock_time > u32::MAX as u64
+        {
+            return Err(TxError::Script(ScriptError::EvalFalse));
+        }
         use bitcoin::{
             hashes::Hash as BtcHash,
             key::TweakedPublicKey,
@@ -575,7 +598,7 @@ impl Transaction {
                     input_sequence: txin.sequence.0,
                     witness: &[],
                 };
-                execute_bitcoin_script(&parsed.ops, &mut stack, &ctx)?;
+                execute_bitcoin_script_with_version(&parsed.ops, &mut stack, &ctx, self.version)?;
                 return Ok(());
             }
             return Err(TxError::Script(ScriptError::EvalFalse));
@@ -637,7 +660,7 @@ impl Transaction {
                 input_sequence: txin.sequence.0,
                 witness: &[],
             };
-            execute_bitcoin_script(&parsed_ws.ops, &mut stack, &ctx)?;
+            execute_bitcoin_script_with_version(&parsed_ws.ops, &mut stack, &ctx, self.version)?;
             return Ok(());
         }
 
@@ -702,7 +725,7 @@ impl Transaction {
                     input_sequence: txin.sequence.0,
                     witness: &[],
                 };
-                execute_bitcoin_script(&parsed_ws.ops, &mut stack, &ctx)?;
+                execute_bitcoin_script_with_version(&parsed_ws.ops, &mut stack, &ctx, self.version)?;
                 return Ok(());
             }
 
@@ -716,7 +739,7 @@ impl Transaction {
                 input_sequence: txin.sequence.0,
                 witness: &[],
             };
-            execute_bitcoin_script(&parsed_redeem.ops, &mut items, &ctx)?;
+            execute_bitcoin_script_with_version(&parsed_redeem.ops, &mut items, &ctx, self.version)?;
             return Ok(());
         }
 
@@ -758,5 +781,39 @@ impl Transaction {
         }
 
         Err(TxError::Script(ScriptError::EvalFalse))
+    }
+}
+
+#[cfg(test)]
+mod tx_security_tests {
+    use super::*;
+    use crate::crypto::AddressType;
+
+    #[test]
+    fn verify_bitcoin_input_enforces_bounds_and_u32_lock_time() {
+        let net = Network::Regtest;
+        let w = Wallet::generate(None, AddressType::Segwit, net);
+        let prev = TxOutput::to_address(10_000, &w.address, net).unwrap();
+        let tx = Transaction {
+            version: 2,
+            inputs: vec![TxInput {
+                prev_txid: [1u8; 32],
+                prev_vout: 0,
+                script_sig: Script::default(),
+                sequence: SEQUENCE_FINAL,
+                witness: vec![],
+            }],
+            outputs: vec![prev.clone()],
+            lock_time: 0,
+        };
+        // Out-of-bounds input_idx or mismatched prevouts length must return Err, never panic.
+        assert!(tx.verify_bitcoin_input(1, std::slice::from_ref(&prev)).is_err());
+        assert!(tx.verify_bitcoin_input(0, &[]).is_err());
+
+        // lock_time exceeding u32::MAX must be rejected.
+        let mut bad_lock = tx;
+        bad_lock.lock_time = u32::MAX as u64 + 1;
+        assert!(bad_lock.verify_bitcoin_input(0, std::slice::from_ref(&prev)).is_err());
+        assert!(bad_lock.verify_historical_input(0, std::slice::from_ref(&prev)).is_err());
     }
 }

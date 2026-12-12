@@ -9,9 +9,15 @@ COPY src ./src
 RUN cargo build --release --bins
 
 FROM debian:bookworm-slim
-RUN mkdir -p /data
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin coin \
+    && mkdir -p /data \
+    && chown -R coin:coin /data
 WORKDIR /app
 COPY --from=builder /app/target/release/the-coin /usr/local/bin/the-coin
+USER coin
 EXPOSE 8080 8333
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/api/status || exit 1
 ENTRYPOINT ["the-coin", "--data-dir", "/data"]
 CMD ["--network", "mainnet", "serve"]

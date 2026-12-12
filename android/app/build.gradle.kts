@@ -15,12 +15,32 @@ android {
     versionName = "0.7.3"
   }
 
+  val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+  val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+  val keyAliasEnv = System.getenv("ANDROID_KEY_ALIAS")
+  val keyPasswordEnv = System.getenv("ANDROID_KEY_PASSWORD")
+  val hasReleaseSigning = keystorePath != null &&
+    !keystorePassword.isNullOrEmpty() &&
+    !keyAliasEnv.isNullOrEmpty() &&
+    !keyPasswordEnv.isNullOrEmpty()
+
+  signingConfigs {
+    if (hasReleaseSigning) {
+      create("release") {
+        storeFile = file(keystorePath!!)
+        storePassword = keystorePassword
+        keyAlias = keyAliasEnv
+        keyPassword = keyPasswordEnv
+      }
+    }
+  }
+
   buildTypes {
     release {
       isMinifyEnabled = false
-      // Sign release builds with the debug key when no custom release keystore is configured
-      // so the APK published in GitHub Releases can be directly sideloaded on Android devices.
-      signingConfig = signingConfigs.getByName("debug")
+      if (hasReleaseSigning) {
+        signingConfig = signingConfigs.getByName("release")
+      }
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }

@@ -9,10 +9,11 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use zeroize::Zeroize;
 
 use the_coin::balance::{
     discover_hd_wallets, sum_balances, wallet_activity, wallet_balances, BalanceBreakdown,
@@ -38,6 +39,43 @@ use miner::{run_miner_loop, MinerState};
 
 const APP_HTML: &str = include_str!("app.html");
 const EXPLORER_URL: &str = "https://the-coin-mainnet-production.up.railway.app/";
+const MAX_CONCURRENT_HTTP: usize = 32;
+
+struct HttpConnGuard(Arc<AtomicUsize>);
+impl Drop for HttpConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn is_loopback_host(host_header: &str) -> bool {
+    let trimmed = host_header.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((h, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        h
+    } else if let Some((h, port_str)) = trimmed.rsplit_once(':') {
+        if h.contains(':') || port_str.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        trimmed
+    };
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "::1"
+}
 
 #[derive(Parser)]
 #[command(
@@ -75,6 +113,7 @@ struct AppContext {
     peer_connected: Arc<AtomicBool>,
     auth_token: String,
     passphrase: Mutex<Option<String>>,
+    unlock_backoff: Mutex<(u32, Option<Instant>)>,
     /// In-memory cache of the unlocked WalletStore so 1-second UI polls never re-run 100k PBKDF2 rounds.
     cached_wallets: Mutex<Option<WalletStore>>,
     miner: Arc<MinerState>,
@@ -107,7 +146,11 @@ impl AppContext {
             .map_err(|e| e.to_string())?;
         *self.cached_wallets.lock().unwrap() = Some(store.clone());
         if let Some(p) = new_pass {
-            *self.passphrase.lock().unwrap() = Some(p.to_string());
+            let mut guard = self.passphrase.lock().unwrap();
+            if let Some(ref mut old) = *guard {
+                old.zeroize();
+            }
+            *guard = Some(p.to_string());
         }
         Ok(())
     }
@@ -305,6 +348,7 @@ fn main() {
         peer_connected: Arc::new(AtomicBool::new(false)),
         auth_token: auth_token.clone(),
         passphrase: Mutex::new(None),
+        unlock_backoff: Mutex::new((0, None)),
         cached_wallets: Mutex::new(initial_wallets),
         miner: Arc::new(MinerState::new()),
         shutdown: Arc::new(AtomicBool::new(false)),
@@ -373,14 +417,28 @@ fn main() {
     println!("Data dir: {}", data_dir.display());
 
     let server_ctx = Arc::clone(&ctx);
+    let active_http = Arc::new(AtomicUsize::new(0));
     let server_handle = thread::spawn(move || {
         let _ = listener.set_nonblocking(true);
         while !server_ctx.shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
+                    if active_http.load(Ordering::Relaxed) >= MAX_CONCURRENT_HTTP {
+                        send_json(
+                            &mut stream,
+                            "503 Service Unavailable",
+                            &json!({ "error": "Too many concurrent requests" }),
+                        );
+                        continue;
+                    }
+                    active_http.fetch_add(1, Ordering::Relaxed);
+                    let guard = HttpConnGuard(Arc::clone(&active_http));
                     let c = Arc::clone(&server_ctx);
-                    thread::spawn(move || handle_http(&mut stream, &c));
+                    thread::spawn(move || {
+                        let _guard = guard;
+                        handle_http(&mut stream, &c);
+                    });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(20));
@@ -528,6 +586,20 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
     let query = req.query;
     let headers = req.headers;
     let body = req.body;
+
+    let mut host_headers = headers.iter().filter(|(k, _)| k == "host");
+    let valid_host = match (host_headers.next(), host_headers.next()) {
+        (Some((_, v)), None) => is_loopback_host(v),
+        _ => false,
+    };
+    if !valid_host {
+        send_json(
+            stream,
+            "403 Forbidden",
+            &json!({ "error": "Forbidden — invalid Host header" }),
+        );
+        return;
+    }
 
     if method == "GET" && (path == "/" || path == "/index.html") {
         ctx.last_ui_activity_ms.store(now_ms(), Ordering::Relaxed);
@@ -938,7 +1010,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             }
         }
         ("POST", "/api/wallets/unlock") => {
-            let Ok(req) = serde_json::from_str::<PassphraseReq>(&body) else {
+            let Ok(mut req) = serde_json::from_str::<PassphraseReq>(&body) else {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
             };
@@ -950,10 +1022,33 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 );
                 return;
             }
+            {
+                let backoff = ctx.unlock_backoff.lock().unwrap();
+                if let Some(until) = backoff.1 {
+                    let now = Instant::now();
+                    if now < until {
+                        let wait_secs = until.duration_since(now).as_secs().max(1);
+                        req.passphrase.zeroize();
+                        send_json(
+                            stream,
+                            "429 Too Many Requests",
+                            &json!({ "error": format!("Too many failed unlock attempts — wait {wait_secs}s") }),
+                        );
+                        return;
+                    }
+                }
+            }
             match ctx.storage.load_wallets(Some(&req.passphrase)) {
                 Ok(store) => {
+                    *ctx.unlock_backoff.lock().unwrap() = (0, None);
                     let count = store.wallets.len();
-                    *ctx.passphrase.lock().unwrap() = Some(req.passphrase);
+                    {
+                        let mut guard = ctx.passphrase.lock().unwrap();
+                        if let Some(ref mut old) = *guard {
+                            old.zeroize();
+                        }
+                        *guard = Some(req.passphrase);
+                    }
                     *ctx.cached_wallets.lock().unwrap() = Some(store);
                     ctx.miner
                         .log("info", format!("Vault unlocked ({count} wallet(s) loaded)."));
@@ -963,11 +1058,18 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         &json!({ "unlocked": true, "wallet_count": count }),
                     );
                 }
-                Err(_) => send_json(
-                    stream,
-                    "401 Unauthorized",
-                    &json!({ "error": "Wrong passphrase — please check and try again" }),
-                ),
+                Err(_) => {
+                    req.passphrase.zeroize();
+                    let mut backoff = ctx.unlock_backoff.lock().unwrap();
+                    backoff.0 = backoff.0.saturating_add(1);
+                    let delay_secs = 1u64 << backoff.0.min(6);
+                    backoff.1 = Some(Instant::now() + Duration::from_secs(delay_secs));
+                    send_json(
+                        stream,
+                        "401 Unauthorized",
+                        &json!({ "error": "Wrong passphrase — please check and try again" }),
+                    );
+                }
             }
         }
         ("POST", "/api/wallets/lock") => {
@@ -979,7 +1081,13 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 );
                 return;
             }
-            *ctx.passphrase.lock().unwrap() = None;
+            {
+                let mut guard = ctx.passphrase.lock().unwrap();
+                if let Some(ref mut pass) = *guard {
+                    pass.zeroize();
+                }
+                *guard = None;
+            }
             *ctx.cached_wallets.lock().unwrap() = None;
             ctx.miner.log("info", "Wallet vault locked.");
             send_json(stream, "200 OK", &json!({ "locked": true }));

@@ -2,6 +2,7 @@
 //! Script VM validation, and Legacy/SegWit/Taproot transaction construction.
 
 use std::collections::{BTreeMap, HashSet};
+use thiserror::Error;
 
 use crate::constants::Network;
 use crate::crypto::hash_to_hex;
@@ -16,6 +17,12 @@ pub const DUST_LIMIT_UNITS: u64 = 546;
 /// Maximum `OP_RETURN` memo payload (bytes) wallets will attach to a payment.
 pub const MAX_MEMO_BYTES: usize = 80;
 
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum UtxoError {
+    #[error("BIP30 duplicate unspent output already exists in UTXO set: {0}:{1}")]
+    DuplicateOutPoint(String, u32),
+}
 
 /// Metadata stored per unspent output (matching Bitcoin Core's `Coin` struct).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,15 +58,25 @@ impl UtxoSet {
     }
 
     /// Apply a confirmed transaction at `block_height` to the UTXO set.
-    pub fn apply_transaction(&mut self, tx: &Transaction, block_height: u64) {
+    /// Enforces BIP30: rejects creating any `OutPoint` that already exists unspent in `self.utxos`.
+    pub fn apply_transaction(&mut self, tx: &Transaction, block_height: u64) -> Result<(), UtxoError> {
         let is_cb = tx.is_coinbase();
+        let txid = tx.txid();
+        for (vout, output) in tx.outputs.iter().enumerate() {
+            if output.script_pubkey.is_op_return() {
+                continue;
+            }
+            let op = OutPoint::new(txid, vout as u32);
+            if self.utxos.contains_key(&op) {
+                return Err(UtxoError::DuplicateOutPoint(hash_to_hex(&txid), vout as u32));
+            }
+        }
         if !is_cb {
             for inp in &tx.inputs {
                 let op = OutPoint::new(inp.prev_txid, inp.prev_vout);
                 self.utxos.remove(&op);
             }
         }
-        let txid = tx.txid();
         for (vout, output) in tx.outputs.iter().enumerate() {
             // OP_RETURN outputs are provably unspendable and never enter the UTXO set (matching Bitcoin Core).
             if output.script_pubkey.is_op_return() {
@@ -75,6 +92,7 @@ impl UtxoSet {
                 },
             );
         }
+        Ok(())
     }
 
     /// Find all UTXOs locked to a specific `script_pubkey`.
@@ -496,5 +514,18 @@ mod finality_tests {
             assert_eq!(view.create_signed_transaction(&wallet,&wallet.address,amount,1,false,0,None,
                 &HashSet::new(),20,net).is_ok(), amount >= DUST_LIMIT_UNITS);
         }
+    }
+
+    #[test]
+    fn bip30_rejects_duplicate_unspent_outpoint() {
+        let net = Network::Regtest;
+        let wallet = Wallet::generate(None, AddressType::Segwit, net);
+        let cb = Transaction::new_coinbase(&wallet.address, 1_000_000, 1, "dup", None, net).unwrap();
+        let mut set = UtxoSet::new();
+        assert!(set.apply_transaction(&cb, 1).is_ok());
+        assert!(matches!(
+            set.apply_transaction(&cb, 2),
+            Err(UtxoError::DuplicateOutPoint(_, 0))
+        ));
     }
 }
