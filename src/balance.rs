@@ -52,7 +52,11 @@ pub fn wallet_balances(chain: &Blockchain, scripts: &[Script]) -> Vec<BalanceBre
     }
     let maturity = chain.network.params().coinbase_maturity;
     let next_height = chain.height() + 1;
-    let owner = |s: &Script| scripts.iter().position(|w| w == s);
+    let mut script_index: HashMap<Vec<u8>, usize> = HashMap::with_capacity(scripts.len());
+    for (i, s) in scripts.iter().enumerate() {
+        script_index.entry(s.to_bytes()).or_insert(i);
+    }
+    let owner = |s: &Script| script_index.get(&s.to_bytes()).copied();
 
     for (_, entry) in chain.utxo_set.utxos.iter() {
         let Some(i) = owner(&entry.output.script_pubkey) else {
@@ -219,14 +223,21 @@ struct Classified {
     memo: Option<String>,
 }
 
+/// Compute signed balance delta (`out_ours - in_ours`) using `i128` intermediate arithmetic,
+/// clamped to `i64::MIN..=i64::MAX` so large values can never wrap or overflow.
+#[inline]
+fn signed_balance_delta(out_ours: u64, in_ours: u64) -> i64 {
+    (out_ours as i128 - in_ours as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
 /// Apply `tx` to the running output map and, if it touches the wallet, describe it.
 fn apply_and_classify(
     tx: &Transaction,
     live: &mut LiveOutputs,
-    wallets: &[(String, Script)],
+    script_index: &HashMap<Vec<u8>, usize>,
     network: Network,
 ) -> Option<Classified> {
-    let owner = |s: &Script| wallets.iter().position(|(_, ws)| ws == s);
+    let owner = |s: &Script| script_index.get(&s.to_bytes()).copied();
     let coinbase = tx.is_coinbase();
 
     let mut in_total = 0u64;
@@ -296,7 +307,7 @@ fn apply_and_classify(
     if coinbase {
         return Some(Classified {
             kind: ActivityKind::Mined,
-            net_units: out_ours as i64,
+            net_units: signed_balance_delta(out_ours, 0),
             amount_units: out_ours,
             fee_units: None,
             counterparty: None,
@@ -311,7 +322,7 @@ fn apply_and_classify(
         if first_external.is_none() {
             return Some(Classified {
                 kind: ActivityKind::Moved,
-                net_units: out_ours as i64 - in_ours as i64,
+                net_units: signed_balance_delta(out_ours, in_ours),
                 amount_units: out_ours,
                 fee_units: fee,
                 counterparty: None,
@@ -321,7 +332,7 @@ fn apply_and_classify(
         }
         return Some(Classified {
             kind: ActivityKind::Sent,
-            net_units: out_ours as i64 - in_ours as i64,
+            net_units: signed_balance_delta(out_ours, in_ours),
             amount_units: to_others,
             fee_units: fee,
             counterparty: first_external.and_then(|s| script_to_address(&s, network)),
@@ -332,7 +343,7 @@ fn apply_and_classify(
 
     Some(Classified {
         kind: ActivityKind::Received,
-        net_units: out_ours as i64,
+        net_units: signed_balance_delta(out_ours, 0),
         amount_units: out_ours,
         fee_units: None,
         counterparty: first_in_script.and_then(|s| script_to_address(&s, network)),
@@ -347,12 +358,16 @@ pub fn wallet_activity(chain: &Blockchain, wallets: &[(String, Script)]) -> Vec<
     let network = chain.network;
     let maturity = network.params().coinbase_maturity;
     let tip_height = chain.height();
+    let mut script_index: HashMap<Vec<u8>, usize> = HashMap::with_capacity(wallets.len());
+    for (i, (_, ws)) in wallets.iter().enumerate() {
+        script_index.entry(ws.to_bytes()).or_insert(i);
+    }
     let mut live: LiveOutputs = HashMap::new();
     let mut confirmed: Vec<Activity> = Vec::new();
 
     for block in &chain.blocks {
         for tx in &block.transactions {
-            let Some(c) = apply_and_classify(tx, &mut live, wallets, network) else {
+            let Some(c) = apply_and_classify(tx, &mut live, &script_index, network) else {
                 continue;
             };
             let confirmations = tip_height.saturating_sub(block.height) + 1;
@@ -390,7 +405,7 @@ pub fn wallet_activity(chain: &Blockchain, wallets: &[(String, Script)]) -> Vec<
                 deferred.push(tx);
                 continue;
             }
-            if let Some(c) = apply_and_classify(&tx, &mut live, wallets, network) {
+            if let Some(c) = apply_and_classify(&tx, &mut live, &script_index, network) {
                 pending.push(Activity {
                     txid: tx.txid_hex(),
                     kind: c.kind,
@@ -761,5 +776,46 @@ mod tests {
         assert_eq!(sweep.outputs.len(), 1, "sweep should have no change output");
         let sweep_fee = chain.mempool.entries[&sweep.txid()].fee;
         assert!(sweep_fee >= (sweep.vsize() as u64) * 10);
+    }
+
+    #[test]
+    fn signed_balance_delta_clamps_extreme_values_without_overflow() {
+        assert_eq!(signed_balance_delta(500, 200), 300);
+        assert_eq!(signed_balance_delta(200, 500), -300);
+        assert_eq!(signed_balance_delta(u64::MAX, 0), i64::MAX);
+        assert_eq!(signed_balance_delta(0, u64::MAX), i64::MIN);
+        assert_eq!(signed_balance_delta(u64::MAX, u64::MAX), 0);
+    }
+
+    #[test]
+    fn indexed_wallet_balances_and_activity_match_across_many_wallets() {
+        let wallets: Vec<Wallet> = (0..16)
+            .map(|i| wallet(&format!("w{i}")))
+            .collect();
+        let mut chain = Blockchain::init_canonical_genesis(Network::Testnet);
+        chain.mine_block(&wallets[3].address).unwrap();
+        chain.mine_block(&wallets[11].address).unwrap();
+        chain.mine_block(&wallets[11].address).unwrap();
+
+        let scripts: Vec<Script> = wallets.iter().map(|w| w.script_pubkey().unwrap()).collect();
+        let balances = wallet_balances(&chain, &scripts);
+        assert_eq!(balances.len(), 16);
+        assert_eq!(balances[3].confirmed, INITIAL_SUBSIDY);
+        assert_eq!(balances[11].confirmed, 2 * INITIAL_SUBSIDY);
+        for (i, b) in balances.iter().enumerate() {
+            if i != 3 && i != 11 {
+                assert_eq!(b.confirmed, 0);
+            }
+        }
+
+        let pairs: Vec<(String, Script)> = wallets
+            .iter()
+            .zip(scripts.into_iter())
+            .map(|(w, s)| (w.address.clone(), s))
+            .collect();
+        let act = wallet_activity(&chain, &pairs);
+        assert_eq!(act.len(), 3);
+        assert_eq!(act[0].wallet_address.as_deref(), Some(wallets[11].address.as_str()));
+        assert_eq!(act[2].wallet_address.as_deref(), Some(wallets[3].address.as_str()));
     }
 }

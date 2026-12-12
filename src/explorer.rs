@@ -60,6 +60,15 @@ fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
 }
 
 pub fn run_explorer(listen_addr: &str, storage: Storage) -> Result<(), String> {
+    run_explorer_with_state(listen_addr, storage, None, None)
+}
+
+pub fn run_explorer_with_state(
+    listen_addr: &str,
+    storage: Storage,
+    shared_state: Option<Arc<Mutex<Blockchain>>>,
+    p2p_relay_addr: Option<String>,
+) -> Result<(), String> {
     let listener = TcpListener::bind(listen_addr)
         .map_err(|e| format!("failed to bind Block Explorer on {listen_addr}: {e}"))?;
     println!(
@@ -70,6 +79,7 @@ pub fn run_explorer(listen_addr: &str, storage: Storage) -> Result<(), String> {
         Arc::new(Mutex::new(HashMap::new()));
     let active_conns = Arc::new(AtomicUsize::new(0));
     let storage = Arc::new(storage);
+    let p2p_relay_addr = Arc::new(p2p_relay_addr);
 
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
@@ -87,9 +97,17 @@ pub fn run_explorer(listen_addr: &str, storage: Storage) -> Result<(), String> {
         let guard = HttpConnGuard(Arc::clone(&active_conns));
         let st = Arc::clone(&storage);
         let rm = Arc::clone(&rate_map);
+        let shared = shared_state.as_ref().map(Arc::clone);
+        let relay = Arc::clone(&p2p_relay_addr);
         thread::spawn(move || {
             let _guard = guard;
-            handle_request(&mut stream, &st, &rm);
+            handle_request_with_state(
+                &mut stream,
+                &st,
+                &rm,
+                shared.as_ref(),
+                relay.as_deref(),
+            );
         });
     }
     Ok(())
@@ -110,10 +128,38 @@ fn allow_ip(map: &mut HashMap<String, (Instant, u32)>, ip: &str) -> bool {
     }
 }
 
+fn with_chain<T, F>(
+    storage: &Storage,
+    shared_state: Option<&Arc<Mutex<Blockchain>>>,
+    f: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&Blockchain) -> T,
+{
+    if let Some(state) = shared_state {
+        let guard = state.lock().unwrap();
+        Ok(f(&guard))
+    } else {
+        let chain = storage.load_chain().map_err(|e| e.to_string())?;
+        Ok(f(&chain))
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn handle_request(
     stream: &mut TcpStream,
     storage: &Storage,
     rate_map: &Mutex<HashMap<String, (Instant, u32)>>,
+) {
+    handle_request_with_state(stream, storage, rate_map, None, None);
+}
+
+fn handle_request_with_state(
+    stream: &mut TcpStream,
+    storage: &Storage,
+    rate_map: &Mutex<HashMap<String, (Instant, u32)>>,
+    shared_state: Option<&Arc<Mutex<Blockchain>>>,
+    p2p_relay_addr: Option<&str>,
 ) {
     let deadline = Instant::now() + EXPLORER_READ_DEADLINE;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -250,30 +296,45 @@ fn handle_request(
             }
         };
         let txid = tx.txid_hex();
-        match storage.load_chain() {
-            Ok(mut chain) => {
-                if let Err(e) = chain.add_to_mempool(tx.clone()) {
-                    send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() }));
-                    return;
+        let relay_info: Result<(Network, String), (&'static str, String)> =
+            if let Some(state) = shared_state {
+                let mut guard = state.lock().unwrap();
+                if let Err(e) = guard.add_to_mempool(tx.clone()) {
+                    Err(("400 Bad Request", e.to_string()))
+                } else if let Err(e) = storage.save_chain(&guard) {
+                    Err(("500 Internal Server Error", e.to_string()))
+                } else {
+                    let net = guard.network;
+                    let local_p2p = p2p_relay_addr
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("127.0.0.1:{}", net.params().default_p2p_port));
+                    Ok((net, local_p2p))
                 }
-                if let Err(e) = storage.save_chain(&chain) {
-                    send_json(
-                        stream,
-                        "500 Internal Server Error",
-                        &json!({ "error": e.to_string() }),
-                    );
-                    return;
+            } else {
+                match storage.load_chain() {
+                    Ok(mut chain) => {
+                        if let Err(e) = chain.add_to_mempool(tx.clone()) {
+                            Err(("400 Bad Request", e.to_string()))
+                        } else if let Err(e) = storage.save_chain(&chain) {
+                            Err(("500 Internal Server Error", e.to_string()))
+                        } else {
+                            let net = chain.network;
+                            let local_p2p = p2p_relay_addr.map(String::from).unwrap_or_else(|| {
+                                format!("127.0.0.1:{}", net.params().default_p2p_port)
+                            });
+                            Ok((net, local_p2p))
+                        }
+                    }
+                    Err(e) => Err(("500 Internal Server Error", e.to_string())),
                 }
-                // Also notify co-located local P2P node if running (e.g. inside `serve`).
-                let local_p2p = format!("127.0.0.1:{}", chain.network.params().default_p2p_port);
-                let _ = crate::network::broadcast_tx(&local_p2p, &tx, chain.network);
+            };
+        match relay_info {
+            Ok((net, local_p2p)) => {
+                // Lock is already dropped before relaying to co-located/configured P2P node.
+                let _ = crate::network::broadcast_tx(&local_p2p, &tx, net);
                 send_json(stream, "200 OK", &json!({ "txid": txid, "status": "queued" }));
             }
-            Err(e) => send_json(
-                stream,
-                "500 Internal Server Error",
-                &json!({ "error": e.to_string() }),
-            ),
+            Err((status, msg)) => send_json(stream, status, &json!({ "error": msg })),
         }
         return;
     }
@@ -310,68 +371,65 @@ fn handle_request(
                     _ => { send_json(stream, "400 Bad Request", &json!({"error":"invalid header range"})); return; }
                 }
             }
-            match storage.header_page(start as u64, count) {
+            let headers_res: Result<Vec<String>, String> = if let Some(state) = shared_state {
+                let guard = state.lock().unwrap();
+                Ok(guard
+                    .blocks
+                    .get(start..)
+                    .unwrap_or_default()
+                    .iter()
+                    .take(count)
+                    .map(|b| hex::encode(b.header.serialize_bytes()))
+                    .collect())
+            } else {
+                storage
+                    .header_page(start as u64, count)
+                    .map_err(|e| e.to_string())
+            };
+            match headers_res {
                 Ok(headers) => send_json(stream, "200 OK", &json!({"from": start, "headers": headers})),
-                Err(e) => send_json(stream, "500 Internal Server Error", &json!({"error":e.to_string()})),
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({"error": e})),
             }
         }
-        "/api/status" => match storage.load_chain() {
-            Ok(chain) => send_json(stream, "200 OK", &build_status(&chain)),
-            Err(e) => send_json(
-                stream,
-                "500 Internal Server Error",
-                &json!({ "error": e.to_string() }),
-            ),
+        "/api/status" => match with_chain(storage, shared_state, build_status) {
+            Ok(v) => send_json(stream, "200 OK", &v),
+            Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
         },
-        "/api/network-params" => match storage.load_chain() {
-            Ok(chain) => send_json(stream, "200 OK", &currency_spec_json(chain.network)),
-            Err(e) => send_json(
-                stream,
-                "500 Internal Server Error",
-                &json!({ "error": e.to_string() }),
-            ),
-        },
-        "/api/fee-estimates" => match storage.load_chain() {
-            Ok(chain) => {
-                let rates: Vec<f64> = chain.mempool.entries.values().map(|e| e.fee_rate()).collect();
-                let fast = if rates.is_empty() {
-                    2
-                } else {
-                    (rates.iter().cloned().fold(0.0_f64, f64::max).ceil() as u64).max(1)
-                };
-                send_json(
-                    stream,
-                    "200 OK",
-                    &json!({
-                        "1": fast,
-                        "3": fast.max(1),
-                        "6": 1,
-                        "144": 1,
-                    }),
-                );
+        "/api/network-params" => {
+            match with_chain(storage, shared_state, |chain| currency_spec_json(chain.network)) {
+                Ok(v) => send_json(stream, "200 OK", &v),
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
             }
-            Err(e) => send_json(
-                stream,
-                "500 Internal Server Error",
-                &json!({ "error": e.to_string() }),
-            ),
+        }
+        "/api/fee-estimates" => match with_chain(storage, shared_state, |chain| {
+            let rates: Vec<f64> = chain.mempool.entries.values().map(|e| e.fee_rate()).collect();
+            let fast = if rates.is_empty() {
+                2
+            } else {
+                (rates.iter().cloned().fold(0.0_f64, f64::max).ceil() as u64).max(1)
+            };
+            json!({
+                "1": fast,
+                "3": fast.max(1),
+                "6": 1,
+                "144": 1,
+            })
+        }) {
+            Ok(v) => send_json(stream, "200 OK", &v),
+            Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
         },
         p if p.starts_with("/api/block/") => {
             let id = percent_decode(p.trim_start_matches("/api/block/"));
-            match storage.load_chain() {
-                Ok(chain) => match find_block(&chain, &id) {
-                    Some(b) => send_json(stream, "200 OK", &block_detail_json(b, chain.network)),
-                    None => send_json(
-                        stream,
-                        "404 Not Found",
-                        &json!({ "error": format!("Block '{id}' not found") }),
-                    ),
-                },
-                Err(e) => send_json(
+            match with_chain(storage, shared_state, |chain| {
+                find_block(chain, &id).map(|b| block_detail_json(b, chain.network))
+            }) {
+                Ok(Some(v)) => send_json(stream, "200 OK", &v),
+                Ok(None) => send_json(
                     stream,
-                    "500 Internal Server Error",
-                    &json!({ "error": e.to_string() }),
+                    "404 Not Found",
+                    &json!({ "error": format!("Block '{id}' not found") }),
                 ),
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
             }
         }
         p if p.starts_with("/api/tx/") && p.ends_with("/hex") => {
@@ -379,38 +437,26 @@ fn handle_request(
                 p.trim_start_matches("/api/tx/")
                     .trim_end_matches("/hex"),
             );
-            match storage.load_chain() {
-                Ok(chain) => match find_raw_tx_hex(&chain, &txid) {
-                    Some(hex_str) => send_http(stream, "200 OK", "text/plain; charset=utf-8", &hex_str),
-                    None => send_json(
-                        stream,
-                        "404 Not Found",
-                        &json!({ "error": format!("Transaction '{txid}' not found") }),
-                    ),
-                },
-                Err(e) => send_json(
+            match with_chain(storage, shared_state, |chain| find_raw_tx_hex(chain, &txid)) {
+                Ok(Some(hex_str)) => send_http(stream, "200 OK", "text/plain; charset=utf-8", &hex_str),
+                Ok(None) => send_json(
                     stream,
-                    "500 Internal Server Error",
-                    &json!({ "error": e.to_string() }),
+                    "404 Not Found",
+                    &json!({ "error": format!("Transaction '{txid}' not found") }),
                 ),
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
             }
         }
         p if p.starts_with("/api/tx/") => {
             let txid = percent_decode(p.trim_start_matches("/api/tx/"));
-            match storage.load_chain() {
-                Ok(chain) => match find_tx_json(&chain, &txid) {
-                    Some(v) => send_json(stream, "200 OK", &v),
-                    None => send_json(
-                        stream,
-                        "404 Not Found",
-                        &json!({ "error": format!("Transaction '{txid}' not found") }),
-                    ),
-                },
-                Err(e) => send_json(
+            match with_chain(storage, shared_state, |chain| find_tx_json(chain, &txid)) {
+                Ok(Some(v)) => send_json(stream, "200 OK", &v),
+                Ok(None) => send_json(
                     stream,
-                    "500 Internal Server Error",
-                    &json!({ "error": e.to_string() }),
+                    "404 Not Found",
+                    &json!({ "error": format!("Transaction '{txid}' not found") }),
                 ),
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
             }
         }
         p if p.starts_with("/api/address/") && p.ends_with("/utxo") => {
@@ -418,16 +464,12 @@ fn handle_request(
                 p.trim_start_matches("/api/address/")
                     .trim_end_matches("/utxo"),
             );
-            match storage.load_chain() {
-                Ok(chain) => match address_utxos_esplora_json(&chain, &addr) {
-                    Ok(v) => send_json(stream, "200 OK", &v),
-                    Err(msg) => send_json(stream, "400 Bad Request", &json!({ "error": msg })),
-                },
-                Err(e) => send_json(
-                    stream,
-                    "500 Internal Server Error",
-                    &json!({ "error": e.to_string() }),
-                ),
+            match with_chain(storage, shared_state, |chain| {
+                address_utxos_esplora_json(chain, &addr)
+            }) {
+                Ok(Ok(v)) => send_json(stream, "200 OK", &v),
+                Ok(Err(msg)) => send_json(stream, "400 Bad Request", &json!({ "error": msg })),
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
             }
         }
         p if p.starts_with("/api/address/") && p.ends_with("/txs") => {
@@ -435,61 +477,42 @@ fn handle_request(
                 p.trim_start_matches("/api/address/")
                     .trim_end_matches("/txs"),
             );
-            match storage.load_chain() {
-                Ok(chain) => match address_txs_json(&chain, &addr) {
-                    Ok(v) => send_json(stream, "200 OK", &v),
-                    Err(msg) => send_json(stream, "400 Bad Request", &json!({ "error": msg })),
-                },
-                Err(e) => send_json(
-                    stream,
-                    "500 Internal Server Error",
-                    &json!({ "error": e.to_string() }),
-                ),
+            match with_chain(storage, shared_state, |chain| address_txs_json(chain, &addr)) {
+                Ok(Ok(v)) => send_json(stream, "200 OK", &v),
+                Ok(Err(msg)) => send_json(stream, "400 Bad Request", &json!({ "error": msg })),
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
             }
         }
         p if p.starts_with("/api/balance/") => {
             let addr = percent_decode(p.trim_start_matches("/api/balance/"));
-            match storage.load_chain() {
-                Ok(chain) => match address_detail_json(&chain, &addr) {
-                    Ok(v) => send_json(stream, "200 OK", &v),
-                    Err(msg) => send_json(stream, "400 Bad Request", &json!({ "error": msg })),
-                },
-                Err(e) => send_json(
-                    stream,
-                    "500 Internal Server Error",
-                    &json!({ "error": e.to_string() }),
-                ),
+            match with_chain(storage, shared_state, |chain| address_detail_json(chain, &addr)) {
+                Ok(Ok(v)) => send_json(stream, "200 OK", &v),
+                Ok(Err(msg)) => send_json(stream, "400 Bad Request", &json!({ "error": msg })),
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
             }
         }
         p if p.starts_with("/api/search/") => {
             let q = percent_decode(p.trim_start_matches("/api/search/"))
                 .trim()
                 .to_string();
-            match storage.load_chain() {
-                Ok(chain) => {
-                    if let Some(b) = find_block(&chain, &q) {
-                        send_json(
-                            stream,
-                            "200 OK",
-                            &json!({ "kind": "block", "data": block_detail_json(b, chain.network) }),
-                        );
-                    } else if let Some(tx) = find_tx_json(&chain, &q) {
-                        send_json(stream, "200 OK", &json!({ "kind": "tx", "data": tx }));
-                    } else if let Ok(addr) = address_detail_json(&chain, &q) {
-                        send_json(stream, "200 OK", &json!({ "kind": "address", "data": addr }));
-                    } else {
-                        send_json(
-                            stream,
-                            "404 Not Found",
-                            &json!({ "error": format!("No block, transaction, or valid address matched '{q}'") }),
-                        );
-                    }
+            match with_chain(storage, shared_state, |chain| {
+                if let Some(b) = find_block(chain, &q) {
+                    Some(json!({ "kind": "block", "data": block_detail_json(b, chain.network) }))
+                } else if let Some(tx) = find_tx_json(chain, &q) {
+                    Some(json!({ "kind": "tx", "data": tx }))
+                } else if let Ok(addr) = address_detail_json(chain, &q) {
+                    Some(json!({ "kind": "address", "data": addr }))
+                } else {
+                    None
                 }
-                Err(e) => send_json(
+            }) {
+                Ok(Some(v)) => send_json(stream, "200 OK", &v),
+                Ok(None) => send_json(
                     stream,
-                    "500 Internal Server Error",
-                    &json!({ "error": e.to_string() }),
+                    "404 Not Found",
+                    &json!({ "error": format!("No block, transaction, or valid address matched '{q}'") }),
                 ),
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
             }
         }
         _ => send_http(stream, "404 Not Found", "text/plain; charset=utf-8", "Not Found"),
@@ -1100,6 +1123,74 @@ mod header_endpoint_tests {
         let mut resp2 = String::new();
         c2.read_to_string(&mut resp2).unwrap();
         assert!(resp2.starts_with("HTTP/1.1 400 Bad Request"));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn shared_state_reads_reflect_live_memory_without_disk_reload() {
+        use crate::crypto::AddressType;
+        use crate::wallet::Wallet;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Storage directory intentionally has NO persisted chain.redb on disk —
+        // proving reads come strictly from shared_state in memory.
+        let dir = std::env::temp_dir().join(format!(
+            "coin-explorer-shared-{}-{}",
+            std::process::id(),
+            addr.port()
+        ));
+        let storage = Storage::new(dir);
+        let miner = Wallet::generate(Some("m".into()), AddressType::Segwit, Network::Regtest);
+        let mut chain = Blockchain::init_canonical_genesis(Network::Regtest);
+        chain.mine_block(&miner.address).unwrap();
+        let shared = Arc::new(Mutex::new(chain));
+
+        let srv_shared = Arc::clone(&shared);
+        let server = thread::spawn(move || {
+            let limits = Mutex::new(HashMap::new());
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                handle_request_with_state(
+                    &mut stream,
+                    &storage,
+                    &limits,
+                    Some(&srv_shared),
+                    None,
+                );
+            }
+        });
+
+        // 1. Initial height = 1 from shared_state
+        let s1: Value = ureq::get(&format!("http://{addr}/api/status"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(s1["height"], json!(1));
+
+        // 2. Mutate shared_state in memory (like P2P accepting a block) without saving to disk
+        let new_tip_hdr_hex = {
+            let mut guard = shared.lock().unwrap();
+            let (blk, _) = guard.mine_block(&miner.address).unwrap();
+            hex::encode(blk.header.serialize_bytes())
+        };
+
+        // 3. Subsequent /api/status and /api/headers immediately see height = 2
+        let s2: Value = ureq::get(&format!("http://{addr}/api/status"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(s2["height"], json!(2));
+
+        let hdrs: Value = ureq::get(&format!("http://{addr}/api/headers?from=2&count=1"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(hdrs, json!({ "from": 2, "headers": [new_tip_hdr_hex] }));
 
         server.join().unwrap();
     }

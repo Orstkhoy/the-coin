@@ -23,6 +23,7 @@ import com.thecoin.wallet.network.ExplorerClient
 import com.thecoin.wallet.network.NetworkStatusDto
 import com.thecoin.wallet.network.P2pClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -102,6 +103,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     )
     val ui: StateFlow<AppUiState> = _ui.asStateFlow()
 
+    private var pollingJob: Job? = null
+    private var wasBackgrounded = false
+
     init {
         viewModelScope.launch {
             minerEngine.state.collect { telemetry ->
@@ -110,12 +114,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         syncVaultState()
         refreshAll()
-        // Periodic background network & balance refresh every 10s
-        viewModelScope.launch {
-            while (isActive) {
-                delay(10_000)
+        setForeground(true)
+    }
+
+    fun setForeground(active: Boolean) {
+        if (active) {
+            if (wasBackgrounded) {
+                wasBackgrounded = false
                 refreshAll(silent = true)
             }
+            if (pollingJob?.isActive == true) return
+            // Periodic foreground network & balance refresh every 10s
+            pollingJob = viewModelScope.launch {
+                while (isActive) {
+                    delay(10_000)
+                    refreshAll(silent = true)
+                }
+            }
+        } else {
+            wasBackgrounded = true
+            pollingJob?.cancel()
+            pollingJob = null
         }
     }
 

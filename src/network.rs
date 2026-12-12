@@ -36,6 +36,13 @@ const SYNC_CHUNK_BLOCKS: u64 = 500;
 const MAX_RANGE_BLOCKS: usize = 1000;
 /// Byte budget for a single `Blocks` / `Mempool` response (well below `MAX_MESSAGE_BYTES`).
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Bounded queue capacity for the dedicated outbound P2P relay worker thread.
+const RELAY_QUEUE_CAPACITY: usize = 64;
+
+enum RelayJob {
+    Block(Block),
+    Tx(Transaction),
+}
 
 
 /// Returns true for loopback, RFC 1918 private, and RFC 6598 CGNAT (`100.64.0.0/10`) proxy IPs
@@ -657,11 +664,22 @@ pub fn discover_peers(peer_addr: &str, network: Network) -> Result<Vec<String>, 
 }
 
 /// Run a persistent TCP P2P node with headers-first sync, peer discovery, gossip, and misbehavior ban-scoring.
-pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> Result<(), String> {
+pub fn run_node(listen_addr: &str, peers: Vec<String>, storage: Storage) -> Result<(), String> {
     let chain = storage
         .load_chain()
         .map_err(|e| format!("failed to load chain: {e}"))?;
-    let network = chain.network;
+    let shared_state = Arc::new(Mutex::new(chain));
+    run_node_with_state(listen_addr, peers, storage, shared_state)
+}
+
+/// Run a persistent TCP P2P node backed by a caller-supplied shared in-memory `Blockchain`.
+pub fn run_node_with_state(
+    listen_addr: &str,
+    mut peers: Vec<String>,
+    storage: Storage,
+    shared_state: Arc<Mutex<Blockchain>>,
+) -> Result<(), String> {
+    let network = shared_state.lock().unwrap().network;
     for seed in network.params().default_seeds {
         if !peers.iter().any(|p| p == seed) {
             peers.push((*seed).to_string());
@@ -684,8 +702,29 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
         }
     }
 
-    let state = Arc::new(Mutex::new(chain));
+    let state = shared_state;
     let known_peers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(peers.clone()));
+    let (relay_tx, relay_rx) = std::sync::mpsc::sync_channel::<RelayJob>(RELAY_QUEUE_CAPACITY);
+    {
+        let relay_peers = Arc::clone(&known_peers);
+        thread::spawn(move || {
+            while let Ok(job) = relay_rx.recv() {
+                let targets = relay_peers.lock().unwrap().clone();
+                match job {
+                    RelayJob::Block(block) => {
+                        for peer in &targets {
+                            let _ = broadcast_block(peer, &block, network);
+                        }
+                    }
+                    RelayJob::Tx(tx) => {
+                        for peer in &targets {
+                            let _ = broadcast_tx(peer, &tx, network);
+                        }
+                    }
+                }
+            }
+        });
+    }
     let ban_scores: Arc<Mutex<HashMap<String, (u32, Instant)>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let active_conns = Arc::new(AtomicUsize::new(0));
@@ -761,6 +800,7 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
         let storage = Arc::clone(&storage);
         let ban_scores = Arc::clone(&ban_scores);
         let known_peers = Arc::clone(&known_peers);
+        let relay_tx = relay_tx.clone();
         let listen_copy = listen_addr.to_string();
 
         thread::spawn(move || {
@@ -855,7 +895,7 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                         items
                             .into_iter()
                             .filter(|item| match item {
-                                InvItem::Block(h) => !guard.blocks.iter().any(|b| &b.hash() == h),
+                                InvItem::Block(h) => guard.block_by_hash(h).is_none(),
                                 InvItem::Tx(id) => !guard.mempool.entries.contains_key(id),
                             })
                             .collect()
@@ -870,7 +910,7 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                         for item in items {
                             match item {
                                 InvItem::Block(h) => {
-                                    if let Some(b) = guard.blocks.iter().find(|b| b.hash() == h) {
+                                    if let Some(b) = guard.block_by_hash(&h) {
                                         out.push(P2pMessage::NewBlock(b.clone()));
                                     }
                                 }
@@ -911,7 +951,7 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                     let hash = block.hash_hex();
                     let (ack_msg, should_relay) = {
                         let mut guard = state.lock().unwrap();
-                        if guard.blocks.iter().any(|b| b.hash() == block_hash_bytes) {
+                        if guard.block_by_hash(&block_hash_bytes).is_some() {
                             ("block already known".to_string(), false)
                         } else {
                             match guard.append_block(block.clone()) {
@@ -939,12 +979,9 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                     };
                     let _ = send_message(&mut stream, &P2pMessage::Ack(ack_msg), network);
                     if should_relay {
-                        let targets = known_peers.lock().unwrap().clone();
-                        thread::spawn(move || {
-                            for peer in &targets {
-                                let _ = broadcast_block(peer, &block, network);
-                            }
-                        });
+                        if let Err(err) = relay_tx.try_send(RelayJob::Block(block)) {
+                            eprintln!("[P2P] Relay queue saturated; dropping block #{height} relay: {err}");
+                        }
                     }
                 }
                 P2pMessage::NewTx(tx) => {
@@ -975,12 +1012,12 @@ pub fn run_node(listen_addr: &str, mut peers: Vec<String>, storage: Storage) -> 
                     };
                     let _ = send_message(&mut stream, &P2pMessage::Ack(ack_msg), network);
                     if should_relay {
-                        let targets = known_peers.lock().unwrap().clone();
-                        thread::spawn(move || {
-                            for peer in &targets {
-                                let _ = broadcast_tx(peer, &tx, network);
-                            }
-                        });
+                        if let Err(err) = relay_tx.try_send(RelayJob::Tx(tx)) {
+                            eprintln!(
+                                "[P2P] Relay queue saturated; dropping tx {}... relay: {err}",
+                                &txid[..12]
+                            );
+                        }
                     }
                 }
                 P2pMessage::GetTip => {

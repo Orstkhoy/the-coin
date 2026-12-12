@@ -1,9 +1,9 @@
 //! Production-grade embedded ACID B-tree storage (`redb`) for scalable blockchain persistence,
 //! with automatic one-time migration from legacy `chain.json` and ChaCha20-Poly1305 encrypted wallets.
 
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,16 +20,43 @@ use crate::block::Block;
 use crate::blockchain::{Blockchain, ChainError};
 use crate::constants::Network;
 use crate::hd_wallet::{decrypt_with_passphrase, encrypt_with_passphrase, EncryptedBlob, HdError};
-use crate::transaction::Transaction;
+use crate::mempool::Mempool;
+use crate::transaction::{OutPoint, Transaction};
+use crate::utxo::{UtxoEntry, UtxoSet};
 use crate::wallet::WalletStore;
 
 /// `redb` tables inside `chain.redb`:
-/// - `meta`: string keys ("network", "tip_height") -> JSON bytes
+/// - `meta`: string keys ("network", "utxo_tip_hash") -> bytes
 /// - `blocks`: block height (`u64`) -> serialized `Block` bytes
 /// - `mempool`: txid (`&[u8]`) -> serialized `Transaction` bytes
+/// - `utxos`: serialized `OutPoint` (36 bytes: txid || big-endian vout) -> serialized `UtxoEntry` bytes
+/// - `block_hash_index`: block header `Hash256` (32 bytes) -> block height (`u64`)
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const BLOCKS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
 const MEMPOOL_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("mempool");
+const UTXO_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("utxos");
+const BLOCK_HASH_INDEX_TABLE: TableDefinition<&[u8], u64> = TableDefinition::new("block_hash_index");
+
+fn encode_outpoint(op: &OutPoint) -> [u8; 36] {
+    let mut key = [0u8; 36];
+    key[..32].copy_from_slice(&op.txid);
+    key[32..36].copy_from_slice(&op.vout.to_be_bytes());
+    key
+}
+
+fn decode_outpoint(bytes: &[u8]) -> Result<OutPoint, StorageError> {
+    if bytes.len() != 36 {
+        return Err(StorageError::Db(format!(
+            "invalid OutPoint key length in UTXO_TABLE: expected 36, got {}",
+            bytes.len()
+        )));
+    }
+    let mut txid = [0u8; 32];
+    txid.copy_from_slice(&bytes[..32]);
+    let mut vout_bytes = [0u8; 4];
+    vout_bytes.copy_from_slice(&bytes[32..36]);
+    Ok(OutPoint::new(txid, u32::from_be_bytes(vout_bytes)))
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -203,38 +230,97 @@ impl Storage {
             let mut blocks_tbl = write_txn
                 .open_table(BLOCKS_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
+            let mut hash_idx_tbl = write_txn
+                .open_table(BLOCK_HASH_INDEX_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
 
             // Remove any stale blocks above the new chain tip (in case of a reorg to a shorter height).
             let new_len = chain.blocks.len() as u64;
-            let stale_heights: Vec<u64> = blocks_tbl
+            let stale_entries: Vec<(u64, Vec<u8>)> = blocks_tbl
                 .range(new_len..)
                 .map_err(|e| StorageError::Db(e.to_string()))?
                 .map(|res| {
-                    res.map(|(k, _)| k.value())
+                    res.map(|(k, v)| (k.value(), v.value().to_vec()))
                         .map_err(|e| StorageError::Db(e.to_string()))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            for h in stale_heights {
+            for (h, raw_block) in stale_entries {
                 blocks_tbl
                     .remove(h)
                     .map_err(|e| StorageError::Db(e.to_string()))?;
+                if let Ok(old_block) = serde_json::from_slice::<Block>(&raw_block) {
+                    let old_hash = old_block.hash();
+                    hash_idx_tbl
+                        .remove(old_hash.as_slice())
+                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                }
             }
 
-            // Write blocks (skip rewriting existing unchanged blocks by comparing serialized bytes only on reorg;
-            // for fast normal growth, check existing tip hash or write only missing heights from tip downward).
+            // Write blocks incrementally from tip downward, keeping BLOCK_HASH_INDEX_TABLE in sync.
             for block in chain.blocks.iter().rev() {
                 let encoded = serde_json::to_vec(block)?;
-                let already_same = blocks_tbl
+                let existing_bytes = blocks_tbl
                     .get(block.height)
                     .map_err(|e| StorageError::Db(e.to_string()))?
-                    .map(|existing| existing.value() == encoded.as_slice())
-                    .unwrap_or(false);
-                if already_same {
+                    .map(|existing| existing.value().to_vec());
+                if existing_bytes.as_deref() == Some(encoded.as_slice()) {
                     // Since blocks are hash-linked, once an ancestor matches identically, all lower heights match too.
                     break;
                 }
+                if let Some(old_bytes) = existing_bytes {
+                    if let Ok(old_block) = serde_json::from_slice::<Block>(&old_bytes) {
+                        let old_hash = old_block.hash();
+                        hash_idx_tbl
+                            .remove(old_hash.as_slice())
+                            .map_err(|e| StorageError::Db(e.to_string()))?;
+                    }
+                }
                 blocks_tbl
                     .insert(block.height, encoded.as_slice())
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+                let block_hash = block.hash();
+                hash_idx_tbl
+                    .insert(block_hash.as_slice(), block.height)
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+            }
+
+            // Backfill BLOCK_HASH_INDEX_TABLE if upgrading from a legacy DB or recovering from mismatch.
+            if hash_idx_tbl
+                .len()
+                .map_err(|e| StorageError::Db(e.to_string()))?
+                != chain.blocks.len() as u64
+            {
+                drop(hash_idx_tbl);
+                let _ = write_txn.delete_table(BLOCK_HASH_INDEX_TABLE);
+                let mut rebuilt_idx = write_txn
+                    .open_table(BLOCK_HASH_INDEX_TABLE)
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+                for block in &chain.blocks {
+                    let block_hash = block.hash();
+                    rebuilt_idx
+                        .insert(block_hash.as_slice(), block.height)
+                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                }
+            }
+
+            // Persist the current UTXO set and tip hash atomically inside the same write transaction.
+            let _ = write_txn.delete_table(UTXO_TABLE);
+            let mut utxo_tbl = write_txn
+                .open_table(UTXO_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            for (op, entry) in &chain.utxo_set.utxos {
+                let key = encode_outpoint(op);
+                let encoded = serde_json::to_vec(entry)?;
+                utxo_tbl
+                    .insert(key.as_slice(), encoded.as_slice())
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+            }
+            if let Some(tip) = chain.blocks.last() {
+                let tip_hash = tip.hash();
+                meta.insert("utxo_tip_hash", tip_hash.as_slice())
+                    .map_err(|e| StorageError::Db(e.to_string()))?;
+            } else {
+                meta.remove("utxo_tip_hash")
                     .map_err(|e| StorageError::Db(e.to_string()))?;
             }
 
@@ -320,8 +406,19 @@ impl Storage {
             }).collect()
     }
 
-    /// Load and verify the blockchain from `chain.redb` (automatically migrating legacy `chain.json` if present).
+    /// Load the blockchain from `chain.redb` (automatically migrating legacy `chain.json` if present).
+    /// Uses the persisted `UTXO_TABLE` fast path when `meta["utxo_tip_hash"]` matches the chain tip,
+    /// falling back transparently to full cryptographic replay from Genesis on legacy DBs.
     pub fn load_chain(&self) -> Result<Blockchain, StorageError> {
+        self.load_chain_inner(false)
+    }
+
+    /// Load the blockchain from `chain.redb` with full cryptographic replay and verification from Genesis.
+    pub fn load_chain_verified(&self) -> Result<Blockchain, StorageError> {
+        self.load_chain_inner(true)
+    }
+
+    fn load_chain_inner(&self, verify_full: bool) -> Result<Blockchain, StorageError> {
         if !self.db_path().exists() && self.legacy_chain_path().exists() {
             return self.migrate_legacy_json();
         }
@@ -369,6 +466,35 @@ impl Storage {
             let (_, val) = entry.map_err(|e| StorageError::Db(e.to_string()))?;
             let tx: Transaction = serde_json::from_slice(val.value())?;
             mempool.push(tx);
+        }
+
+        if !verify_full {
+            if let Some(tip_hash) = blocks.last().map(Block::hash) {
+                let utxo_tip_matches = meta
+                    .get("utxo_tip_hash")
+                    .map_err(|e| StorageError::Db(e.to_string()))?
+                    .map(|v| v.value() == tip_hash.as_slice())
+                    .unwrap_or(false);
+                if utxo_tip_matches {
+                    if let Ok(utxo_tbl) = read_txn.open_table(UTXO_TABLE) {
+                        let mut utxos = BTreeMap::new();
+                        for entry in utxo_tbl
+                            .iter()
+                            .map_err(|e| StorageError::Db(e.to_string()))?
+                        {
+                            let (k, v) = entry.map_err(|e| StorageError::Db(e.to_string()))?;
+                            let op = decode_outpoint(k.value())?;
+                            let utxo_entry: UtxoEntry = serde_json::from_slice(v.value())?;
+                            utxos.insert(op, utxo_entry);
+                        }
+                        let utxo_set = UtxoSet::from_map(utxos);
+                        let mut chain =
+                            Blockchain::from_trusted_parts(network, blocks, utxo_set, Mempool::new())?;
+                        chain.requeue_mempool_txs(mempool);
+                        return Ok(chain);
+                    }
+                }
+            }
         }
 
         Ok(Blockchain::from_parts(network, blocks, mempool)?)
@@ -489,6 +615,149 @@ mod storage_security_tests {
         storage.write_atomic(&target, r#"{"format":"plain"}"#).unwrap();
         let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn utxo_table_round_trip_matches_load_chain_verified() {
+        use crate::crypto::AddressType;
+        use crate::wallet::Wallet;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "the-coin-storage-utxo-rt-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let storage = Storage::new(&tmp_dir);
+
+        let net = Network::Regtest;
+        let alice = Wallet::generate(None, AddressType::Segwit, net);
+        let bob = Wallet::generate(None, AddressType::Taproot, net);
+        let (mut chain, _) = Blockchain::init_genesis(&alice.address, net).unwrap();
+
+        // Mine past coinbase maturity so Alice can spend a coinbase output.
+        let maturity = net.params().coinbase_maturity;
+        for _ in 0..=maturity {
+            chain.mine_block(&alice.address).unwrap();
+        }
+
+        // Spend a confirmed UTXO to Bob and confirm it in the next block.
+        chain
+            .create_and_queue_tx(&alice, &bob.address, 50_000, 1_000, true, 0, None)
+            .unwrap();
+        chain.mine_block(&alice.address).unwrap();
+
+        // Also leave one pending mempool transaction to verify mempool round-trip.
+        let pending_tx = chain
+            .create_and_queue_tx(&alice, &bob.address, 25_000, 1_000, false, 0, None)
+            .unwrap();
+
+        storage.save_chain(&chain).unwrap();
+
+        // Verify UTXO_TABLE, BLOCK_HASH_INDEX_TABLE, and meta["utxo_tip_hash"] are persisted.
+        {
+            let db = storage.open_db().unwrap();
+            let read_txn = db.begin_read().unwrap();
+            let meta = read_txn.open_table(META_TABLE).unwrap();
+            let tip_hash = chain.tip().unwrap().hash();
+            assert_eq!(
+                meta.get("utxo_tip_hash").unwrap().unwrap().value(),
+                tip_hash.as_slice()
+            );
+            let utxo_tbl = read_txn.open_table(UTXO_TABLE).unwrap();
+            assert_eq!(utxo_tbl.len().unwrap(), chain.utxo_set.len() as u64);
+            let idx_tbl = read_txn.open_table(BLOCK_HASH_INDEX_TABLE).unwrap();
+            assert_eq!(idx_tbl.len().unwrap(), chain.blocks.len() as u64);
+            for (h, blk) in chain.blocks.iter().enumerate() {
+                let bh = blk.hash();
+                assert_eq!(idx_tbl.get(bh.as_slice()).unwrap().unwrap().value(), h as u64);
+            }
+        }
+
+        let fast = storage.load_chain().unwrap();
+        let verified = storage.load_chain_verified().unwrap();
+
+        assert_eq!(fast.network, verified.network);
+        assert_eq!(fast.blocks.len(), verified.blocks.len());
+        assert_eq!(fast.tip().unwrap().hash(), verified.tip().unwrap().hash());
+        assert_eq!(fast.utxo_set, verified.utxo_set);
+        assert_eq!(fast.next_bits(), verified.next_bits());
+        assert_eq!(fast.emission_status(), verified.emission_status());
+        assert_eq!(fast.mempool.len(), verified.mempool.len());
+        assert!(fast.mempool.transactions().iter().any(|t| t.txid() == pending_tx.txid()));
+        for (h, blk) in verified.blocks.iter().enumerate() {
+            let bh = blk.hash();
+            assert_eq!(fast.height_by_hash(&bh), Some(h));
+            assert_eq!(fast.block_by_hash(&bh).unwrap().hash(), bh);
+        }
+
+        storage.evict_db_from_pool().unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn legacy_db_without_utxo_table_or_mismatched_tip_falls_back_to_full_replay() {
+        use crate::crypto::AddressType;
+        use crate::wallet::Wallet;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "the-coin-storage-legacy-fb-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let storage = Storage::new(&tmp_dir);
+
+        let net = Network::Regtest;
+        let miner = Wallet::generate(None, AddressType::Segwit, net);
+        let (mut chain, _) = Blockchain::init_genesis(&miner.address, net).unwrap();
+        for _ in 0..3 {
+            chain.mine_block(&miner.address).unwrap();
+        }
+        storage.save_chain(&chain).unwrap();
+
+        // Case 1: Legacy DB without UTXO_TABLE, BLOCK_HASH_INDEX_TABLE, or utxo_tip_hash.
+        {
+            let db = storage.open_db().unwrap();
+            let write_txn = db.begin_write().unwrap();
+            {
+                let mut meta = write_txn.open_table(META_TABLE).unwrap();
+                meta.remove("utxo_tip_hash").unwrap();
+            }
+            let _ = write_txn.delete_table(UTXO_TABLE);
+            let _ = write_txn.delete_table(BLOCK_HASH_INDEX_TABLE);
+            write_txn.commit().unwrap();
+        }
+
+        let legacy_loaded = storage.load_chain().unwrap();
+        let verified = storage.load_chain_verified().unwrap();
+        assert_eq!(legacy_loaded.utxo_set, verified.utxo_set);
+        assert_eq!(legacy_loaded.blocks.len(), verified.blocks.len());
+        assert_eq!(
+            legacy_loaded.height_by_hash(&verified.tip().unwrap().hash()),
+            Some(verified.blocks.len() - 1)
+        );
+
+        // Case 2: Mismatched utxo_tip_hash with empty/stale UTXO_TABLE must fall back to full replay.
+        storage.save_chain(&legacy_loaded).unwrap();
+        {
+            let db = storage.open_db().unwrap();
+            let write_txn = db.begin_write().unwrap();
+            {
+                let mut meta = write_txn.open_table(META_TABLE).unwrap();
+                meta.insert("utxo_tip_hash", [0xffu8; 32].as_slice()).unwrap();
+            }
+            let _ = write_txn.delete_table(UTXO_TABLE);
+            {
+                let _utxo_tbl = write_txn.open_table(UTXO_TABLE).unwrap();
+            }
+            write_txn.commit().unwrap();
+        }
+
+        let fallback_loaded = storage.load_chain().unwrap();
+        assert_eq!(fallback_loaded.utxo_set, verified.utxo_set);
+        assert_eq!(fallback_loaded.utxo_set.len(), chain.utxo_set.len());
+
+        storage.evict_db_from_pool().unwrap();
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

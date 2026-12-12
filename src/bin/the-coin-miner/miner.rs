@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use the_coin::block::{current_unix_timestamp, Block, BlockHeader};
 use the_coin::blockchain::Blockchain;
-use the_coin::constants::{block_subsidy, format_coins, Network};
+use the_coin::constants::{block_subsidy, format_coins, Network, MAX_FUTURE_BLOCK_TIME_SECS};
 use the_coin::difficulty::{bits_to_target, U256};
 use the_coin::merkle::compute_witness_commitment;
 use the_coin::network::{
@@ -29,6 +29,8 @@ pub struct LogEntry {
 
 pub struct MinerState {
     pub running: Arc<AtomicBool>,
+    pub active_session: Arc<AtomicU64>,
+    pub current_stop_flag: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub threads: Arc<AtomicU64>,
     pub max_threads: usize,
     pub hashes_total: Arc<AtomicU64>,
@@ -51,6 +53,8 @@ impl MinerState {
         let default_threads = (max_threads / 2).clamp(1, 16) as u64;
         Self {
             running: Arc::new(AtomicBool::new(false)),
+            active_session: Arc::new(AtomicU64::new(0)),
+            current_stop_flag: Arc::new(Mutex::new(None)),
             threads: Arc::new(AtomicU64::new(default_threads)),
             max_threads,
             hashes_total: Arc::new(AtomicU64::new(0)),
@@ -92,6 +96,40 @@ impl MinerState {
             hist.pop_front();
         }
         hist.push_back(hps);
+    }
+
+    /// Atomically start a new mining session with a monotonic `session_id` and dedicated `stop_flag`.
+    /// Returns `None` if a session is already marked running.
+    pub fn start_session(&self) -> Option<(u64, Arc<AtomicBool>)> {
+        let mut guard = self.current_stop_flag.lock().unwrap();
+        if self.running.load(Ordering::SeqCst) {
+            return None;
+        }
+        let session_id = self.active_session.fetch_add(1, Ordering::SeqCst) + 1;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        *guard = Some(Arc::clone(&stop_flag));
+        self.running.store(true, Ordering::SeqCst);
+        Some((session_id, stop_flag))
+    }
+
+    /// Cancel only the currently active mining session (if any).
+    pub fn stop_session(&self) {
+        let mut guard = self.current_stop_flag.lock().unwrap();
+        if let Some(flag) = guard.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.running.store(false, Ordering::SeqCst);
+        self.hashrate_hps.store(0, Ordering::Relaxed);
+    }
+
+    /// Called when a mining loop exits. Clears `running` ONLY if no newer session has started.
+    pub fn finish_session(&self, session_id: u64) {
+        let mut guard = self.current_stop_flag.lock().unwrap();
+        if self.active_session.load(Ordering::SeqCst) == session_id {
+            *guard = None;
+            self.running.store(false, Ordering::SeqCst);
+            self.hashrate_hps.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -181,16 +219,18 @@ pub fn run_miner_loop(
     chain: Arc<Mutex<Blockchain>>,
     miner: Arc<MinerState>,
     peer_connected: Arc<AtomicBool>,
+    session_id: u64,
+    stop_flag: Arc<AtomicBool>,
 ) {
-    // Spawn a real-time 500ms hashrate sampler while mining is active.
-    let sampler_running = Arc::clone(&miner.running);
+    // Spawn a real-time 500ms hashrate sampler tied strictly to this session's stop_flag.
+    let sampler_stop = Arc::clone(&stop_flag);
     let sampler_miner = Arc::clone(&miner);
     let sampler_handle = thread::spawn(move || {
         let mut last_hashes = sampler_miner.hashes_total.load(Ordering::Relaxed);
         let mut last_time = Instant::now();
-        while sampler_running.load(Ordering::Relaxed) {
+        while !sampler_stop.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(500));
-            if !sampler_running.load(Ordering::Relaxed) {
+            if sampler_stop.load(Ordering::Relaxed) {
                 break;
             }
             let now = Instant::now();
@@ -204,10 +244,12 @@ pub fn run_miner_loop(
                 last_time = now;
             }
         }
-        sampler_miner.hashrate_hps.store(0, Ordering::Relaxed);
+        if sampler_miner.active_session.load(Ordering::SeqCst) == session_id {
+            sampler_miner.hashrate_hps.store(0, Ordering::Relaxed);
+        }
     });
 
-    while miner.running.load(Ordering::Relaxed) {
+    while !stop_flag.load(Ordering::Relaxed) {
         let threads = miner
             .threads
             .load(Ordering::Relaxed)
@@ -329,16 +371,16 @@ pub fn run_miner_loop(
 
         // 2. Background stale-tip watcher so we never waste hashes on an outdated block height.
         let watcher_handle = if let Some(p_watch) = peer.clone() {
-            let w_running = Arc::clone(&miner.running);
+            let w_stop = Arc::clone(&stop_flag);
             let w_done = Arc::clone(&round_done);
             let w_stale = Arc::clone(&stale_tip);
             let w_connected = Arc::clone(&peer_connected);
             Some(thread::spawn(move || {
                 let mut elapsed_ms = 0u64;
-                while w_running.load(Ordering::Relaxed) && !w_done.load(Ordering::Relaxed) {
+                while !w_stop.load(Ordering::Relaxed) && !w_done.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(250));
                     elapsed_ms += 250;
-                    if elapsed_ms >= 8000 {
+                    if elapsed_ms >= 3000 {
                         elapsed_ms = 0;
                         if peer_has_heavier_tip(&p_watch, network, local_work) {
                             w_connected.store(true, Ordering::Relaxed);
@@ -366,49 +408,66 @@ pub fn run_miner_loop(
             let mut nonce = tid as u64;
             let stride = threads as u64;
 
-            let running = Arc::clone(&miner.running);
+            let worker_stop = Arc::clone(&stop_flag);
             let round_done = Arc::clone(&round_done);
             let round_hashes = Arc::clone(&round_hashes);
             let total_hashes = Arc::clone(&miner.hashes_total);
             let winner = Arc::clone(&winner);
 
             handles.push(thread::spawn(move || {
-                let mut batch: u64 = 0;
-                while running.load(Ordering::Relaxed) && !round_done.load(Ordering::Relaxed) {
-                    tail[16..24].copy_from_slice(&nonce.to_le_bytes());
+                const HASH_BATCH_SIZE: u64 = 4096;
+                let mut last_ts_refresh = Instant::now();
+                'outer: while !worker_stop.load(Ordering::Relaxed)
+                    && !round_done.load(Ordering::Relaxed)
+                {
+                    let mut done_in_batch: u64 = 0;
+                    for _ in 0..HASH_BATCH_SIZE {
+                        tail[16..24].copy_from_slice(&nonce.to_le_bytes());
 
-                    let mut h1 = midstate.clone();
-                    h1.update(tail);
-                    let first = h1.finalize();
-                    let second = Sha256::digest(first);
-                    let hash_bytes: [u8; 32] = second.into();
+                        let mut h1 = midstate.clone();
+                        h1.update(tail);
+                        let first = h1.finalize();
+                        let second = Sha256::digest(first);
+                        let hash_bytes: [u8; 32] = second.into();
 
-                    batch += 1;
-                    if hash_meets_u256_target(&hash_bytes, &target) {
-                        hdr.nonce = nonce;
-                        // Double-check against canonical header hash before declaring victory.
-                        if hdr.has_valid_pow() && !round_done.swap(true, Ordering::SeqCst) {
-                            *winner.lock().unwrap() = Some(hdr);
+                        done_in_batch += 1;
+                        if hash_meets_u256_target(&hash_bytes, &target) {
+                            hdr.nonce = nonce;
+                            // Double-check against canonical header hash before declaring victory.
+                            if hdr.has_valid_pow() && !round_done.swap(true, Ordering::SeqCst) {
+                                *winner.lock().unwrap() = Some(hdr);
+                            }
+                            round_hashes.fetch_add(done_in_batch, Ordering::Relaxed);
+                            total_hashes.fetch_add(done_in_batch, Ordering::Relaxed);
+                            break 'outer;
                         }
-                        break;
+
+                        let (next_nonce, wrapped) = nonce.overflowing_add(stride);
+                        nonce = next_nonce;
+                        if wrapped {
+                            let now = current_unix_timestamp();
+                            let max_ts =
+                                now.saturating_add(MAX_FUTURE_BLOCK_TIME_SECS.saturating_sub(60));
+                            hdr.timestamp = now.max(hdr.timestamp.saturating_add(1)).min(max_ts);
+                            tail[4..12].copy_from_slice(&hdr.timestamp.to_le_bytes());
+                            last_ts_refresh = Instant::now();
+                        }
                     }
 
-                    let (next_nonce, wrapped) = nonce.overflowing_add(stride);
-                    nonce = next_nonce;
-                    if wrapped {
-                        hdr.timestamp = current_unix_timestamp().max(hdr.timestamp + 1);
-                        tail[4..12].copy_from_slice(&hdr.timestamp.to_le_bytes());
-                    }
+                    round_hashes.fetch_add(done_in_batch, Ordering::Relaxed);
+                    total_hashes.fetch_add(done_in_batch, Ordering::Relaxed);
 
-                    if batch >= 4096 {
-                        round_hashes.fetch_add(batch, Ordering::Relaxed);
-                        total_hashes.fetch_add(batch, Ordering::Relaxed);
-                        batch = 0;
+                    if last_ts_refresh.elapsed() >= Duration::from_secs(15) {
+                        let now = current_unix_timestamp();
+                        let max_ts =
+                            now.saturating_add(MAX_FUTURE_BLOCK_TIME_SECS.saturating_sub(60));
+                        let new_ts = now.max(hdr.timestamp).min(max_ts);
+                        if new_ts != hdr.timestamp {
+                            hdr.timestamp = new_ts;
+                            tail[4..12].copy_from_slice(&hdr.timestamp.to_le_bytes());
+                        }
+                        last_ts_refresh = Instant::now();
                     }
-                }
-                if batch > 0 {
-                    round_hashes.fetch_add(batch, Ordering::Relaxed);
-                    total_hashes.fetch_add(batch, Ordering::Relaxed);
                 }
             }));
         }
@@ -495,9 +554,9 @@ pub fn run_miner_loop(
         }
     }
 
-    miner.running.store(false, Ordering::SeqCst);
-    miner.hashrate_hps.store(0, Ordering::Relaxed);
+    stop_flag.store(true, Ordering::SeqCst);
     let _ = sampler_handle.join();
+    miner.finish_session(session_id);
 }
 
 #[cfg(test)]
@@ -533,6 +592,34 @@ mod tests {
                 hash_meets_target(&second, hdr.bits)
             );
         }
+    }
+
+    #[test]
+    fn rapid_stop_start_session_isolation_prevents_stale_loop_clearing_running() {
+        let state = MinerState::new();
+        let (s1, stop1) = state.start_session().expect("session 1 starts");
+        assert!(state.running.load(Ordering::SeqCst));
+        assert!(!stop1.load(Ordering::SeqCst));
+        assert!(state.start_session().is_none(), "double start rejected");
+
+        // Stop session 1 and immediately start session 2 before session 1's loop finishes exiting.
+        state.stop_session();
+        assert!(stop1.load(Ordering::SeqCst));
+        assert!(!state.running.load(Ordering::SeqCst));
+
+        let (s2, stop2) = state.start_session().expect("session 2 starts");
+        assert!(s2 > s1);
+        assert!(state.running.load(Ordering::SeqCst));
+        assert!(!stop2.load(Ordering::SeqCst));
+
+        // Exiting session 1 calls finish_session(s1) — must NOT clear running or stop session 2!
+        state.finish_session(s1);
+        assert!(state.running.load(Ordering::SeqCst));
+        assert!(!stop2.load(Ordering::SeqCst));
+
+        // Finishing session 2 cleanly clears running.
+        state.finish_session(s2);
+        assert!(!state.running.load(Ordering::SeqCst));
     }
 }
 

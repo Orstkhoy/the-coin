@@ -828,6 +828,7 @@ struct AppContext {
     storage: Storage,
     wallet_dir: PathBuf,
     explorer_url: Option<String>,
+    rpc_url: Option<String>,
     offline: bool,
     peer: Option<String>,
     auth_token: String,
@@ -846,6 +847,8 @@ impl AppContext {
             ChainBackend::Offline
         } else if let Some(ref url) = self.explorer_url {
             ChainBackend::ExplorerHttp(url.clone())
+        } else if let Some(ref url) = self.rpc_url {
+            ChainBackend::JsonRpc(url.clone())
         } else if let Some(ref peer) = self.peer {
             ChainBackend::P2pPeer {
                 storage: self.storage.clone(),
@@ -1034,8 +1037,9 @@ fn main() {
         })
     };
 
+    let rpc_url = cli.rpc_url.clone();
     let explorer_url = cli.explorer_url.or_else(|| {
-        if !cli.offline && network == Network::Mainnet && !storage.chain_exists() {
+        if !cli.offline && rpc_url.is_none() && network == Network::Mainnet && !storage.chain_exists() {
             Some(DEFAULT_EXPLORER_URL.into())
         } else {
             None
@@ -1052,6 +1056,7 @@ fn main() {
         storage,
         wallet_dir,
         explorer_url: explorer_url.clone(),
+        rpc_url: rpc_url.clone(),
         offline: cli.offline,
         peer: peer.clone(),
         auth_token: auth_token.clone(),
@@ -1064,7 +1069,7 @@ fn main() {
         closing_since_ms: Arc::new(AtomicU64::new(0)),
     });
 
-    if !cli.offline && explorer_url.is_none() {
+    if !cli.offline && explorer_url.is_none() && rpc_url.is_none() {
         if let Some(ref p) = peer {
             let _lock = ctx.chain_lock.lock().unwrap();
             if let Ok(mut chain) = ctx.storage.load_chain() {
@@ -1100,6 +1105,9 @@ fn main() {
     }
     if let Some(ref ex) = explorer_url {
         println!("  Standalone Explorer: {ex}");
+    }
+    if let Some(ref rpc) = rpc_url {
+        println!("  JSON-RPC Endpoint: {rpc}");
     }
     println!("  Vault Dir: {}", ctx.wallet_dir.display());
     println!("================================================================");
@@ -2140,6 +2148,7 @@ fn build_state(ctx: &AppContext) -> Value {
         "network": format!("{:?}", ctx.network),
         "peer": ctx.peer,
         "explorer_url": ctx.explorer_url,
+        "rpc_url": ctx.rpc_url,
         "offline": ctx.offline,
         "height": height,
         "difficulty": difficulty,

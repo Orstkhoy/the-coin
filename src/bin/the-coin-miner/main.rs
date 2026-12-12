@@ -38,7 +38,14 @@ use the_coin::wallet::{Wallet, WalletStore};
 use miner::{run_miner_loop, MinerState};
 
 const APP_HTML: &str = include_str!("app.html");
-const EXPLORER_URL: &str = "https://the-coin-mainnet-production.up.railway.app/";
+const MAINNET_EXPLORER_URL: &str = "https://the-coin-mainnet-production.up.railway.app/";
+
+fn default_explorer_url(network: Network) -> String {
+    match network {
+        Network::Mainnet => MAINNET_EXPLORER_URL.to_string(),
+        Network::Testnet | Network::Regtest => "http://127.0.0.1:8080/".to_string(),
+    }
+}
 const MAX_CONCURRENT_HTTP: usize = 32;
 
 struct HttpConnGuard(Arc<AtomicUsize>);
@@ -100,13 +107,25 @@ struct Cli {
     #[arg(long)]
     peer: Option<String>,
 
+    /// Optional custom Block Explorer URL override (defaults based on --network).
+    #[arg(long)]
+    explorer_url: Option<String>,
+
     /// Do not auto-open the desktop window (for headless/browser-only usage).
     #[arg(long)]
     headless: bool,
 }
 
+struct WalletStateCache {
+    key: (String, usize, usize), // (tip_hash, mempool_len, wallet_count)
+    wallets_json: Vec<Value>,
+    portfolio: BalanceBreakdown,
+    activity_json: Vec<Value>,
+}
+
 struct AppContext {
     network: Network,
+    explorer_url: String,
     storage: Storage,
     chain: Arc<Mutex<Blockchain>>,
     peer: Option<String>,
@@ -116,6 +135,8 @@ struct AppContext {
     unlock_backoff: Mutex<(u32, Option<Instant>)>,
     /// In-memory cache of the unlocked WalletStore so 1-second UI polls never re-run 100k PBKDF2 rounds.
     cached_wallets: Mutex<Option<WalletStore>>,
+    /// Cached wallet balances & activity keyed by `(tip_hash, mempool_len, wallet_count)` so `/api/state` is O(1) between blocks.
+    wallet_cache: Mutex<Option<WalletStateCache>>,
     miner: Arc<MinerState>,
     shutdown: Arc<AtomicBool>,
     last_ui_activity_ms: Arc<AtomicU64>,
@@ -133,6 +154,7 @@ impl AppContext {
             .load_wallets(pass.as_deref())
             .map_err(|e| e.to_string())?;
         *self.cached_wallets.lock().unwrap() = Some(store.clone());
+        *self.wallet_cache.lock().unwrap() = None;
         Ok(store)
     }
 
@@ -340,8 +362,13 @@ fn main() {
     OsRng.fill_bytes(&mut token_bytes);
     let auth_token = hex::encode(token_bytes);
 
+    let explorer_url = cli
+        .explorer_url
+        .unwrap_or_else(|| default_explorer_url(network));
+
     let ctx = Arc::new(AppContext {
         network,
+        explorer_url,
         storage,
         chain: Arc::new(Mutex::new(chain_obj)),
         peer: peer.clone(),
@@ -350,6 +377,7 @@ fn main() {
         passphrase: Mutex::new(None),
         unlock_backoff: Mutex::new((0, None)),
         cached_wallets: Mutex::new(initial_wallets),
+        wallet_cache: Mutex::new(None),
         miner: Arc::new(MinerState::new()),
         shutdown: Arc::new(AtomicBool::new(false)),
         last_ui_activity_ms: Arc::new(AtomicU64::new(0)),
@@ -457,13 +485,13 @@ fn main() {
             let now = now_ms();
             let closing = ctx.closing_since_ms.load(Ordering::Relaxed);
             if closing > 0 && now.saturating_sub(closing) >= 4_000 {
-                ctx.miner.running.store(false, Ordering::SeqCst);
+                ctx.miner.stop_session();
                 ctx.shutdown.store(true, Ordering::SeqCst);
                 break;
             }
             let last_seen = ctx.last_ui_activity_ms.load(Ordering::Relaxed);
             if last_seen > 0 && now.saturating_sub(last_seen) >= 30_000 {
-                ctx.miner.running.store(false, Ordering::SeqCst);
+                ctx.miner.stop_session();
                 ctx.shutdown.store(true, Ordering::SeqCst);
                 break;
             }
@@ -474,7 +502,7 @@ fn main() {
         }
     }
 
-    ctx.miner.running.store(false, Ordering::SeqCst);
+    ctx.miner.stop_session();
     ctx.shutdown.store(true, Ordering::SeqCst);
     let _ = server_handle.join();
 }
@@ -1050,6 +1078,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         *guard = Some(req.passphrase);
                     }
                     *ctx.cached_wallets.lock().unwrap() = Some(store);
+                    *ctx.wallet_cache.lock().unwrap() = None;
                     ctx.miner
                         .log("info", format!("Vault unlocked ({count} wallet(s) loaded)."));
                     send_json(
@@ -1089,6 +1118,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 *guard = None;
             }
             *ctx.cached_wallets.lock().unwrap() = None;
+            *ctx.wallet_cache.lock().unwrap() = None;
             ctx.miner.log("info", "Wallet vault locked.");
             send_json(stream, "200 OK", &json!({ "locked": true }));
         }
@@ -1248,6 +1278,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             }
             let _ = ctx.storage.save_chain(&guard);
             drop(guard);
+            *ctx.wallet_cache.lock().unwrap() = None;
 
             let (peer_ack, peer_accepted) = match ctx.peer.as_deref() {
                 Some(p) => match broadcast_tx(p, &tx, ctx.network) {
@@ -1305,10 +1336,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 );
                 return;
             }
-            if ctx.miner.running.swap(true, Ordering::SeqCst) {
+            let Some((session_id, stop_flag)) = ctx.miner.start_session() else {
                 send_json(stream, "200 OK", &json!({ "status": "already_running" }));
                 return;
-            }
+            };
             let threads = req.threads.clamp(1, ctx.miner.max_threads);
             ctx.miner.threads.store(threads as u64, Ordering::Relaxed);
             *ctx.miner.payout_address.lock().unwrap() = to.to_string();
@@ -1323,7 +1354,18 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             let chain = Arc::clone(&ctx.chain);
             let miner = Arc::clone(&ctx.miner);
             let peer_conn = Arc::clone(&ctx.peer_connected);
-            thread::spawn(move || run_miner_loop(net, peer, storage, chain, miner, peer_conn));
+            thread::spawn(move || {
+                run_miner_loop(
+                    net,
+                    peer,
+                    storage,
+                    chain,
+                    miner,
+                    peer_conn,
+                    session_id,
+                    stop_flag,
+                )
+            });
 
             send_json(
                 stream,
@@ -1332,8 +1374,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             );
         }
         ("POST", "/api/miner/stop") => {
-            ctx.miner.running.store(false, Ordering::SeqCst);
-            ctx.miner.hashrate_hps.store(0, Ordering::Relaxed);
+            ctx.miner.stop_session();
             ctx.miner.log("info", "Miner stop requested.");
             send_json(stream, "200 OK", &json!({ "status": "stopping" }));
         }
@@ -1356,7 +1397,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             send_json(stream, "200 OK", &json!({ "opened": dir }));
         }
         ("POST", "/api/quit") => {
-            ctx.miner.running.store(false, Ordering::SeqCst);
+            ctx.miner.stop_session();
             send_json(stream, "200 OK", &json!({ "quitting": true }));
             ctx.shutdown.store(true, Ordering::SeqCst);
         }
@@ -1495,76 +1536,104 @@ fn build_state(ctx: &AppContext) -> Value {
 
         let (hd_on, wlist, portfolio, activity_list) = match &store_opt {
             Some(store) => {
-                let mut wallets_vec: Vec<&Wallet> = store.wallets.values().collect();
-                wallets_vec.sort_by_key(|w| {
-                    let idx = w
-                        .derivation_path
-                        .as_deref()
-                        .and_then(|p| p.rsplit('/').next())
-                        .and_then(|seg| seg.trim_end_matches('\'').parse::<u32>().ok())
-                        .unwrap_or(u32::MAX);
-                    (idx, w.address.clone())
-                });
-                let scripts: Vec<Script> = wallets_vec
-                    .iter()
-                    .map(|w| w.script_pubkey().unwrap_or_default())
-                    .collect();
-                let breakdowns = wallet_balances(&guard, &scripts);
-                let portfolio = sum_balances(&breakdowns);
-
-                let list: Vec<Value> = wallets_vec
-                    .iter()
-                    .zip(breakdowns.iter())
-                    .map(|(w, b)| {
-                        let mut obj = breakdown_json(b);
-                        if let Some(m) = obj.as_object_mut() {
-                            m.insert(
-                                "label".into(),
-                                json!(w.label.clone().unwrap_or_else(|| "Unnamed Wallet".into())),
-                            );
-                            m.insert("address".into(), json!(w.address));
-                            m.insert("address_type".into(), json!(format!("{:?}", w.address_type)));
-                            m.insert("derivation_path".into(), json!(w.derivation_path));
+                let cache_key = (best.clone(), mp_count, store.wallets.len());
+                let cached_hit = {
+                    let cache_guard = ctx.wallet_cache.lock().unwrap();
+                    cache_guard.as_ref().and_then(|c| {
+                        if c.key == cache_key {
+                            Some((
+                                c.wallets_json.clone(),
+                                c.portfolio.clone(),
+                                c.activity_json.clone(),
+                            ))
+                        } else {
+                            None
                         }
-                        obj
                     })
-                    .collect();
-
-                let addr_scripts: Vec<(String, Script)> = wallets_vec
-                    .iter()
-                    .zip(scripts.into_iter())
-                    .map(|(w, s)| (w.address.clone(), s))
-                    .collect();
-                let act: Vec<Value> = if addr_scripts.is_empty() {
-                    Vec::new()
-                } else {
-                    wallet_activity(&guard, &addr_scripts)
-                        .into_iter()
-                        .take(80)
-                        .map(|a| {
-                            json!({
-                                "txid": a.txid,
-                                "kind": a.kind,
-                                "height": a.height,
-                                "timestamp": a.timestamp,
-                                "confirmations": a.confirmations,
-                                "net_units": a.net_units,
-                                "net_formatted": format_signed_coins(a.net_units),
-                                "amount_units": a.amount_units,
-                                "amount_formatted": format_coins(a.amount_units),
-                                "fee_units": a.fee_units,
-                                "fee_formatted": a.fee_units.map(format_coins),
-                                "counterparty": a.counterparty,
-                                "wallet_address": a.wallet_address,
-                                "memo": a.memo,
-                                "maturing_in": a.maturing_in,
-                                "rbf": a.rbf,
-                            })
-                        })
-                        .collect()
                 };
+                if let Some((list, portfolio, act)) = cached_hit {
+                    (store.hd_mnemonic.is_some(), list, portfolio, act)
+                } else {
+                    let mut wallets_vec: Vec<&Wallet> = store.wallets.values().collect();
+                    wallets_vec.sort_by_key(|w| {
+                        let idx = w
+                            .derivation_path
+                            .as_deref()
+                            .and_then(|p| p.rsplit('/').next())
+                            .and_then(|seg| seg.trim_end_matches('\'').parse::<u32>().ok())
+                            .unwrap_or(u32::MAX);
+                        (idx, w.address.clone())
+                    });
+                    let scripts: Vec<Script> = wallets_vec
+                        .iter()
+                        .map(|w| w.script_pubkey().unwrap_or_default())
+                        .collect();
+                    let breakdowns = wallet_balances(&guard, &scripts);
+                    let portfolio = sum_balances(&breakdowns);
 
-                (store.hd_mnemonic.is_some(), list, portfolio, act)
+                    let list: Vec<Value> = wallets_vec
+                        .iter()
+                        .zip(breakdowns.iter())
+                        .map(|(w, b)| {
+                            let mut obj = breakdown_json(b);
+                            if let Some(m) = obj.as_object_mut() {
+                                m.insert(
+                                    "label".into(),
+                                    json!(w.label.clone().unwrap_or_else(|| "Unnamed Wallet".into())),
+                                );
+                                m.insert("address".into(), json!(w.address));
+                                m.insert(
+                                    "address_type".into(),
+                                    json!(format!("{:?}", w.address_type)),
+                                );
+                                m.insert("derivation_path".into(), json!(w.derivation_path));
+                            }
+                            obj
+                        })
+                        .collect();
+
+                    let addr_scripts: Vec<(String, Script)> = wallets_vec
+                        .iter()
+                        .zip(scripts.into_iter())
+                        .map(|(w, s)| (w.address.clone(), s))
+                        .collect();
+                    let act: Vec<Value> = if addr_scripts.is_empty() {
+                        Vec::new()
+                    } else {
+                        wallet_activity(&guard, &addr_scripts)
+                            .into_iter()
+                            .take(80)
+                            .map(|a| {
+                                json!({
+                                    "txid": a.txid,
+                                    "kind": a.kind,
+                                    "height": a.height,
+                                    "timestamp": a.timestamp,
+                                    "confirmations": a.confirmations,
+                                    "net_units": a.net_units,
+                                    "net_formatted": format_signed_coins(a.net_units),
+                                    "amount_units": a.amount_units,
+                                    "amount_formatted": format_coins(a.amount_units),
+                                    "fee_units": a.fee_units,
+                                    "fee_formatted": a.fee_units.map(format_coins),
+                                    "counterparty": a.counterparty,
+                                    "wallet_address": a.wallet_address,
+                                    "memo": a.memo,
+                                    "maturing_in": a.maturing_in,
+                                    "rbf": a.rbf,
+                                })
+                            })
+                            .collect()
+                    };
+
+                    *ctx.wallet_cache.lock().unwrap() = Some(WalletStateCache {
+                        key: cache_key,
+                        wallets_json: list.clone(),
+                        portfolio: portfolio.clone(),
+                        activity_json: act.clone(),
+                    });
+                    (store.hd_mnemonic.is_some(), list, portfolio, act)
+                }
             }
             None => (false, Vec::new(), BalanceBreakdown::default(), Vec::new()),
         };
@@ -1606,7 +1675,7 @@ fn build_state(ctx: &AppContext) -> Value {
 
     json!({
         "network": format!("{:?}", ctx.network),
-        "explorer_url": EXPLORER_URL,
+        "explorer_url": ctx.explorer_url,
         "data_dir": ctx.storage.data_dir().display().to_string(),
         "peer": ctx.peer,
         "peer_connected": ctx.peer_connected.load(Ordering::Relaxed),
@@ -1667,4 +1736,16 @@ fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &st
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_url_defaults_per_network() {
+        assert_eq!(default_explorer_url(Network::Mainnet), MAINNET_EXPLORER_URL);
+        assert_eq!(default_explorer_url(Network::Testnet), "http://127.0.0.1:8080/");
+        assert_eq!(default_explorer_url(Network::Regtest), "http://127.0.0.1:8080/");
+    }
 }

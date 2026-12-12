@@ -10,6 +10,7 @@ import com.thecoin.wallet.crypto.hexToBytes
 import com.thecoin.wallet.crypto.toHex
 import com.thecoin.wallet.network.ExplorerClient
 import com.thecoin.wallet.network.P2pClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -17,6 +18,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
@@ -25,6 +27,7 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 data class MinerLogEntry(
@@ -67,7 +70,9 @@ class CoinMinerEngine(
     val state: StateFlow<MinerTelemetry> = _state.asStateFlow()
 
     private val running = AtomicBoolean(false)
-    private val stale = AtomicBoolean(false)
+    private val activeSessionId = AtomicLong(0L)
+    private val currentSessionStop = AtomicReference<AtomicBoolean?>(null)
+    private val currentRoundStale = AtomicReference<AtomicBoolean?>(null)
     private val hashesCounter = AtomicLong(0)
     private val nonceCursor = AtomicLong(0)
     private var supervisorJob: Job? = null
@@ -75,10 +80,10 @@ class CoinMinerEngine(
 
     fun setThreads(count: Int) {
         val clamped = count.coerceIn(1, maxCores)
-        _state.value = _state.value.copy(threads = clamped)
+        _state.update { it.copy(threads = clamped) }
         if (running.get()) {
             log("info", "Worker thread count updated to $clamped (takes effect on next round)")
-            stale.set(true)
+            currentRoundStale.get()?.set(true)
         }
     }
 
@@ -90,7 +95,12 @@ class CoinMinerEngine(
         }
         if (!running.compareAndSet(false, true)) return
 
-        _state.value = _state.value.copy(running = true, payoutAddress = addr)
+        val sessionId = activeSessionId.incrementAndGet()
+        val sessionStop = AtomicBoolean(false)
+        currentSessionStop.getAndSet(sessionStop)?.set(true)
+        currentRoundStale.getAndSet(null)?.set(true)
+
+        _state.update { it.copy(running = true, payoutAddress = addr) }
         log("info", "Starting ${_state.value.threads}-thread SHA-256d CPU miner -> $addr")
 
         // 500ms live hashrate sampler
@@ -98,31 +108,37 @@ class CoinMinerEngine(
         samplerJob = scope.launch(Dispatchers.Default) {
             var lastHashes = hashesCounter.get()
             var lastTime = System.nanoTime()
-            while (isActive && running.get()) {
+            while (isActive && !sessionStop.get() && activeSessionId.get() == sessionId) {
                 delay(500)
+                if (sessionStop.get() || activeSessionId.get() != sessionId) break
                 val now = System.nanoTime()
                 val cur = hashesCounter.get()
                 val dt = ((now - lastTime) / 1e9).coerceAtLeast(0.05)
                 val hps = ((cur - lastHashes) / dt).toLong().coerceAtLeast(0L)
                 lastHashes = cur
                 lastTime = now
-                val prev = _state.value
-                val hist = (prev.hashrateHistory + hps).takeLast(60)
-                _state.value = prev.copy(
-                    hashrateHps = hps,
-                    peakHashrateHps = maxOf(prev.peakHashrateHps, hps),
-                    totalHashes = cur,
-                    hashrateHistory = hist,
-                )
+                _state.update { prev ->
+                    val hist = (prev.hashrateHistory + hps).takeLast(60)
+                    prev.copy(
+                        hashrateHps = hps,
+                        peakHashrateHps = maxOf(prev.peakHashrateHps, hps),
+                        totalHashes = cur,
+                        hashrateHistory = hist,
+                    )
+                }
             }
-            _state.value = _state.value.copy(hashrateHps = 0)
+            if (activeSessionId.get() == sessionId) {
+                _state.update { it.copy(hashrateHps = 0) }
+            }
         }
 
         supervisorJob?.cancel()
         supervisorJob = scope.launch(Dispatchers.IO) {
-            while (isActive && running.get()) {
+            while (isActive && !sessionStop.get() && activeSessionId.get() == sessionId) {
                 try {
                     val status = explorer.fetchStatus()
+                    if (sessionStop.get() || activeSessionId.get() != sessionId) break
+
                     val nextHeight = status.height + 1
                     val prevHashHex = status.bestHash
                     val bitsHex = status.emission.effectiveBits
@@ -135,34 +151,49 @@ class CoinMinerEngine(
                     val blockTs = maxOf(now, times[times.size / 2] + 1)
                     require(blockTs <= now + 7200) { "Waiting for a permissible block timestamp" }
 
-                    _state.value = _state.value.copy(
-                        targetHeight = nextHeight,
-                        targetBitsHex = bitsHex,
-                    )
+                    if (activeSessionId.get() == sessionId) {
+                        _state.update {
+                            it.copy(
+                                targetHeight = nextHeight,
+                                targetBitsHex = bitsHex,
+                            )
+                        }
+                    }
 
                     val coinbase = buildCoinbase(addr, subsidy, nextHeight)
                     val merkleRoot = coinbase.txid32
                     val prevHash32 = prevHashHex.hexToBytes()
 
-                    stale.set(false)
+                    val roundStale = AtomicBoolean(false)
+                    currentRoundStale.set(roundStale)
                     nonceCursor.set(0L)
                     val foundNonce = AtomicLong(-1L)
 
                     // Background tip watcher: aborts stale round if Mainnet advances
                     val watcher = launch(Dispatchers.IO) {
-                        while (isActive && running.get() && !stale.get() && foundNonce.get() < 0L) {
+                        while (
+                            isActive &&
+                            !sessionStop.get() &&
+                            activeSessionId.get() == sessionId &&
+                            !roundStale.get() &&
+                            foundNonce.get() < 0L
+                        ) {
                             delay(4_000)
+                            if (sessionStop.get() || activeSessionId.get() != sessionId) break
                             val tip = runCatching { p2p.fetchTip() }.getOrNull()
-                            if (tip != null && (tip.height > status.height || tip.hashHex != prevHashHex)) {
+                            if (
+                                tip != null &&
+                                (tip.height > status.height || (tip.height == status.height && tip.hashHex != prevHashHex))
+                            ) {
                                 log("sync", "Network advanced to #${tip.height} — switching block template")
-                                stale.set(true)
+                                roundStale.set(true)
                             }
                         }
                     }
 
                     val nThreads = _state.value.threads.coerceIn(1, maxCores)
                     val workers = (0 until nThreads).map {
-                        thread(start = true, isDaemon = true, name = "coin-miner-$it") {
+                        thread(start = true, isDaemon = true, name = "coin-miner-$sessionId-$it") {
                             mineWorker(
                                 version = 0x2000_0000,
                                 prevHash32 = prevHash32,
@@ -170,15 +201,20 @@ class CoinMinerEngine(
                                 timestamp = blockTs,
                                 bits = bits,
                                 target32 = target32,
+                                sessionStop = sessionStop,
+                                roundStale = roundStale,
                                 foundNonce = foundNonce,
                             )
                         }
                     }
-                    workers.forEach { it.join() }
-                    watcher.cancel()
+                    try {
+                        workers.forEach { it.join() }
+                    } finally {
+                        watcher.cancel()
+                    }
 
                     val winning = foundNonce.get()
-                    if (winning >= 0L && running.get()) {
+                    if (winning >= 0L && !sessionStop.get() && activeSessionId.get() == sessionId) {
                         val headerBytes = CoinWire.header(0x2000_0000, prevHash32, merkleRoot, blockTs, bits, winning)
                         val blockHashHex = CryptoUtils.sha256d(headerBytes).toHex()
                         val blockJson = serializeBlockJson(
@@ -195,11 +231,12 @@ class CoinMinerEngine(
                             .getOrElse { "broadcast error: ${it.message}" }
                         val accepted = ack == "block accepted"
                         if (accepted) {
-                            val cur = _state.value
-                            _state.value = cur.copy(
-                                blocksFound = cur.blocksFound + 1,
-                                earnedUnits = cur.earnedUnits + subsidy,
-                            )
+                            _state.update { cur ->
+                                cur.copy(
+                                    blocksFound = cur.blocksFound + 1,
+                                    earnedUnits = cur.earnedUnits + subsidy,
+                                )
+                            }
                             log(
                                 "mined",
                                 "MINED Block #$nextHeight (${blockHashHex.take(14)}...) | +${formatCoins(subsidy)} | $ack",
@@ -209,8 +246,10 @@ class CoinMinerEngine(
                             log("warn", "Block #$nextHeight rejected by seed: $ack")
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    if (running.get()) {
+                    if (!sessionStop.get() && activeSessionId.get() == sessionId) {
                         log("warn", "Miner sync retry: ${e.message}")
                         delay(3_000)
                     }
@@ -221,10 +260,12 @@ class CoinMinerEngine(
 
     fun stop() {
         if (!running.getAndSet(false)) return
-        stale.set(true)
+        activeSessionId.incrementAndGet()
+        currentSessionStop.getAndSet(null)?.set(true)
+        currentRoundStale.getAndSet(null)?.set(true)
         supervisorJob?.cancel()
         samplerJob?.cancel()
-        _state.value = _state.value.copy(running = false, hashrateHps = 0)
+        _state.update { it.copy(running = false, hashrateHps = 0) }
         log("info", "Miner stopped (${formatHashrate(_state.value.peakHashrateHps)} peak)")
     }
 
@@ -235,16 +276,20 @@ class CoinMinerEngine(
         timestamp: Long,
         bits: Long,
         target32: ByteArray,
+        sessionStop: AtomicBoolean,
+        roundStale: AtomicBoolean,
         foundNonce: AtomicLong,
     ) {
         val md = MessageDigest.getInstance("SHA-256")
+        val firstBuf = ByteArray(32)
+        val secondBuf = ByteArray(32)
         val header = CoinWire.header(version, prevHash32, merkleRoot32, timestamp, bits, 0L)
         val batchSize = 65_536L
 
-        while (running.get() && !stale.get() && foundNonce.get() < 0L) {
+        while (!sessionStop.get() && !roundStale.get() && foundNonce.get() < 0L) {
             val start = nonceCursor.getAndAdd(batchSize)
             if (start < 0L || start > Long.MAX_VALUE - batchSize) {
-                stale.set(true)
+                roundStale.set(true)
                 break
             }
             val end = start + batchSize
@@ -259,21 +304,25 @@ class CoinMinerEngine(
                 header[83] = ((n ushr 24) and 0xFF).toByte()
 
                 md.reset()
-                val first = md.digest(header)
+                md.update(header)
+                md.digest(firstBuf, 0, 32)
                 md.reset()
-                val hash = md.digest(first)
+                md.update(firstBuf)
+                md.digest(secondBuf, 0, 32)
                 localCount++
 
-                if (CryptoUtils.hashMeetsTarget(hash, target32)) {
+                if (CryptoUtils.hashMeetsTarget(secondBuf, target32)) {
                     foundNonce.compareAndSet(-1L, n)
                     break
                 }
-                if ((localCount and 0x3FFF) == 0L && (!running.get() || stale.get() || foundNonce.get() >= 0L)) {
+                if ((localCount and 0x3FFF) == 0L && (sessionStop.get() || roundStale.get() || foundNonce.get() >= 0L)) {
                     break
                 }
                 n++
             }
-            hashesCounter.addAndGet(localCount)
+            if (!sessionStop.get()) {
+                hashesCounter.addAndGet(localCount)
+            }
         }
     }
 
@@ -393,8 +442,9 @@ class CoinMinerEngine(
     }
 
     fun log(level: String, message: String) {
-        val prev = _state.value
-        val next = (prev.logs + MinerLogEntry(level = level, message = message)).takeLast(120)
-        _state.value = prev.copy(logs = next)
+        _state.update { prev ->
+            val next = (prev.logs + MinerLogEntry(level = level, message = message)).takeLast(120)
+            prev.copy(logs = next)
+        }
     }
 }
