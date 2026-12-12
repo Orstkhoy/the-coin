@@ -1,4 +1,4 @@
-# The Coin (`COIN`) v0.8.0
+# The Coin (`COIN`) v0.8.1
 
 A full-featured, ultra-scarce, fair-launch Bitcoin-architecture Layer-1 cryptocurrency built from scratch in Rust — with a **non-custodial iOS & Android LedgerHQ Mobile Wallet (`mobile/`)**, a **native Kotlin + Jetpack Compose Android Miner & Wallet App (`android/`)**, standalone **Desktop Miner & Wallet (`the-coin-miner`)**, **The Coin Studio (`the-coin-wallet`)**, and **Core Full Node & Zero-Knowledge Block Explorer (`the-coin`)**.
 
@@ -114,6 +114,7 @@ cd android
 
 ## Release History
 
+- **`v0.8.1`** — Second full audit hardening release (PR #5): fixes RBF `bump-fee` multi-internal-output preservation, concrete Mainnet/Testnet `audit_rules_height` activation, `sigops_cost_with_prevouts` enforcement, BIP-34 coinbase bounds & BIP-141 witness commitment fixes, incremental `redb` UTXO diff persistence, mempool policy ordering & BIP-125 anti-pinning, Explorer `POST /api/tx` direct P2P relay, Prometheus `/metrics` formatting, RPC concurrency locks + `getblocktemplate` `default_witness_commitment` + `submitblock`, `docker-compose.yml` `--web-listen` fix, Studio vault locks / atomic encryption / Host check / unlocked cache, Android Keystore & lock-race hardening, and Mobile failed-receipt unlock.
 - **`v0.8.0`** — Full security & consensus audit hardening (PR #2), persisted `redb` UTXO table / O(N) mempool overlay / shared node state / Android miner lifecycle overhaul (PR #3), and major feature release (PR #4): `getblocktemplate` RPC, Prometheus `/metrics`, BIP-342 Tapscript opcodes & SigOps cost accounting, Studio batch `send-many` / Send Max / coin control & UTXO freezing / BIP-329 labels / one-click RBF `bump-fee` / `--fee-rate auto`, Mobile Send Max & onboarding QR scanner, and Android wallet rename/delete, custom endpoints & BIP-39 passphrase support.
 - **`v0.7.3`** — Fixed the `mobile-wallet` GitHub Actions release job (`cargo-ndk` + Android SDK/NDK/CMake installation) so `the-coin-mobile-ledger-android-unsigned.apk` builds and publishes cleanly alongside all desktop and Kotlin Android binaries.
 - **`v0.7.2`** — Added the non-custodial **iOS & Android LedgerHQ Mobile Wallet (`mobile/`)** backed by a native Rust FFI/JNI core (`mobile/core`), Ledger BLE hardware signing (`@ledgerhq/react-native-hw-transport-ble`), BIP-388 Wallet Policies, PSBTv0/v2 workbench, BBQr air-gapped QR transfers, SPV Merkle proof verification, and OS Keychain/Keystore biometric security; added workspace CI & Android mobile APK packaging + `.dockerignore`.

@@ -2,6 +2,15 @@
 
 All notable changes to **The Coin (`COIN`)** are documented in this file.
 
+## [0.8.1] - 2026-12-12
+
+### Security & Consensus Hardening (PR #5)
+- **Core Consensus & Script**: Set concrete `audit_rules_height` activation heights (`Some(1)` on Testnet/Regtest, `Some(100_000)` on Mainnet); enforced `sigops_cost_with_prevouts` (P2SH redeemScripts, BIP-341 annex stripping, raw `bitcoin::Script::instructions()`); hardened BIP-141 witness commitment validation and BIP-34 coinbase bounds; normalized `OpFalse`/`PushBytes(vec![])`; fixed Tapscript Schnorr `OP_CHECKSIG`/`OP_CHECKSIGVERIFY` and BIP-342 `OP_CHECKSIGADD`; enforced `MAX_OPS_PER_SCRIPT` and combined stack/altstack caps; allowed `OP_1..OP_16` push-only opcodes in P2SH `script_sig`; cached canonical genesis blocks with `OnceLock`.
+- **Storage, Headers & Mempool**: Incremental `redb` UTXO diff persistence on block append with automatic full-replay fallback on corrupt rows; unique atomic temp files with Unix directory `fsync`; `Weak<Database>` handle pool; $O(1)$ amortized `HeaderChain` `max_timestamp_prefix`; reordered cheap mempool policy checks ahead of signature verification; BIP-125 anti-pinning & Rules 1/2; CPFP-aware eviction and `MAX_BLOCK_SIGOPS_COST` enforcement in `select_for_block`.
+- **P2P, RPC, Explorer & CI/Docker**: Direct `RelayHandle` fixing Explorer `POST /api/tx` P2P gossip drop in `the-coin serve`; fixed Prometheus `/metrics` leading whitespace; per-IP P2P slot caps, DNS-resolved SSRF defense, `GetData` byte budgets, and multi-block fork recovery; serialized RPC chain/wallet writes; added `default_witness_commitment` + `submitblock` to RPC and fixed HTTP/1.1 `\r\n` error framing; fixed `docker-compose.yml` `--web-listen` flag; added `--locked`, Cargo/Gradle caching, and Maven Central retry resilience to CI/release workflows.
+- **Wallet, PSBT & Desktop Studio**: Fixed RBF `bump-fee` silently dropping 2nd+ internal outputs; added mempool overlay to `sync_account`; filtered uneconomical dust UTXOs and improved P2WSH multisig vsize estimation; verified Taproot script-path control-block commitments; enforced BIP-174 `non_witness_utxo` for Legacy inputs; added `ZeroizeOnDrop` across vault/wallet/`SoftwareLedgerDevice`; added Studio `vault_lock`/`wallets_lock`, atomic two-file encryption, `Host` header DNS-rebinding defense, unlocked state caching, unlock backoff, and embedded miner stale-tip/hashrate/`session_id` fixes.
+- **Mobile & Native Android**: Removed silent plaintext fallback on Android Keystore failure; synchronized `WalletVault` with unique atomic temp files and KDF bounds/auto-upgrade; fixed in-flight `refreshAll()` lock race and broadcast TXID mismatch banner; enforced HTTPS-only `ExplorerClient` with 12 MB cap; unified BIP-39 passphrase restore; added Mobile failed-receipt dismiss/auto-pruning, `AsyncStorage` reset cleanup, and Ledger BLE exchange timeouts.
+
 ## [0.8.0] - 2026-12-12
 
 ### Security
