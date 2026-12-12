@@ -37,6 +37,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.thecoin.wallet.crypto.CoinAddress
 import com.thecoin.wallet.crypto.formatCoins
 import com.thecoin.wallet.ui.AppUiState
 import com.thecoin.wallet.ui.components.CoinCard
@@ -68,6 +69,24 @@ fun SendScreen(
     }
 
     val selectedWallet = state.wallets.find { it.wallet.address == fromAddr }
+    val trimmedTo = toAddr.trim()
+    val addressValidation = remember(trimmedTo) {
+        if (trimmedTo.isEmpty()) null else runCatching { CoinAddress.decode(trimmedTo) }
+    }
+    val isAddressValid = addressValidation?.isSuccess == true
+    val isAddressError = addressValidation != null && addressValidation.isFailure
+    val addressFeedback = when {
+        addressValidation == null -> null
+        addressValidation.isSuccess -> when (addressValidation.getOrNull()) {
+            is CoinAddress.DecodedAddress.P2wpkh -> "Valid Native SegWit (P2WPKH) address"
+            is CoinAddress.DecodedAddress.P2wsh -> "Valid SegWit Script (P2WSH) address"
+            is CoinAddress.DecodedAddress.P2tr -> "Valid Taproot (P2TR) address"
+            is CoinAddress.DecodedAddress.P2pkh -> "Valid Legacy (P2PKH) address"
+            is CoinAddress.DecodedAddress.P2sh -> "Valid Script Hash (P2SH) address"
+            null -> null
+        }
+        else -> "Invalid address: ${addressValidation.exceptionOrNull()?.message ?: "unrecognized format"}"
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -123,6 +142,16 @@ fun SendScreen(
                     onValueChange = { toAddr = it; onClearFeedback() },
                     label = { Text("Recipient Address") },
                     placeholder = { Text("coin1q..., coin1p..., or C...") },
+                    isError = isAddressError,
+                    supportingText = addressFeedback?.let { msg ->
+                        {
+                            Text(
+                                text = msg,
+                                color = if (isAddressValid) p.green else p.red,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -197,13 +226,14 @@ fun SendScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = { onPreview(fromAddr, toAddr, amountText, feeRate, sweep, rbf, memo) },
+                        enabled = !state.isSending && fromAddr.isNotBlank() && isAddressValid,
                         modifier = Modifier.weight(1f).height(46.dp),
                         border = BorderStroke(1.dp, p.borderStrong),
                     ) { Text("Preview Fee", color = p.text, fontWeight = FontWeight.Bold) }
 
                     Button(
                         onClick = { onBroadcast(fromAddr, toAddr, amountText, feeRate, sweep, rbf, memo) },
-                        enabled = !state.isSending && fromAddr.isNotBlank(),
+                        enabled = !state.isSending && fromAddr.isNotBlank() && isAddressValid,
                         modifier = Modifier.weight(1f).height(46.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
                     ) {

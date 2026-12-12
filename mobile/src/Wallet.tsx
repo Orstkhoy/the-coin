@@ -1,5 +1,5 @@
 import React,{useEffect,useRef,useState} from 'react';
-import {Pressable,Share,View} from 'react-native';
+import {Alert,Pressable,Share,View} from 'react-native';
 import {ArrowDownLeft,ArrowUpRight,History,LayoutGrid,Settings2,Workflow} from 'lucide-react-native';
 import {Account,Address,addresses,coins,engine,Network,Profile,Review,Secret,Signed} from './engine';
 import {broadcast,connect,discover,endpoint,inspectTx,Snapshot} from './explorer';
@@ -12,12 +12,12 @@ const initial:Journal={receive:0,change:0,receipts:[]};
 type Tab='Wallet'|'Activity'|'Workbench'|'Settings';
 type Screen=Tab|'Receive'|'Send';
 type Draft={review:Review;changeIndex?:number;prior?:string};
-type Props={profile:Profile;config:Config;run:Run;alive:()=>boolean;authorize:()=>Promise<Secret>;configure:(c:Config)=>Promise<void>;switchNetwork:(n:Network)=>void;protect:(biometric:boolean)=>Promise<void>};
-export function Wallet({profile,config,run,alive,authorize,configure,switchNetwork,protect}:Props){
+type Props={profile:Profile;config:Config;run:Run;alive:()=>boolean;authorize:()=>Promise<Secret>;configure:(c:Config)=>Promise<void>;switchNetwork:(n:Network)=>void;protect:(biometric:boolean)=>Promise<void>;onResetWallet:()=>Promise<void>};
+export function Wallet({profile,config,run,alive,authorize,configure,switchNetwork,protect,onResetWallet}:Props){
   const c=useColors(), [screen,go]=useState<Screen>('Wallet');
   const [book,setBook]=useState<Journal>(initial),journal=useRef(initial),ready=useRef(false);
   const [snap,setSnap]=useState<Snapshot>(),[addr,setAddr]=useState<Address>(),[verified,verify]=useState(''),[detail,setDetail]=useState<Awaited<ReturnType<typeof inspectTx>>>();
-  const [to,setTo]=useState(''),[amount,setAmount]=useState(''),[rate,setRate]=useState('2'),[memo,setMemo]=useState(''),[strategy,pick]=useState('CoinSelect'),[rbf,setRbf]=useState(true);
+  const [to,setTo]=useState(''),[amount,setAmount]=useState(''),[sweep,setSweep]=useState(false),[rate,setRate]=useState('2'),[memo,setMemo]=useState(''),[strategy,pick]=useState('CoinSelect'),[rbf,setRbf]=useState(true);
   const [draft,setDraft]=useState<Draft>(),[signed,setSigned]=useState<Signed>(),[blob,setBlob]=useState(''),[other,setOther]=useState(''),[version,setVersion]=useState('v2'),[qr,setQr]=useState(false);
   const [explorer,setExplorer]=useState(config.explorer),[rpc,setRpc]=useState(config.rpc),[backup,setBackup]=useState(''),[exportIndex,setExportIndex]=useState('0'),[change,setChange]=useState(false);
   const [newId,setNewId]=useState(''),[lookup,setLookup]=useState('');
@@ -56,8 +56,8 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
       if(!onChain?.confirmed){const tx=await engine<{spent:string[]}>('transaction',{hex:entry.hex});tx.spent.forEach(op=>reserved.add(op));}
     }
     const utxos=s.utxos.filter(u=>!reserved.has(u.txid+':'+u.vout));
-    const review=await engine<Review>('build',{account:a,utxos,network:net,recipient:to.trim(),amount:amount.trim(),rate:Number(rate),rbf,memo,strategy});
-    const hasChange=review.outputs.length>(memo?2:1);
+    const review=await engine<Review>('build',{account:a,utxos,network:net,recipient:to.trim(),amount:sweep?'':amount.trim(),rate:Number(rate),rbf,memo,strategy,sweep});
+    const hasChange=!sweep&&review.outputs.length>(memo?2:1);
     guard();await save({...journal.current,receive:Math.max(journal.current.receive,s.receive),change:a.next_change_index+(hasChange&&!fixed?1:0)});
     setSnap(s);makeDraft({review,changeIndex:hasChange?a.next_change_index:undefined});
   };
@@ -74,7 +74,7 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
     const recorded=journal.current.receipts.filter(r=>r.txid!==signed.txid);
     // Persist before the request. A timeout may happen after a node has accepted the payment.
     await save({...journal.current,receipts:[receipt,...recorded]});guard();
-    await broadcast(config,signed);guard();setNewId(signed.txid);setSigned(undefined);setDraft(undefined);
+    await broadcast(config,signed);guard();setNewId(signed.txid);setSigned(undefined);setDraft(undefined);setSweep(false);
     go('Activity');await refresh();
   };
   const replace=async(r:Receipt)=>{
@@ -82,13 +82,19 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
     const review=await engine<Review>('bump',{account:acct(),network:net,psbt:r.psbt,previousHex:r.hex,changeIndex:r.changeIndex,rate:Number(rate)});
     makeDraft({review,changeIndex:r.changeIndex,prior:r.txid});
   };
+  const confirmReset=()=>Alert.alert(
+    'Reset / Switch Wallet',
+    `Remove the stored wallet on ${net} from this device so you can create or import a different wallet? Make sure your recovery phrase or key is backed up first.`,
+    [{text:'Cancel',style:'cancel'},{text:'Reset Wallet',style:'destructive',onPress:()=>run(onResetWallet)}]
+  );
   const inspect=(txid:string)=>run(async()=>{const d=await inspectTx(config,txid);guard();setDetail(d);});
   const activity=snap?.activity||[];
+  const spendable=snap?snap.utxos.filter(u=>u.spendable).reduce((s,u)=>s+u.value,0):0;
   const row=(t:(typeof activity)[number])=><Pressable accessibilityRole="button" key={t.txid} onPress={()=>inspect(t.txid)} style={{paddingVertical:12,borderTopWidth:1,borderColor:c.line,gap:5}}>
     <Row>{t.net_units>=0?<ArrowDownLeft color={c.muted} size={16}/>:<ArrowUpRight color={c.muted} size={16}/>}<Txt tone="mono">{coins(t.net_units)} COIN</Txt></Row><Txt tone="muted">{t.confirmed?'Confirmed':'Pending'} · {t.txid.slice(0,14)}…</Txt></Pressable>;
   const primaryTab=screen==='Send'||screen==='Receive'?'Wallet':screen;
   return <><Page key={screen}><Txt tone="title">{screen==='Wallet'?'Portfolio':screen==='Workbench'?'PSBT workbench':screen}</Txt>
-    {screen==='Wallet'&&<><Card><Txt tone="label">SPENDABLE BALANCE</Txt><Txt tone="big">{snap?coins(snap.utxos.filter(u=>u.spendable).reduce((s,u)=>s+u.value,0)):'—'}</Txt><Txt tone="muted">COIN · {profile.kind==='seed'?'Recovery phrase':profile.kind==='ledger'?'Ledger':profile.kind==='wif'?'Imported key':'Watch-only'}</Txt>
+    {screen==='Wallet'&&<><Card><Txt tone="label">SPENDABLE BALANCE</Txt><Txt tone="big">{snap?coins(spendable):'—'}</Txt><Txt tone="muted">COIN · {profile.kind==='seed'?'Recovery phrase':profile.kind==='ledger'?'Ledger':profile.kind==='wif'?'Imported key':'Watch-only'}</Txt>
     <Row><Button primary title="↗  Send" onPress={()=>navigate('Send')}/><Button title="↙  Receive" onPress={()=>navigate('Receive')}/></Row></Card>
     <Card><Txt tone="label">NETWORK</Txt><Row><Txt>{snap?'Block '+snap.height:'Awaiting sync'}</Txt>{snap&&<Txt tone="mono">{snap.rate} units/vB</Txt>}</Row><Button title="Refresh account" onPress={()=>run(refresh)}/></Card>
     <Card><Txt>Recent activity</Txt>{activity.length?activity.slice(0,3).map(row):<Txt tone="muted">{snap?'No transactions found.':'Sync to load transactions.'}</Txt>}</Card></>}
@@ -97,8 +103,14 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
       {profile.kind==='ledger'&&<Button title="Verify on Ledger" onPress={()=>run(async()=>{const r=await ledger<{device:string;coin:string}>(profile.deviceId!,'address',{account:acct(),index:book.receive,change:false});if(r.coin!==addr?.address)throw new Error('Device address differs.');verify('Verified device address '+r.device);})}/>}
       {!!verified&&<Txt tone="mono">{verified}</Txt>}</Card>}
     {screen==='Send'&&<Card><Field label="Recipient address" value={to} set={setTo}/><ScanButton onData={a=>setTo(a.replace(/^coin:/i,'').trim())}/>
-      <Field label="Amount in COIN" value={amount} set={setAmount} keyboardType="decimal-pad" placeholder="0.00000000"/><Field label="Fee rate · base units per vbyte" value={rate} set={setRate} keyboardType="number-pad"/>
-      <Txt tone="label">COIN SELECTION</Txt><Choices items={['CoinSelect','DeepFirst','Merge']} value={strategy} set={pick}/><Toggle title="Allow fee replacement" on={rbf} set={setRbf}/>
+      <View style={{flexDirection:'row',alignItems:'flex-end',gap:10}}>
+        <View style={{flex:1}}><Field label="Amount in COIN" value={sweep&&snap?coins(spendable):amount} set={v=>{setSweep(false);setAmount(v);}} keyboardType="decimal-pad" placeholder="0.00000000"/></View>
+        <Button title="Max" primary={sweep} onPress={()=>{const next=!sweep;setSweep(next);if(next&&snap)setAmount(coins(spendable));}}/>
+      </View>
+      {sweep&&<Txt tone="muted">Max send (sweep): sends all spendable UTXOs{snap?' ('+coins(spendable)+' COIN)':''} minus exact network fee with no change output.</Txt>}
+      <Field label="Fee rate · base units per vbyte" value={rate} set={setRate} keyboardType="number-pad"/>
+      {!sweep&&<><Txt tone="label">COIN SELECTION</Txt><Choices items={['CoinSelect','DeepFirst','Merge']} value={strategy} set={pick}/></>}
+      <Toggle title="Allow fee replacement" on={rbf} set={setRbf}/>
       <Field label="Public memo (optional, 80 bytes)" value={memo} set={setMemo}/><Button primary title="Review payment" onPress={()=>run(build)}/></Card>}
     {screen==='Activity'&&<>{!!newId&&<Card><Txt>Submitted to node</Txt><Txt tone="mono" selectable>{newId}</Txt></Card>}
       <Card><Field label="Inspect transaction ID" value={lookup} set={setLookup}/><Row><Button title="Inspect" onPress={()=>inspect(lookup.trim())}/><Button title="Refresh" onPress={()=>run(refresh)}/></Row>
@@ -121,9 +133,9 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
       {profile.kind==='seed'&&<Button title="Reveal recovery words" onPress={()=>run(async()=>{const s=await authorize();guard();setBackup('phrase' in s?s.phrase:'');})}/>}
       {profile.kind==='seed'&&<><Field label="Child index for WIF export" value={exportIndex} set={setExportIndex} keyboardType="number-pad"/><Toggle title="Export from change chain" on={change} set={setChange}/></>}
       {['seed','wif'].includes(profile.kind)&&<Button title="Reveal private WIF" onPress={()=>run(async()=>{if(profile.kind==='seed'&&(!/^\d+$/.test(exportIndex)||Number(exportIndex)>=2**31))throw new Error('Invalid child index.');const s=await authorize();guard();setBackup(await engine<string>('exportWif',{account:acct(),...s,index:Number(exportIndex||0),change}));})}/>}
-      {!!backup&&<><Txt tone="mono">{backup}</Txt><Button title="Hide backup" onPress={()=>setBackup('')}/></>}</Card></>}
+      {!!backup&&<><Txt tone="mono">{backup}</Txt><Button title="Hide backup" onPress={()=>setBackup('')}/></>}</Card>
+      <Card><Txt>Wallet vault</Txt><Txt tone="muted">Remove the stored wallet on {net} from this device to switch or onboard a different wallet.</Txt><Button title="Reset / Switch Wallet" onPress={confirmReset}/></Card></>}
     </Page><View style={{flexDirection:'row',borderTopWidth:1,borderColor:c.line,backgroundColor:c.card,paddingVertical:6}}>
     {([['Wallet',LayoutGrid],['Activity',History],['Workbench',Workflow],['Settings',Settings2]] as const).map(([name,Icon])=><Pressable key={name} accessibilityRole="tab" accessibilityState={{selected:primaryTab===name}} onPress={()=>navigate(name)} style={{flex:1,minHeight:50,alignItems:'center',justifyContent:'center',gap:4}}>
     <Icon color={primaryTab===name?c.text:c.muted} size={20}/><Txt tone="label" color={primaryTab===name?c.text:c.muted}>{name}</Txt></Pressable>)}</View></>;
 }
-

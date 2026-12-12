@@ -6,7 +6,35 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::crypto::{hash_to_hex, sha256d, Hash256};
 use crate::difficulty::{block_work, hash_meets_target, U256};
 use crate::merkle::{compute_merkle_root_checked, compute_witness_commitment, merkle_root_from_txs};
+use crate::script::{Opcode, Script};
 use crate::transaction::Transaction;
+
+/// Maximum consensus block signature operations cost (BIP141: 80,000 sigop cost units).
+pub const MAX_BLOCK_SIGOPS_COST: usize = 80_000;
+
+fn legacy_script_sigops(script: &Script) -> usize {
+    script
+        .ops
+        .iter()
+        .map(|op| match op {
+            Opcode::OpCheckSig | Opcode::OpCheckSigVerify => 1,
+            Opcode::OpCheckMultiSig | Opcode::OpCheckMultiSigVerify => 20,
+            _ => 0,
+        })
+        .sum()
+}
+
+fn witness_script_sigops(script: &Script) -> usize {
+    script
+        .ops
+        .iter()
+        .map(|op| match op {
+            Opcode::OpCheckSig | Opcode::OpCheckSigVerify | Opcode::OpCheckSigAdd => 1,
+            Opcode::OpCheckMultiSig | Opcode::OpCheckMultiSigVerify => 20,
+            _ => 0,
+        })
+        .sum()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockHeader {
@@ -123,6 +151,55 @@ impl Block {
         88 * 4 + self.transactions.iter().map(Transaction::weight).sum::<usize>()
     }
 
+    /// Compute BIP141-style signature operations cost for the block:
+    /// - Legacy `OP_CHECKSIG` / `OP_CHECKSIGVERIFY`: 1 × 4 = 4
+    /// - Legacy `OP_CHECKMULTISIG` / `OP_CHECKMULTISIGVERIFY`: 20 × 4 = 80
+    /// - Witness / Tapscript sigops: 1 × 1 = 1
+    pub fn sigops_cost(&self) -> usize {
+        let mut cost: usize = 0;
+        for tx in &self.transactions {
+            for out in &tx.outputs {
+                cost = cost.saturating_add(legacy_script_sigops(&out.script_pubkey).saturating_mul(4));
+            }
+            let is_cb = tx.is_coinbase();
+            for inp in &tx.inputs {
+                cost = cost.saturating_add(legacy_script_sigops(&inp.script_sig).saturating_mul(4));
+                if !is_cb && !inp.witness.is_empty() {
+                    let last = inp.witness.last().unwrap();
+                    let is_taproot_control_block = inp.witness.len() >= 2
+                        && last.len() >= 33
+                        && (last.len() - 33) % 32 == 0
+                        && (last[0] & 0xfe) == 0xc0;
+                    if is_taproot_control_block {
+                        let tapscript_bytes = &inp.witness[inp.witness.len() - 2];
+                        let ops = Script::parse_historical_bitcoin_script(
+                            bitcoin::Script::from_bytes(tapscript_bytes),
+                        )
+                        .map(|s| witness_script_sigops(&s))
+                        .unwrap_or(1);
+                        cost = cost.saturating_add(ops);
+                    } else if inp.witness.len() >= 2 {
+                        let witness_ops = Script::parse_historical_bitcoin_script(
+                            bitcoin::Script::from_bytes(last),
+                        )
+                        .map(|s| witness_script_sigops(&s))
+                        .unwrap_or(0);
+                        if witness_ops > 0 {
+                            cost = cost.saturating_add(witness_ops);
+                        } else {
+                            // P2WPKH witness ([sig, pubkey]) counts as 1×1 witness sigop.
+                            cost = cost.saturating_add(1);
+                        }
+                    } else {
+                        // P2TR key-path witness ([schnorr_sig]) counts as 1×1 witness sigop.
+                        cost = cost.saturating_add(1);
+                    }
+                }
+            }
+        }
+        cost
+    }
+
     pub fn has_valid_merkle_root(&self) -> bool {
         let txids: Vec<Hash256> = self.transactions.iter().map(Transaction::txid).collect();
         let (root, mutated) = compute_merkle_root_checked(&txids);
@@ -222,5 +299,88 @@ mod witness_commitment_tests {
         let mut empty_witness = valid_block;
         empty_witness.transactions[0].inputs[0].witness.clear();
         assert!(empty_witness.has_valid_witness_commitment());
+    }
+
+    #[test]
+    fn sigops_cost_counts_legacy_multisig_and_witness_tapscript() {
+        use crate::transaction::TxInput;
+
+        assert_eq!(MAX_BLOCK_SIGOPS_COST, 80_000);
+
+        let net = Network::Regtest;
+        let legacy_w = Wallet::generate(None, AddressType::Legacy, net);
+
+        // Coinbase paying to P2PKH (1 legacy OP_CHECKSIG => 1*4 = 4) with zero witness nonce (0 witness sigops).
+        let cb = Transaction::new_coinbase(
+            &legacy_w.address,
+            1_000,
+            1,
+            "cb",
+            Some([0u8; 32]),
+            net,
+        )
+        .unwrap();
+
+        // Legacy tx with OP_CHECKSIGVERIFY (4), OP_CHECKMULTISIG (80), OP_CHECKMULTISIGVERIFY (80).
+        let legacy_tx = Transaction {
+            version: 2,
+            inputs: vec![TxInput {
+                prev_txid: [1u8; 32],
+                prev_vout: 0,
+                script_sig: Script::new(vec![Opcode::OpCheckSigVerify]), // 1*4 = 4
+                sequence: u32::MAX,
+                witness: vec![],
+            }],
+            outputs: vec![
+                TxOutput {
+                    value: 100,
+                    script_pubkey: Script::new(vec![Opcode::OpCheckMultiSig]), // 20*4 = 80
+                },
+                TxOutput {
+                    value: 100,
+                    script_pubkey: Script::new(vec![Opcode::OpCheckMultiSigVerify]), // 20*4 = 80
+                },
+            ],
+            lock_time: 0,
+        };
+
+        // Witness tx with one P2WPKH input (1*1 = 1) and one Tapscript input with 2x OP_CHECKSIGADD + 1x OP_CHECKSIG (3*1 = 3).
+        let tapscript = Script::new(vec![
+            Opcode::OpCheckSig,
+            Opcode::OpCheckSigAdd,
+            Opcode::OpCheckSigAdd,
+        ])
+        .to_bitcoin_script()
+        .into_bytes();
+        let mut control_block = vec![0xc0u8; 33];
+        control_block[0] = 0xc0;
+        let witness_tx = Transaction {
+            version: 2,
+            inputs: vec![
+                TxInput {
+                    prev_txid: [2u8; 32],
+                    prev_vout: 0,
+                    script_sig: Script::default(),
+                    sequence: u32::MAX,
+                    witness: vec![vec![0x30; 71], vec![0x02; 33]], // P2WPKH: 1*1 = 1
+                },
+                TxInput {
+                    prev_txid: [3u8; 32],
+                    prev_vout: 0,
+                    script_sig: Script::default(),
+                    sequence: u32::MAX,
+                    witness: vec![vec![0xaa; 64], tapscript, control_block], // Tapscript: 3*1 = 3
+                },
+            ],
+            outputs: vec![TxOutput {
+                value: 100,
+                script_pubkey: Script::p2wpkh([0x55u8; 20]), // 0 legacy sigops
+            }],
+            lock_time: 0,
+        };
+
+        let block = Block::new(1, [0u8; 32], vec![cb, legacy_tx, witness_tx], 0x207fffff, 1);
+        // Total: 4 (cb P2PKH) + 4 (script_sig CHECKSIGVERIFY) + 80 (CHECKMULTISIG) + 80 (CHECKMULTISIGVERIFY) + 1 (P2WPKH) + 3 (Tapscript) = 172
+        assert_eq!(block.sigops_cost(), 172);
     }
 }

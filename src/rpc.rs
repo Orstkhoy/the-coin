@@ -1,7 +1,7 @@
 //! Bitcoin Core-compatible HTTP JSON-RPC server (`std::net::TcpListener`, zero external HTTP deps).
 //!
 //! Supported methods:
-//! - `getblockchaininfo`, `getblockcount`, `getbestblockhash`, `getblock`
+//! - `getblockchaininfo`, `getblockcount`, `getbestblockhash`, `getblock`, `getblocktemplate`
 //! - `getmempoolinfo`, `getrawmempool`
 //! - `getbalance`, `getnewaddress`, `sendtoaddress`, `generatetoaddress`
 //! - `getmerkleproof`, `validateaddress`
@@ -161,9 +161,11 @@ Connection: close
     let _ = stream.flush();
 }
 
-use crate::constants::{format_coins, parse_coins, UNITS_PER_COIN};
+use crate::block::{current_unix_timestamp, MAX_BLOCK_SIGOPS_COST};
+use crate::blockchain::Blockchain;
+use crate::constants::{block_subsidy, format_coins, parse_coins, MAX_BLOCK_WEIGHT, UNITS_PER_COIN};
 use crate::crypto::{decode_address, hash_to_hex, AddressType, DecodedAddress};
-use crate::difficulty::difficulty_ratio;
+use crate::difficulty::{bits_to_target, difficulty_ratio};
 use crate::ledger::networks::{
     address_from_bitcoin_script, bitcoin_script_from_address, currency_spec_json,
     to_bitcoin_network,
@@ -580,6 +582,60 @@ pub fn dispatch_rpc(
                 "weight": block.weight(),
                 "nTx": block.transactions.len(),
                 "tx": block.transactions.iter().map(|t| t.txid_hex()).collect::<Vec<_>>(),
+            }))
+        }
+        "getblocktemplate" => {
+            let chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let tip = chain.tip().map_err(|e| e.to_string())?;
+            let next_height = chain.height() + 1;
+            let emission = chain.emission_status();
+            let next_bits = emission.effective_bits;
+            let target_hex = bits_to_target(next_bits).to_hex();
+            let mtp = Blockchain::median_time_past(&chain.blocks);
+            let mintime = mtp.saturating_add(1);
+            let curtime = current_unix_timestamp().max(mintime);
+
+            let (selected_txs, total_selected_fees) =
+                chain
+                    .mempool
+                    .select_for_block(&chain.utxo_set, next_height, chain.network);
+            let subsidy = block_subsidy(next_height, chain.network.params().halving_interval);
+            let coinbasevalue = subsidy.saturating_add(total_selected_fees);
+
+            let transactions: Vec<Value> = selected_txs
+                .iter()
+                .map(|tx| {
+                    let txid = tx.txid();
+                    let fee = chain
+                        .mempool
+                        .entries
+                        .get(&txid)
+                        .map(|e| e.fee)
+                        .unwrap_or(0);
+                    json!({
+                        "data": tx.to_bitcoin_hex(),
+                        "txid": tx.txid_hex(),
+                        "fee": fee,
+                        "weight": tx.weight(),
+                    })
+                })
+                .collect();
+
+            Ok(json!({
+                "version": 0x2000_0000u32,
+                "previousblockhash": tip.hash_hex(),
+                "height": next_height,
+                "bits": format!("{:08x}", next_bits),
+                "target": target_hex,
+                "curtime": curtime,
+                "mintime": mintime,
+                "coinbasevalue": coinbasevalue,
+                "weightlimit": MAX_BLOCK_WEIGHT,
+                "sigoplimit": MAX_BLOCK_SIGOPS_COST,
+                "transactions": transactions,
+                "emission_24h_units": emission.mined_24h_units,
+                "emission_ceiling_units": emission.ceiling_24h_units,
+                "throttle_active": emission.throttled,
             }))
         }
         "getmempoolinfo" => {
@@ -1473,5 +1529,53 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("finite non-negative"));
+    }
+
+    #[test]
+    fn getblocktemplate_returns_bip22_fields_and_selected_mempool_txs() {
+        let storage = temp_rpc_storage("gbt");
+        let miner = Wallet::generate(Some("miner".into()), AddressType::Segwit, Network::Regtest);
+        let receiver = Wallet::generate(Some("recv".into()), AddressType::Segwit, Network::Regtest);
+
+        let mut chain = storage.load_chain().unwrap();
+        chain.mine_block(&miner.address).unwrap();
+        let fee_units = 5_000u64;
+        let tx = chain
+            .create_and_queue_tx(&miner, &receiver.address, 100_000, fee_units, true, 0, None)
+            .unwrap();
+        storage.save_chain(&chain).unwrap();
+
+        let tip = chain.tip().unwrap();
+        let next_height = chain.height() + 1;
+        let next_bits = chain.next_bits();
+        let mtp = Blockchain::median_time_past(&chain.blocks);
+        let emission = chain.emission_status();
+        let expected_subsidy = block_subsidy(next_height, chain.network.params().halving_interval);
+
+        let tpl = dispatch_rpc("getblocktemplate", &[], &storage, None).unwrap();
+        assert_eq!(tpl["version"], json!(0x2000_0000u32));
+        assert_eq!(tpl["previousblockhash"], json!(tip.hash_hex()));
+        assert_eq!(tpl["height"], json!(next_height));
+        assert_eq!(tpl["bits"], json!(format!("{:08x}", next_bits)));
+        assert_eq!(tpl["target"], json!(bits_to_target(next_bits).to_hex()));
+        assert_eq!(tpl["target"].as_str().unwrap().len(), 64);
+        assert_eq!(tpl["mintime"], json!(mtp + 1));
+        assert!(tpl["curtime"].as_u64().unwrap() >= mtp + 1);
+        assert_eq!(tpl["coinbasevalue"], json!(expected_subsidy + fee_units));
+        assert_eq!(tpl["weightlimit"], json!(MAX_BLOCK_WEIGHT));
+        assert_eq!(tpl["sigoplimit"], json!(MAX_BLOCK_SIGOPS_COST));
+        assert_eq!(tpl["emission_24h_units"], json!(emission.mined_24h_units));
+        assert_eq!(
+            tpl["emission_ceiling_units"],
+            json!(emission.ceiling_24h_units)
+        );
+        assert_eq!(tpl["throttle_active"], json!(emission.throttled));
+
+        let txs = tpl["transactions"].as_array().unwrap();
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0]["txid"], json!(tx.txid_hex()));
+        assert_eq!(txs[0]["data"], json!(tx.to_bitcoin_hex()));
+        assert_eq!(txs[0]["fee"], json!(fee_units));
+        assert_eq!(txs[0]["weight"], json!(tx.weight()));
     }
 }

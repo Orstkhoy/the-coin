@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::str::FromStr;
 use miniscript::{Descriptor,DescriptorPublicKey};
 use the_coin::standalone_wallet::AccountScheme;
-use the_coin::{constants::{parse_coins, MAX_SUPPLY}, ledger::{coin_select::PickingStrategy, networks::to_bitcoin_network, psbt_signer::{combine_psbts,decode_psbt_json,finalize_psbt,parse_psbt_any,sign_psbt_with_raw_key,sign_psbt_with_xpriv}}, standalone_wallet::create_psbt_for_account, transaction::{Transaction,TxOutput}};
+use the_coin::{constants::{parse_coins, MAX_SUPPLY}, ledger::{coin_select::{output_vbytes_for_script_len, PickingStrategy}, networks::{bitcoin_script_from_address, to_bitcoin_network}, psbt_signer::{combine_psbts,decode_psbt_json,finalize_psbt,parse_psbt_any,sign_psbt_with_raw_key,sign_psbt_with_xpriv}}, standalone_wallet::create_psbt_for_account, transaction::{Transaction,TxOutput}};
 
 pub(super) fn parse(v:&Value)->Result<Psbt>{
     let s=string(v,"psbt")?;
@@ -74,30 +74,65 @@ pub(super) fn run(v:&Value)->Result<Value>{
                 if u.index>=1<<31 || u.value>MAX_SUPPLY || !seen.insert((u.txid.clone(),u.vout)){return Err("Invalid UTXO".into());}
             }
             if a.utxo_cache.iter().try_fold(0u64,|s,u|s.checked_add(u.value)).filter(|x|*x<=MAX_SUPPLY).is_none(){return Err("Invalid balance".into());}
-            let amount=parse_coins(string(v,"amount")?).map_err(|_|"Invalid COIN amount")?;
             let rate:u64=arg(v,"rate")?;
-            if !(546..=MAX_SUPPLY).contains(&amount) || !(1..=1_000_000).contains(&rate){return Err("Check amount (minimum 546 base units) and fee rate".into());}
-            let memo=string(v,"memo")?.as_bytes();
-            if memo.len()>80{return Err("Memo exceeds 80 bytes".into());}
-            let strategy=match string(v,"strategy")?{"CoinSelect"=>PickingStrategy::CoinSelectBnb,"DeepFirst"=>PickingStrategy::DeepFirst,"Merge"=>PickingStrategy::Merge,_=>return Err("Unknown picking strategy".into())};
-            let mut reserve=0;
-            loop {
-                let target=amount.checked_add(reserve).filter(|n|*n<=MAX_SUPPLY).ok_or("Insufficient funds for fee")?;
-                let (mut p,_)=create_psbt_for_account(&a,string(v,"recipient")?,target,rate,arg(v,"rbf")?,0,(!memo.is_empty()).then(||memo.to_vec()),strategy)?;
-                p.unsigned_tx.output[0].value=Amount::from_sat(amount);
-                let available=prevouts(&p)?.iter().map(|o|o.value).sum::<u64>()-amount;
-                let fee=rate*signed_vbytes(&p,&a)?;
-                if p.outputs.len()>1+usize::from(!memo.is_empty()) {
-                    if let Some(change)=available.checked_sub(fee).filter(|n|*n>=546){
-                        p.unsigned_tx.output.last_mut().unwrap().value=Amount::from_sat(change);
-                        break p;
-                    }
+            let sweep=v.get("sweep").and_then(Value::as_bool).unwrap_or(false);
+            if sweep {
+                if !(1..=1_000_000).contains(&rate){return Err("Check fee rate".into());}
+                let memo=v.get("memo").and_then(Value::as_str).unwrap_or("").as_bytes();
+                if memo.len()>80{return Err("Memo exceeds 80 bytes".into());}
+                let spendable:Vec<_>=a.utxo_cache.iter().filter(|u|u.spendable).collect();
+                if spendable.is_empty(){return Err("No spendable UTXOs available".into());}
+                let total_spendable:u64=spendable.iter().try_fold(0u64,|s,u|s.checked_add(u.value)).filter(|x|*x<=MAX_SUPPLY).ok_or("Invalid balance")?;
+                let recipient=string(v,"recipient")?;
+                let recipient_spk=bitcoin_script_from_address(recipient,net)?;
+                let memo_vb=if !memo.is_empty(){
+                    let push=bitcoin::script::PushBytesBuf::try_from(memo.to_vec()).map_err(|e|e.to_string())?;
+                    output_vbytes_for_script_len(bitcoin::ScriptBuf::new_op_return(&push).len())
+                }else{0};
+                let fmt=a.scheme.script_format();
+                let fee_1=fmt.fixed_overhead_vbytes()
+                    .checked_add(output_vbytes_for_script_len(recipient_spk.len()))
+                    .and_then(|x|x.checked_add(memo_vb))
+                    .and_then(|x|x.checked_add((spendable.len() as u64).checked_mul(fmt.input_vbytes())?))
+                    .ok_or("Fee overflow")?;
+                let target=total_spendable.checked_sub(fee_1).filter(|n|*n>=546).ok_or("Insufficient funds to sweep")?;
+                let rbf=v.get("rbf").and_then(Value::as_bool).unwrap_or(true);
+                let (mut p,_)=create_psbt_for_account(&a,recipient,target,1,rbf,0,(!memo.is_empty()).then(||memo.to_vec()),PickingStrategy::Merge)?;
+                while p.outputs.len()>1+usize::from(!memo.is_empty()){
                     p.outputs.pop();
                     p.unsigned_tx.output.pop();
                 }
-                let required=rate*signed_vbytes(&p,&a)?;
-                if available>=required{break p;}
-                reserve=reserve.checked_add(required-available).ok_or("Fee overflow")?;
+                if p.inputs.len()!=spendable.len(){return Err("Insufficient funds to sweep all spendable UTXOs".into());}
+                let total_in=prevouts(&p)?.iter().map(|o|o.value).sum::<u64>();
+                let fee=rate.checked_mul(signed_vbytes(&p,&a)?).ok_or("Fee overflow")?;
+                let send_amount=total_in.checked_sub(fee).filter(|n|*n>=546).ok_or("Insufficient funds to sweep after fee")?;
+                p.unsigned_tx.output[0].value=Amount::from_sat(send_amount);
+                p
+            } else {
+                let amount=parse_coins(string(v,"amount")?).map_err(|_|"Invalid COIN amount")?;
+                if !(546..=MAX_SUPPLY).contains(&amount) || !(1..=1_000_000).contains(&rate){return Err("Check amount (minimum 546 base units) and fee rate".into());}
+                let memo=string(v,"memo")?.as_bytes();
+                if memo.len()>80{return Err("Memo exceeds 80 bytes".into());}
+                let strategy=match string(v,"strategy")?{"CoinSelect"=>PickingStrategy::CoinSelectBnb,"DeepFirst"=>PickingStrategy::DeepFirst,"Merge"=>PickingStrategy::Merge,_=>return Err("Unknown picking strategy".into())};
+                let mut reserve=0;
+                loop {
+                    let target=amount.checked_add(reserve).filter(|n|*n<=MAX_SUPPLY).ok_or("Insufficient funds for fee")?;
+                    let (mut p,_)=create_psbt_for_account(&a,string(v,"recipient")?,target,rate,arg(v,"rbf")?,0,(!memo.is_empty()).then(||memo.to_vec()),strategy)?;
+                    p.unsigned_tx.output[0].value=Amount::from_sat(amount);
+                    let available=prevouts(&p)?.iter().map(|o|o.value).sum::<u64>()-amount;
+                    let fee=rate*signed_vbytes(&p,&a)?;
+                    if p.outputs.len()>1+usize::from(!memo.is_empty()) {
+                        if let Some(change)=available.checked_sub(fee).filter(|n|*n>=546){
+                            p.unsigned_tx.output.last_mut().unwrap().value=Amount::from_sat(change);
+                            break p;
+                        }
+                        p.outputs.pop();
+                        p.unsigned_tx.output.pop();
+                    }
+                    let required=rate*signed_vbytes(&p,&a)?;
+                    if available>=required{break p;}
+                    reserve=reserve.checked_add(required-available).ok_or("Fee overflow")?;
+                }
             }
         }
         "combine"=>combine_psbts(&[parse(v)?,parse_psbt_any(string(v,"other")?)?])?,

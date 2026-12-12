@@ -97,13 +97,14 @@ pub struct PsbtInputDescriptor {
     pub tap_key_origins: Vec<(XOnlyPublicKey, (Vec<TapLeafHash>, KeySource))>,
 }
 
-/// Build an unsigned BIP-174 PSBTv0 (convertible to BIP-370 PSBTv2 via `PsbtV2::from_bitcoin_psbt`)
-/// using Ledger's UTXO coin selection (`CoinSelect` / `DeepFirst` / `Merge`).
+/// Build an unsigned BIP-174 PSBTv0 supporting multiple recipients (`send-many`) and
+/// optional `sweep_all` (Send Max: spends all `available_inputs` minus exact fee into the
+/// single recipient address, rejecting if output < `DUST_LIMIT_UNITS`).
 #[allow(clippy::too_many_arguments)]
-pub fn build_unsigned_psbt(
+pub fn build_unsigned_batch_psbt(
     available_inputs: &[PsbtInputDescriptor],
-    recipient_address: &str,
-    amount: u64,
+    recipients: &[(String, u64)],
+    sweep_all: bool,
     fee_rate_sat_per_vb: u64,
     change_address: &str,
     change_bip32_derivation: Option<(bitcoin::secp256k1::PublicKey, KeySource)>,
@@ -118,30 +119,24 @@ pub fn build_unsigned_psbt(
     if available_inputs.is_empty() {
         return Err("no spendable inputs available".into());
     }
-    let recipient_spk = bitcoin_script_from_address(recipient_address, network)?;
-    let change_spk = bitcoin_script_from_address(change_address, network)?;
+    if recipients.is_empty() {
+        return Err("at least one recipient is required".into());
+    }
+    if sweep_all && recipients.len() != 1 {
+        return Err("sweep_all requires exactly one recipient address".into());
+    }
 
-    let input_format = available_inputs[0].script_format;
-    let change_format = if change_spk.is_p2tr() {
-        ScriptFormat::Taproot
-    } else if change_spk.is_p2wpkh() {
-        ScriptFormat::NativeSegwit
-    } else if change_spk.is_p2sh() {
-        ScriptFormat::NestedSegwit
-    } else {
-        ScriptFormat::Legacy
-    };
-
-    let candidates: Vec<CoinCandidate> = available_inputs
-        .iter()
-        .map(|d| CoinCandidate {
-            txid: d.txid,
-            vout: d.vout,
-            value: d.value,
-            height: d.height,
-            script_format: d.script_format,
-        })
-        .collect();
+    let mut recipient_spks: Vec<(ScriptBuf, u64)> = Vec::with_capacity(recipients.len());
+    for (addr, amt) in recipients {
+        if !sweep_all && *amt < crate::utxo::DUST_LIMIT_UNITS {
+            return Err(format!(
+                "recipient payment to '{addr}' is below dust limit ({} units)",
+                crate::utxo::DUST_LIMIT_UNITS
+            ));
+        }
+        let spk = bitcoin_script_from_address(addr, network)?;
+        recipient_spks.push((spk, *amt));
+    }
 
     let op_return_spk = if let Some(memo) = op_return_memo {
         if memo.len() > MAX_MEMO_BYTES {
@@ -157,71 +152,175 @@ pub fn build_unsigned_psbt(
         None
     };
 
-    let recipient_out_vbytes = output_vbytes_for_script_len(recipient_spk.len());
     let memo_out_vbytes = op_return_spk
         .as_ref()
         .map(|s| output_vbytes_for_script_len(s.len()))
         .unwrap_or(0);
-    let non_change_outputs_vbytes = recipient_out_vbytes
-        .checked_add(memo_out_vbytes)
-        .ok_or_else(|| "output vbytes overflow".to_string())?;
 
-    let selection = select_coins_with_outputs_vbytes(
-        &candidates,
-        amount,
-        fee_rate_sat_per_vb,
-        non_change_outputs_vbytes,
-        input_format,
-        change_format,
-        strategy,
-    )?;
-
+    let input_format = available_inputs[0].script_format;
     let sequence = if rbf {
         Sequence::ENABLE_RBF_NO_LOCKTIME
     } else {
         Sequence::ENABLE_LOCKTIME_NO_RBF
     };
 
-    let mut selected_descs = Vec::with_capacity(selection.selected.len());
-    let mut tx_ins = Vec::with_capacity(selection.selected.len());
-    for sel in &selection.selected {
-        let desc = available_inputs
-            .iter()
-            .find(|d| d.txid == sel.txid && d.vout == sel.vout)
-            .ok_or_else(|| "selected UTXO vanished".to_string())?;
-        selected_descs.push(desc);
-        tx_ins.push(TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(desc.txid),
-                vout: desc.vout,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence,
-            witness: Witness::new(),
-        });
-    }
+    let (selected_descs, tx_ins, tx_outs, change_output_index, fee): (
+        Vec<&PsbtInputDescriptor>,
+        Vec<TxIn>,
+        Vec<TxOut>,
+        Option<usize>,
+        u64,
+    ) = if sweep_all {
+        let fee_rate = fee_rate_sat_per_vb.max(1);
+        let (recipient_spk, _) = recipient_spks.remove(0);
+        let mut total_in: u64 = 0;
+        let mut inputs_vbytes: u64 = 0;
+        let mut selected_descs = Vec::with_capacity(available_inputs.len());
+        let mut tx_ins = Vec::with_capacity(available_inputs.len());
 
-    let mut tx_outs = vec![TxOut {
-        value: Amount::from_sat(amount),
-        script_pubkey: recipient_spk,
-    }];
+        for desc in available_inputs {
+            total_in = total_in
+                .checked_add(desc.value)
+                .ok_or_else(|| "sweep input value overflow".to_string())?;
+            inputs_vbytes = inputs_vbytes
+                .checked_add(desc.script_format.input_vbytes())
+                .ok_or_else(|| "sweep vbytes overflow".to_string())?;
+            selected_descs.push(desc);
+            tx_ins.push(TxIn {
+                previous_output: OutPoint {
+                    txid: bitcoin::Txid::from_byte_array(desc.txid),
+                    vout: desc.vout,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence,
+                witness: Witness::new(),
+            });
+        }
 
-    if let Some(spk) = op_return_spk {
-        tx_outs.push(TxOut {
-            value: Amount::ZERO,
-            script_pubkey: spk,
-        });
-    }
+        let recipient_out_vbytes = output_vbytes_for_script_len(recipient_spk.len());
+        let total_vbytes = input_format
+            .fixed_overhead_vbytes()
+            .checked_add(inputs_vbytes)
+            .and_then(|v| v.checked_add(recipient_out_vbytes))
+            .and_then(|v| v.checked_add(memo_out_vbytes))
+            .ok_or_else(|| "sweep vbytes overflow".to_string())?;
+        let fee = total_vbytes
+            .checked_mul(fee_rate)
+            .ok_or_else(|| "sweep fee overflow".to_string())?;
+        if total_in < fee {
+            return Err(format!(
+                "insufficient funds to cover sweep fee (available={total_in}, fee={fee})"
+            ));
+        }
+        let sweep_amount = total_in - fee;
+        if sweep_amount < crate::utxo::DUST_LIMIT_UNITS {
+            return Err(format!(
+                "sweep output ({sweep_amount} units) is below dust limit ({} units)",
+                crate::utxo::DUST_LIMIT_UNITS
+            ));
+        }
 
-    let change_output_index = if selection.need_change_output && selection.change_amount > 0 {
-        let idx = tx_outs.len();
-        tx_outs.push(TxOut {
-            value: Amount::from_sat(selection.change_amount),
-            script_pubkey: change_spk,
-        });
-        Some(idx)
+        let mut tx_outs = vec![TxOut {
+            value: Amount::from_sat(sweep_amount),
+            script_pubkey: recipient_spk,
+        }];
+        if let Some(spk) = op_return_spk {
+            tx_outs.push(TxOut {
+                value: Amount::ZERO,
+                script_pubkey: spk,
+            });
+        }
+        (selected_descs, tx_ins, tx_outs, None, fee)
     } else {
-        None
+        let change_spk = bitcoin_script_from_address(change_address, network)?;
+        let change_format = if change_spk.is_p2tr() {
+            ScriptFormat::Taproot
+        } else if change_spk.is_p2wpkh() {
+            ScriptFormat::NativeSegwit
+        } else if change_spk.is_p2sh() {
+            ScriptFormat::NestedSegwit
+        } else {
+            ScriptFormat::Legacy
+        };
+
+        let candidates: Vec<CoinCandidate> = available_inputs
+            .iter()
+            .map(|d| CoinCandidate {
+                txid: d.txid,
+                vout: d.vout,
+                value: d.value,
+                height: d.height,
+                script_format: d.script_format,
+            })
+            .collect();
+
+        let mut total_amount: u64 = 0;
+        let mut non_change_outputs_vbytes: u64 = memo_out_vbytes;
+        for (spk, amt) in &recipient_spks {
+            total_amount = total_amount
+                .checked_add(*amt)
+                .ok_or_else(|| "total recipient amount overflow".to_string())?;
+            non_change_outputs_vbytes = non_change_outputs_vbytes
+                .checked_add(output_vbytes_for_script_len(spk.len()))
+                .ok_or_else(|| "output vbytes overflow".to_string())?;
+        }
+
+        let selection = select_coins_with_outputs_vbytes(
+            &candidates,
+            total_amount,
+            fee_rate_sat_per_vb,
+            non_change_outputs_vbytes,
+            input_format,
+            change_format,
+            strategy,
+        )?;
+
+        let mut selected_descs = Vec::with_capacity(selection.selected.len());
+        let mut tx_ins = Vec::with_capacity(selection.selected.len());
+        for sel in &selection.selected {
+            let desc = available_inputs
+                .iter()
+                .find(|d| d.txid == sel.txid && d.vout == sel.vout)
+                .ok_or_else(|| "selected UTXO vanished".to_string())?;
+            selected_descs.push(desc);
+            tx_ins.push(TxIn {
+                previous_output: OutPoint {
+                    txid: bitcoin::Txid::from_byte_array(desc.txid),
+                    vout: desc.vout,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence,
+                witness: Witness::new(),
+            });
+        }
+
+        let mut tx_outs: Vec<TxOut> = recipient_spks
+            .into_iter()
+            .map(|(spk, amt)| TxOut {
+                value: Amount::from_sat(amt),
+                script_pubkey: spk,
+            })
+            .collect();
+
+        if let Some(spk) = op_return_spk {
+            tx_outs.push(TxOut {
+                value: Amount::ZERO,
+                script_pubkey: spk,
+            });
+        }
+
+        let change_output_index = if selection.need_change_output && selection.change_amount > 0 {
+            let idx = tx_outs.len();
+            tx_outs.push(TxOut {
+                value: Amount::from_sat(selection.change_amount),
+                script_pubkey: change_spk,
+            });
+            Some(idx)
+        } else {
+            None
+        };
+
+        (selected_descs, tx_ins, tx_outs, change_output_index, selection.fee)
     };
 
     let unsigned_tx = Transaction {
@@ -274,7 +373,43 @@ pub fn build_unsigned_psbt(
         }
     }
 
-    Ok((psbt, selection.fee))
+    Ok((psbt, fee))
+}
+
+/// Build an unsigned BIP-174 PSBTv0 (convertible to BIP-370 PSBTv2 via `PsbtV2::from_bitcoin_psbt`)
+/// using Ledger's UTXO coin selection (`CoinSelect` / `DeepFirst` / `Merge`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_unsigned_psbt(
+    available_inputs: &[PsbtInputDescriptor],
+    recipient_address: &str,
+    amount: u64,
+    fee_rate_sat_per_vb: u64,
+    change_address: &str,
+    change_bip32_derivation: Option<(bitcoin::secp256k1::PublicKey, KeySource)>,
+    change_tap_internal_key: Option<(XOnlyPublicKey, KeySource)>,
+    global_xpubs: &[(Xpub, KeySource)],
+    rbf: bool,
+    lock_time: u32,
+    op_return_memo: Option<Vec<u8>>,
+    strategy: PickingStrategy,
+    network: Network,
+) -> Result<(BitcoinPsbt, u64), String> {
+    let recipients = [(recipient_address.to_string(), amount)];
+    build_unsigned_batch_psbt(
+        available_inputs,
+        &recipients,
+        false,
+        fee_rate_sat_per_vb,
+        change_address,
+        change_bip32_derivation,
+        change_tap_internal_key,
+        global_xpubs,
+        rbf,
+        lock_time,
+        op_return_memo,
+        strategy,
+        network,
+    )
 }
 
 fn script_contains_pubkey(script: &ScriptBuf, pk: &PublicKey) -> bool {

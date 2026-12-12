@@ -9,6 +9,9 @@ const service=(net:Network)=>'org.thecoin.wallet.'+net;
 export async function read<T>(key:string):Promise<T|null>{const value=await AsyncStorage.getItem(key);return value?JSON.parse(value):null;}
 export async function write(key:string,value:unknown){await AsyncStorage.setItem(key,JSON.stringify(value));}
 export const exists=(n:Network)=>Keychain.hasGenericPassword({service:service(n)});
+export async function clearVault(n:Network):Promise<void>{
+  await Keychain.resetGenericPassword({service:service(n)});
+}
 export async function unlock(n:Network):Promise<{profile:Profile;secret:Secret}>{
   const result=await Keychain.getGenericPassword({service:service(n),authenticationPrompt:{title:'Unlock COIN wallet'}});
   if(!result)throw new Error('No wallet stored for this network.');

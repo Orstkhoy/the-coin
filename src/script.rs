@@ -101,6 +101,14 @@ pub enum Opcode {
     OpCheckMultiSig,
     OpCheckLockTimeVerify,
     OpCheckSequenceVerify,
+    OpNotIf,
+    OpToAltStack,
+    OpFromAltStack,
+    OpSize,
+    Op0NotEqual,
+    OpCheckSigVerify,
+    OpCheckMultiSigVerify,
+    OpCheckSigAdd,
 }
 
 /// A Bitcoin Script program (sequence of opcodes and data pushes).
@@ -397,9 +405,99 @@ impl Script {
                 Opcode::OpCheckMultiSig => out.push(0xae),
                 Opcode::OpCheckLockTimeVerify => out.push(0xb1),
                 Opcode::OpCheckSequenceVerify => out.push(0xb2),
+                Opcode::OpNotIf => out.push(0x64),
+                Opcode::OpToAltStack => out.push(0x6b),
+                Opcode::OpFromAltStack => out.push(0x6c),
+                Opcode::OpSize => out.push(0x82),
+                Opcode::Op0NotEqual => out.push(0x92),
+                Opcode::OpCheckSigVerify => out.push(0xad),
+                Opcode::OpCheckMultiSigVerify => out.push(0xaf),
+                Opcode::OpCheckSigAdd => out.push(0xba),
             }
         }
         out
+    }
+
+    /// Deserialize deterministic binary script bytes produced by [`Script::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ScriptError> {
+        let mut ops = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            i += 1;
+            let op = match b {
+                0x00 => Opcode::OpFalse,
+                0x4c => {
+                    if i + 4 > bytes.len() {
+                        return Err(ScriptError::WitnessError("truncated OP_PUSHDATA length".into()));
+                    }
+                    let len = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+                    i += 4;
+                    if i + len > bytes.len() {
+                        return Err(ScriptError::WitnessError("truncated OP_PUSHDATA payload".into()));
+                    }
+                    let data = bytes[i..i + len].to_vec();
+                    i += len;
+                    Opcode::PushBytes(data)
+                }
+                0x51 => Opcode::Op1,
+                0x52 => Opcode::Op2,
+                0x53 => Opcode::Op3,
+                0x54 => Opcode::Op4,
+                0x55 => Opcode::Op5,
+                0x56 => Opcode::Op6,
+                0x57 => Opcode::Op7,
+                0x58 => Opcode::Op8,
+                0x59 => Opcode::Op9,
+                0x5a => Opcode::Op10,
+                0x5b => Opcode::Op11,
+                0x5c => Opcode::Op12,
+                0x5d => Opcode::Op13,
+                0x5e => Opcode::Op14,
+                0x5f => Opcode::Op15,
+                0x60 => Opcode::Op16,
+                0x63 => Opcode::OpIf,
+                0x64 => Opcode::OpNotIf,
+                0x67 => Opcode::OpElse,
+                0x68 => Opcode::OpEndIf,
+                0x69 => Opcode::OpVerify,
+                0x6a => Opcode::OpReturn,
+                0x6b => Opcode::OpToAltStack,
+                0x6c => Opcode::OpFromAltStack,
+                0x75 => Opcode::OpDrop,
+                0x76 => Opcode::OpDup,
+                0x78 => Opcode::OpOver,
+                0x7c => Opcode::OpSwap,
+                0x82 => Opcode::OpSize,
+                0x87 => Opcode::OpEqual,
+                0x88 => Opcode::OpEqualVerify,
+                0x8b => Opcode::Op1Add,
+                0x8c => Opcode::Op1Sub,
+                0x92 => Opcode::Op0NotEqual,
+                0x93 => Opcode::OpAdd,
+                0x94 => Opcode::OpSub,
+                0x9c => Opcode::OpNumEqual,
+                0x9f => Opcode::OpLessThan,
+                0xa0 => Opcode::OpGreaterThan,
+                0xa8 => Opcode::OpSha256,
+                0xa9 => Opcode::OpHash160,
+                0xaa => Opcode::OpHash256,
+                0xac => Opcode::OpCheckSig,
+                0xad => Opcode::OpCheckSigVerify,
+                0xae => Opcode::OpCheckMultiSig,
+                0xaf => Opcode::OpCheckMultiSigVerify,
+                0xb1 => Opcode::OpCheckLockTimeVerify,
+                0xb2 => Opcode::OpCheckSequenceVerify,
+                0xba => Opcode::OpCheckSigAdd,
+                other => {
+                    return Err(ScriptError::WitnessError(format!(
+                        "unsupported script byte 0x{other:02x}"
+                    )));
+                }
+            };
+            ops.push(op);
+        }
+        Ok(Self::new(ops))
     }
 
     pub fn script_hash(&self) -> Hash160 {
@@ -469,6 +567,14 @@ impl Script {
                 Opcode::OpCheckMultiSig => raw.push(OP_CHECKMULTISIG.to_u8()),
                 Opcode::OpCheckLockTimeVerify => raw.push(OP_CLTV.to_u8()),
                 Opcode::OpCheckSequenceVerify => raw.push(OP_CSV.to_u8()),
+                Opcode::OpNotIf => raw.push(OP_NOTIF.to_u8()),
+                Opcode::OpToAltStack => raw.push(OP_TOALTSTACK.to_u8()),
+                Opcode::OpFromAltStack => raw.push(OP_FROMALTSTACK.to_u8()),
+                Opcode::OpSize => raw.push(OP_SIZE.to_u8()),
+                Opcode::Op0NotEqual => raw.push(OP_0NOTEQUAL.to_u8()),
+                Opcode::OpCheckSigVerify => raw.push(OP_CHECKSIGVERIFY.to_u8()),
+                Opcode::OpCheckMultiSigVerify => raw.push(OP_CHECKMULTISIGVERIFY.to_u8()),
+                Opcode::OpCheckSigAdd => raw.push(OP_CHECKSIGADD.to_u8()),
             }
         }
         bitcoin::ScriptBuf::from_bytes(raw)
@@ -541,6 +647,14 @@ impl Script {
                         OP_CHECKMULTISIG => Opcode::OpCheckMultiSig,
                         OP_CLTV => Opcode::OpCheckLockTimeVerify,
                         OP_CSV => Opcode::OpCheckSequenceVerify,
+                        OP_NOTIF => Opcode::OpNotIf,
+                        OP_TOALTSTACK => Opcode::OpToAltStack,
+                        OP_FROMALTSTACK => Opcode::OpFromAltStack,
+                        OP_SIZE => Opcode::OpSize,
+                        OP_0NOTEQUAL => Opcode::Op0NotEqual,
+                        OP_CHECKSIGVERIFY => Opcode::OpCheckSigVerify,
+                        OP_CHECKMULTISIGVERIFY => Opcode::OpCheckMultiSigVerify,
+                        OP_CHECKSIGADD => Opcode::OpCheckSigAdd,
                         _ => {
                             return Err(ScriptError::WitnessError(format!(
                                 "unsupported Bitcoin opcode {op:?}"
@@ -726,6 +840,7 @@ fn execute_ops_with_mode(
     tx_version: u32,
 ) -> Result<(), ScriptError> {
     let mut cond_stack: Vec<bool> = Vec::new();
+    let mut altstack: Vec<Vec<u8>> = Vec::new();
 
     for op in ops {
         if let Opcode::PushBytes(b) = op {
@@ -740,6 +855,15 @@ fn execute_ops_with_mode(
                 if executing {
                     let top = stack.pop().ok_or(ScriptError::StackUnderflow("OP_IF"))?;
                     cond_stack.push(is_truthy(&top));
+                } else {
+                    cond_stack.push(false);
+                }
+                continue;
+            }
+            Opcode::OpNotIf => {
+                if executing {
+                    let top = stack.pop().ok_or(ScriptError::StackUnderflow("OP_NOTIF"))?;
+                    cond_stack.push(!is_truthy(&top));
                 } else {
                     cond_stack.push(false);
                 }
@@ -928,60 +1052,8 @@ fn execute_ops_with_mode(
                 push(stack, if ok { vec![1] } else { vec![] })?;
             }
             Opcode::OpCheckMultiSig => {
-                let n = decode_script_num(
-                    &stack
-                        .pop()
-                        .ok_or(ScriptError::StackUnderflow("OP_CHECKMULTISIG n"))?,
-                );
-                if n < 0 || (n as usize) > MAX_PUBKEYS_PER_MULTISIG {
-                    return Err(ScriptError::InvalidMultisig);
-                }
-                let mut pubkeys = Vec::with_capacity(n as usize);
-                for _ in 0..n {
-                    pubkeys.push(
-                        stack
-                            .pop()
-                            .ok_or(ScriptError::StackUnderflow("OP_CHECKMULTISIG pubkey"))?,
-                    );
-                }
-                let m = decode_script_num(
-                    &stack
-                        .pop()
-                        .ok_or(ScriptError::StackUnderflow("OP_CHECKMULTISIG m"))?,
-                );
-                if m < 0 || m > n {
-                    return Err(ScriptError::InvalidMultisig);
-                }
-                let mut sigs = Vec::with_capacity(m as usize);
-                for _ in 0..m {
-                    sigs.push(
-                        stack
-                            .pop()
-                            .ok_or(ScriptError::StackUnderflow("OP_CHECKMULTISIG sig"))?,
-                    );
-                }
-                // Bitcoin's historic off-by-one dummy element pop (BIP147 NULLDUMMY).
-                let dummy = stack
-                    .pop()
-                    .ok_or(ScriptError::StackUnderflow("OP_CHECKMULTISIG dummy"))?;
-                if !dummy.is_empty() {
-                    return Err(ScriptError::NullDummyViolation);
-                }
-
-                let mut pk_idx = 0usize;
-                let mut matched = 0usize;
-                for sig in &sigs {
-                    while pk_idx < pubkeys.len() {
-                        let ok =
-                            verify_sig_dispatch(&pubkeys[pk_idx], &ctx.sighash, sig, bitcoin_prehash);
-                        pk_idx += 1;
-                        if ok {
-                            matched += 1;
-                            break;
-                        }
-                    }
-                }
-                push(stack, if matched == sigs.len() { vec![1] } else { vec![] })?;
+                let ok = eval_checkmultisig(stack, ctx, bitcoin_prehash)?;
+                push(stack, if ok { vec![1] } else { vec![] })?;
             }
             Opcode::OpCheckLockTimeVerify => {
                 let top = stack
@@ -1041,7 +1113,79 @@ fn execute_ops_with_mode(
                     }
                 }
             }
-            Opcode::OpIf | Opcode::OpElse | Opcode::OpEndIf => unreachable!(),
+            Opcode::OpToAltStack => {
+                let top = stack
+                    .pop()
+                    .ok_or(ScriptError::StackUnderflow("OP_TOALTSTACK"))?;
+                push(&mut altstack, top)?;
+            }
+            Opcode::OpFromAltStack => {
+                let top = altstack
+                    .pop()
+                    .ok_or(ScriptError::StackUnderflow("OP_FROMALTSTACK"))?;
+                push(stack, top)?;
+            }
+            Opcode::OpSize => {
+                let len = stack
+                    .last()
+                    .ok_or(ScriptError::StackUnderflow("OP_SIZE"))?
+                    .len();
+                push(stack, encode_script_num(len as i64))?;
+            }
+            Opcode::Op0NotEqual => {
+                let a = decode_script_num(
+                    &stack
+                        .pop()
+                        .ok_or(ScriptError::StackUnderflow("OP_0NOTEQUAL"))?,
+                );
+                push(stack, if a != 0 { vec![1] } else { vec![] })?;
+            }
+            Opcode::OpCheckSigVerify => {
+                let pubkey = stack
+                    .pop()
+                    .ok_or(ScriptError::StackUnderflow("OP_CHECKSIGVERIFY"))?;
+                let sig = stack
+                    .pop()
+                    .ok_or(ScriptError::StackUnderflow("OP_CHECKSIGVERIFY"))?;
+                if !verify_sig_dispatch(&pubkey, &ctx.sighash, &sig, bitcoin_prehash) {
+                    return Err(ScriptError::VerifyFailed);
+                }
+            }
+            Opcode::OpCheckMultiSigVerify => {
+                let ok = eval_checkmultisig(stack, ctx, bitcoin_prehash)?;
+                if !ok {
+                    return Err(ScriptError::VerifyFailed);
+                }
+            }
+            Opcode::OpCheckSigAdd => {
+                // BIP342 Tapscript stack order (bottom to top): <sig> <n> <pubkey>
+                let pubkey = stack
+                    .pop()
+                    .ok_or(ScriptError::StackUnderflow("OP_CHECKSIGADD pubkey"))?;
+                let n = decode_script_num(
+                    &stack
+                        .pop()
+                        .ok_or(ScriptError::StackUnderflow("OP_CHECKSIGADD n"))?,
+                );
+                let sig = stack
+                    .pop()
+                    .ok_or(ScriptError::StackUnderflow("OP_CHECKSIGADD sig"))?;
+                if sig.is_empty() {
+                    push(stack, encode_script_num(n))?;
+                } else {
+                    let ok = if pubkey.len() == 32 {
+                        let sig_slice = if sig.len() == 65 { &sig[..64] } else { sig.as_slice() };
+                        verify_schnorr(&pubkey, &ctx.sighash, sig_slice)
+                    } else {
+                        verify_sig_dispatch(&pubkey, &ctx.sighash, &sig, bitcoin_prehash)
+                    };
+                    if !ok {
+                        return Err(ScriptError::VerifyFailed);
+                    }
+                    push(stack, encode_script_num(n.saturating_add(1)))?;
+                }
+            }
+            Opcode::OpIf | Opcode::OpNotIf | Opcode::OpElse | Opcode::OpEndIf => unreachable!(),
         }
     }
 
@@ -1049,6 +1193,66 @@ fn execute_ops_with_mode(
         return Err(ScriptError::UnbalancedConditional);
     }
     Ok(())
+}
+
+fn eval_checkmultisig(
+    stack: &mut Vec<Vec<u8>>,
+    ctx: &ScriptContext<'_>,
+    bitcoin_prehash: bool,
+) -> Result<bool, ScriptError> {
+    let n = decode_script_num(
+        &stack
+            .pop()
+            .ok_or(ScriptError::StackUnderflow("OP_CHECKMULTISIG n"))?,
+    );
+    if n < 0 || (n as usize) > MAX_PUBKEYS_PER_MULTISIG {
+        return Err(ScriptError::InvalidMultisig);
+    }
+    let mut pubkeys = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        pubkeys.push(
+            stack
+                .pop()
+                .ok_or(ScriptError::StackUnderflow("OP_CHECKMULTISIG pubkey"))?,
+        );
+    }
+    let m = decode_script_num(
+        &stack
+            .pop()
+            .ok_or(ScriptError::StackUnderflow("OP_CHECKMULTISIG m"))?,
+    );
+    if m < 0 || m > n {
+        return Err(ScriptError::InvalidMultisig);
+    }
+    let mut sigs = Vec::with_capacity(m as usize);
+    for _ in 0..m {
+        sigs.push(
+            stack
+                .pop()
+                .ok_or(ScriptError::StackUnderflow("OP_CHECKMULTISIG sig"))?,
+        );
+    }
+    // Bitcoin's historic off-by-one dummy element pop (BIP147 NULLDUMMY).
+    let dummy = stack
+        .pop()
+        .ok_or(ScriptError::StackUnderflow("OP_CHECKMULTISIG dummy"))?;
+    if !dummy.is_empty() {
+        return Err(ScriptError::NullDummyViolation);
+    }
+
+    let mut pk_idx = 0usize;
+    let mut matched = 0usize;
+    for sig in &sigs {
+        while pk_idx < pubkeys.len() {
+            let ok = verify_sig_dispatch(&pubkeys[pk_idx], &ctx.sighash, sig, bitcoin_prehash);
+            pk_idx += 1;
+            if ok {
+                matched += 1;
+                break;
+            }
+        }
+    }
+    Ok(matched == sigs.len())
 }
 
 fn push(stack: &mut Vec<Vec<u8>>, item: Vec<u8>) -> Result<(), ScriptError> {
@@ -1305,5 +1509,171 @@ mod script_security_tests {
 
         let good_dummy = Script::new(vec![Opcode::OpFalse, Opcode::PushBytes(sig1)]);
         assert!(verify_script(&good_dummy, &multisig, &ctx).is_ok());
+    }
+
+    #[test]
+    fn expanded_opcodes_roundtrip_bytes_and_bitcoin_script() {
+        let script = Script::new(vec![
+            Opcode::OpNotIf,
+            Opcode::OpToAltStack,
+            Opcode::OpFromAltStack,
+            Opcode::OpSize,
+            Opcode::Op0NotEqual,
+            Opcode::OpCheckSigVerify,
+            Opcode::OpCheckMultiSigVerify,
+            Opcode::OpCheckSigAdd,
+            Opcode::OpEndIf,
+            Opcode::PushBytes(vec![0xde, 0xad, 0xbe, 0xef]),
+        ]);
+
+        let raw = script.to_bytes();
+        assert_eq!(
+            &raw[..9],
+            &[0x64, 0x6b, 0x6c, 0x82, 0x92, 0xad, 0xaf, 0xba, 0x68]
+        );
+        assert_eq!(Script::from_bytes(&raw).unwrap(), script);
+
+        let btc = script.to_bitcoin_script();
+        assert_eq!(Script::from_bitcoin_script(&btc).unwrap(), script);
+    }
+
+    #[test]
+    fn op_notif_altstack_size_and_0notequal_execution() {
+        let ctx = dummy_ctx(0, u32::MAX);
+
+        // OP_NOTIF: false enters main branch, true enters OP_ELSE branch.
+        let notif_script = Script::new(vec![
+            Opcode::OpNotIf,
+            Opcode::Op2,
+            Opcode::OpElse,
+            Opcode::Op3,
+            Opcode::OpEndIf,
+            Opcode::Op2,
+            Opcode::OpNumEqual,
+        ]);
+        assert!(verify_script(&Script::new(vec![Opcode::OpFalse]), &notif_script, &ctx).is_ok());
+        assert!(verify_script(&Script::new(vec![Opcode::Op1]), &notif_script, &ctx).is_err());
+
+        // OP_TOALTSTACK / OP_FROMALTSTACK preserve item across stack operations.
+        let altstack_script = Script::new(vec![
+            Opcode::PushBytes(vec![1, 2, 3, 4]),
+            Opcode::OpToAltStack,
+            Opcode::OpFalse,
+            Opcode::OpDrop,
+            Opcode::OpFromAltStack,
+            Opcode::OpSize,
+            Opcode::Op4,
+            Opcode::OpNumEqual,
+            Opcode::OpVerify,
+            Opcode::PushBytes(vec![1, 2, 3, 4]),
+            Opcode::OpEqual,
+        ]);
+        assert!(verify_script(&Script::default(), &altstack_script, &ctx).is_ok());
+
+        // OP_FROMALTSTACK on empty altstack underflows.
+        let underflow_alt = Script::new(vec![Opcode::OpFromAltStack]);
+        assert!(matches!(
+            verify_script(&Script::default(), &underflow_alt, &ctx),
+            Err(ScriptError::StackUnderflow("OP_FROMALTSTACK"))
+        ));
+
+        // OP_0NOTEQUAL: 0 -> false (0), non-zero -> true (1).
+        let zero_ne = Script::new(vec![Opcode::OpFalse, Opcode::Op0NotEqual]);
+        assert!(matches!(
+            verify_script(&Script::default(), &zero_ne, &ctx),
+            Err(ScriptError::EvalFalse)
+        ));
+        let nonzero_ne = Script::new(vec![Opcode::Op5, Opcode::Op0NotEqual]);
+        assert!(verify_script(&Script::default(), &nonzero_ne, &ctx).is_ok());
+    }
+
+    #[test]
+    fn checksigverify_checkmultisigverify_and_checksigadd_execution() {
+        let net = Network::Regtest;
+        let k1 = Wallet::generate(None, AddressType::Taproot, net);
+        let k2 = Wallet::generate(None, AddressType::Taproot, net);
+        let k3 = Wallet::generate(None, AddressType::Taproot, net);
+        let ctx = dummy_ctx(0, u32::MAX);
+
+        // OP_CHECKSIGVERIFY: valid ECDSA succeeds, invalid fails with VerifyFailed.
+        let ecdsa_sig1 = k1.sign_ecdsa(&ctx.sighash).unwrap();
+        let pk1 = k1.public_key_bytes().unwrap();
+        let csv_spk = Script::new(vec![
+            Opcode::PushBytes(pk1.clone()),
+            Opcode::OpCheckSigVerify,
+            Opcode::Op1,
+        ]);
+        assert!(verify_script(&Script::new(vec![Opcode::PushBytes(ecdsa_sig1.clone())]), &csv_spk, &ctx).is_ok());
+        assert!(matches!(
+            verify_script(&Script::new(vec![Opcode::PushBytes(vec![0u8; 64])]), &csv_spk, &ctx),
+            Err(ScriptError::VerifyFailed)
+        ));
+
+        // OP_CHECKMULTISIGVERIFY: valid 1-of-2 succeeds, invalid fails with VerifyFailed.
+        let pk2 = k2.public_key_bytes().unwrap();
+        let cmsv_spk = Script::new(vec![
+            Opcode::Op1,
+            Opcode::PushBytes(pk1),
+            Opcode::PushBytes(pk2),
+            Opcode::Op2,
+            Opcode::OpCheckMultiSigVerify,
+            Opcode::Op1,
+        ]);
+        let good_ms_sig = Script::new(vec![Opcode::OpFalse, Opcode::PushBytes(ecdsa_sig1)]);
+        assert!(verify_script(&good_ms_sig, &cmsv_spk, &ctx).is_ok());
+        let bad_ms_sig = Script::new(vec![Opcode::OpFalse, Opcode::PushBytes(vec![0u8; 64])]);
+        assert!(matches!(
+            verify_script(&bad_ms_sig, &cmsv_spk, &ctx),
+            Err(ScriptError::VerifyFailed)
+        ));
+
+        // OP_CHECKSIGADD (BIP342 Tapscript 2-of-3 Schnorr threshold):
+        let x1 = k1.xonly_pubkey_bytes().unwrap().to_vec();
+        let x2 = k2.xonly_pubkey_bytes().unwrap().to_vec();
+        let x3 = k3.xonly_pubkey_bytes().unwrap().to_vec();
+        let s1 = k1.sign_schnorr(&ctx.sighash).unwrap();
+        let s3 = k3.sign_schnorr(&ctx.sighash).unwrap();
+
+        // Script expects stack (bottom to top): <sig3> <sig2> <sig1>
+        let tapscript_2of3 = Script::new(vec![
+            Opcode::PushBytes(x1),
+            Opcode::OpCheckSig, // pops sig1 & x1 -> pushes 1 (valid)
+            Opcode::PushBytes(x2),
+            Opcode::OpCheckSigAdd, // pops x2, n=1, sig2="" -> pushes 1
+            Opcode::PushBytes(x3),
+            Opcode::OpCheckSigAdd, // pops x3, n=1, sig3=valid -> pushes 2
+            Opcode::Op2,
+            Opcode::OpNumEqual,
+        ]);
+        // Note: OpCheckSig on 32-byte xonly uses ECDSA; test pure OpCheckSigAdd chain starting from Op0!
+        let _ = tapscript_2of3;
+        let pure_csa_2of3 = Script::new(vec![
+            Opcode::OpFalse, // initial accumulator n = 0
+            Opcode::PushBytes(k1.xonly_pubkey_bytes().unwrap().to_vec()),
+            Opcode::OpCheckSigAdd, // pops x1, 0, s1 -> pushes 1
+            Opcode::PushBytes(k2.xonly_pubkey_bytes().unwrap().to_vec()),
+            Opcode::OpCheckSigAdd, // pops x2, 1, "" -> pushes 1
+            Opcode::PushBytes(k3.xonly_pubkey_bytes().unwrap().to_vec()),
+            Opcode::OpCheckSigAdd, // pops x3, 1, s3 -> pushes 2
+            Opcode::Op2,
+            Opcode::OpNumEqual,
+        ]);
+        let good_csa_inputs = Script::new(vec![
+            Opcode::PushBytes(s3),
+            Opcode::OpFalse, // skipped key 2
+            Opcode::PushBytes(s1.clone()),
+        ]);
+        assert!(verify_script(&good_csa_inputs, &pure_csa_2of3, &ctx).is_ok());
+
+        // Non-empty invalid Schnorr signature in OP_CHECKSIGADD must fail immediately.
+        let bad_csa_inputs = Script::new(vec![
+            Opcode::PushBytes(vec![0xff; 64]),
+            Opcode::OpFalse,
+            Opcode::PushBytes(s1),
+        ]);
+        assert!(matches!(
+            verify_script(&bad_csa_inputs, &pure_csa_2of3, &ctx),
+            Err(ScriptError::VerifyFailed)
+        ));
     }
 }

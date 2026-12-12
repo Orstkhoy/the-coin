@@ -140,8 +140,11 @@ private data class BroadcastRequestDto(
 )
 
 class ExplorerClient(
-    private val baseUrl: String = CoinParams.DEFAULT_EXPLORER_URL,
+    baseUrl: String = CoinParams.DEFAULT_EXPLORER_URL,
 ) {
+    @Volatile
+    private var currentBaseUrl: String = normalizeBaseUrl(baseUrl)
+
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -149,8 +152,23 @@ class ExplorerClient(
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
+    fun getBaseUrl(): String = currentBaseUrl
+
+    fun setBaseUrl(url: String) {
+        currentBaseUrl = normalizeBaseUrl(url)
+    }
+
+    private fun normalizeBaseUrl(url: String): String {
+        val trimmed = url.trim().trimEnd('/')
+        require(trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            "Explorer URL must start with http:// or https://"
+        }
+        trimmed.toHttpUrl()
+        return trimmed
+    }
+
     private fun buildUrl(vararg segments: String): HttpUrl {
-        val builder = baseUrl.toHttpUrl().newBuilder()
+        val builder = currentBaseUrl.toHttpUrl().newBuilder()
         for (segment in segments) {
             builder.addPathSegment(segment)
         }

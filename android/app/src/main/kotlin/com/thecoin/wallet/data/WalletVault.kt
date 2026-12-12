@@ -43,6 +43,7 @@ data class LocalWallet(
 @Serializable
 data class VaultData(
     val hdMnemonic: String? = null,
+    val hdPassphrase: String = "",
     val nextHdIndex: Int = 0,
     val wallets: List<LocalWallet> = emptyList(),
 )
@@ -169,14 +170,23 @@ class WalletVault(private val vaultFile: File) {
         cachedData = null
     }
 
-    fun createQuickHdWallet(label: String = "Main Miner"): Pair<String, LocalWallet> {
+    fun createQuickHdWallet(
+        label: String = "Main Miner",
+        bip39Passphrase: String = "",
+    ): Pair<String, LocalWallet> {
         val current = load()
         val phrase = current.hdMnemonic ?: Bip39.generateMnemonic(12)
-        val updated = current.copy(hdMnemonic = phrase)
+        val effectivePassphrase = if (current.hdMnemonic == null) bip39Passphrase else current.hdPassphrase
+        val updated = current.copy(hdMnemonic = phrase, hdPassphrase = effectivePassphrase)
         val (nextData, wallet) = deriveNext(updated, label, CoinAddress.AddressType.SEGWIT)
         save(nextData)
         return phrase to wallet
     }
+
+    fun initHdWallet(
+        label: String = "Main Miner",
+        bip39Passphrase: String = "",
+    ): Pair<String, LocalWallet> = createQuickHdWallet(label, bip39Passphrase)
 
     fun deriveNewWallet(label: String?, type: CoinAddress.AddressType): LocalWallet {
         val current = load()
@@ -202,9 +212,10 @@ class WalletVault(private val vaultFile: File) {
     fun restoreFromMnemonic(
         mnemonic: String,
         discovered: List<Pair<CoinAddress.AddressType, Int>> = emptyList(),
+        bip39Passphrase: String = "",
     ): VaultData {
         val normalized = Bip39.validate(mnemonic).getOrThrow()
-        val seed = Bip39.mnemonicToSeed(normalized)
+        val seed = Bip39.mnemonicToSeed(normalized, bip39Passphrase)
         val master = ExtendedKey.fromSeed(seed)
 
         val current = load()
@@ -241,9 +252,37 @@ class WalletVault(private val vaultFile: File) {
 
         val next = VaultData(
             hdMnemonic = normalized,
+            hdPassphrase = bip39Passphrase,
             nextHdIndex = maxIdx,
             wallets = ordered.sortedWith(compareBy({ it.hdIndex ?: Int.MAX_VALUE }, { it.address })),
         )
+        save(next)
+        return next
+    }
+
+    fun importMnemonic(
+        mnemonic: String,
+        discovered: List<Pair<CoinAddress.AddressType, Int>> = emptyList(),
+        bip39Passphrase: String = "",
+    ): VaultData = restoreFromMnemonic(mnemonic, discovered, bip39Passphrase)
+
+    fun renameWallet(address: String, newLabel: String): LocalWallet {
+        val trimmed = newLabel.trim()
+        require(trimmed.isNotEmpty()) { "Wallet label cannot be empty" }
+        val current = load()
+        val idx = current.wallets.indexOfFirst { it.address == address }
+        require(idx >= 0) { "Wallet not found in vault" }
+        val updatedWallet = current.wallets[idx].copy(label = trimmed)
+        val updatedList = current.wallets.toMutableList().apply { set(idx, updatedWallet) }
+        save(current.copy(wallets = updatedList))
+        return updatedWallet
+    }
+
+    fun deleteWallet(address: String): VaultData {
+        val current = load()
+        require(current.wallets.any { it.address == address }) { "Wallet not found in vault" }
+        val remaining = current.wallets.filterNot { it.address == address }
+        val next = current.copy(wallets = remaining)
         save(next)
         return next
     }
@@ -272,7 +311,7 @@ class WalletVault(private val vaultFile: File) {
         type: CoinAddress.AddressType,
     ): Pair<VaultData, LocalWallet> {
         val phrase = requireNotNull(data.hdMnemonic)
-        val master = ExtendedKey.fromSeed(Bip39.mnemonicToSeed(phrase))
+        val master = ExtendedKey.fromSeed(Bip39.mnemonicToSeed(phrase, data.hdPassphrase))
         val idx = data.nextHdIndex
         val path = "${type.pathPrefix}/$idx"
         val child = master.derivePath(path)

@@ -6,7 +6,7 @@ import {LockKeyhole} from 'lucide-react-native';
 import {Network,Profile,Secret} from './src/engine';
 import {Onboarding} from './src/Onboarding';
 import {Wallet} from './src/Wallet';
-import {Config,defaults,exists,MAINNET,read,store,unlock,write} from './src/vault';
+import {clearVault,Config,defaults,exists,MAINNET,read,store,unlock,write} from './src/vault';
 import {Busy,Button,Card,Choices,Header,Notice,Page,Txt,useColors} from './src/ui';
 
 function Shell(){
@@ -38,12 +38,16 @@ function Shell(){
     if(await exists(p.account.network))throw new Error('A wallet already exists on this network.');
     await authenticate(()=>store(p,secret,cfg.biometric));stored.current=true;setProfile(p);modeSet('locked');
   };
+  const resetWallet=async()=>{
+    await clearVault(cfg.network);stored.current=false;lock();
+  };
   const session=epoch.current,alive=()=>session===epoch.current;
   const switchNetwork=(n:Network)=>{if(n!==cfg.network)run(()=>openNetwork(n));};
   return <SafeAreaView style={{flex:1,backgroundColor:c.bg}}><StatusBar barStyle={c.bg==='#000000'?'light-content':'dark-content'}/><Header network={cfg.network} lock={profile?lock:undefined}/>
     <Notice busy={busy} error={error}/><Busy.Provider value={busy}>{profile?<Wallet key={revision} profile={profile} config={cfg} alive={alive} run={run}
       authorize={async()=>(await authenticate(()=>unlock(cfg.network))).secret} configure={configure} switchNetwork={switchNetwork}
-      protect={async biometric=>{const data=await authenticate(()=>unlock(cfg.network));await authenticate(()=>store(data.profile,data.secret,biometric));await configure({...cfg,biometric});}}/>:
+      protect={async biometric=>{const data=await authenticate(()=>unlock(cfg.network));await authenticate(()=>store(data.profile,data.secret,biometric));await configure({...cfg,biometric});}}
+      onResetWallet={resetWallet}/>:
       mode==='new'?<Onboarding key={revision} network={cfg.network} finish={finish} run={run} switchNetwork={switchNetwork}/>:
       <Page><Card><LockKeyhole size={32} color={c.text}/><Txt tone="title">{mode==='loading'?'Opening wallet':'Wallet locked'}</Txt>
        <Button primary title={mode==='loading'?'Open wallet':'Unlock wallet'} onPress={()=>run(async()=>{if(mode==='loading'){await openNetwork(cfg.network);return;}
@@ -52,4 +56,3 @@ function Shell(){
     </SafeAreaView>;
 }
 export default function App(){return <SafeAreaProvider><Shell/></SafeAreaProvider>;}
-

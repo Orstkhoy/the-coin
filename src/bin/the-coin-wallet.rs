@@ -16,9 +16,11 @@ use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use bitcoin::psbt::Psbt as BitcoinPsbt;
+use std::fs;
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use zeroize::Zeroize;
 use std::sync::{Arc, Mutex};
@@ -45,9 +47,11 @@ use the_coin::merkle::compute_witness_commitment;
 use the_coin::network::{broadcast_block, broadcast_tx, sync_from_peer, sync_mempool_from_peer};
 use the_coin::script::Script;
 use the_coin::standalone_wallet::{
-    combine_and_finalize_psbts, create_psbt_for_account_mut, encode_wif, ledger_device_info,
+    combine_and_finalize_psbts, create_batch_psbt_for_account, create_batch_psbt_for_account_mut,
+    create_psbt_for_account_mut, create_rbf_bump_psbt_mut, encode_wif, ledger_device_info,
     ledger_import_hd_account, ledger_sign_psbt, sign_psbt_for_account, sync_account,
-    AccountScheme, ChainBackend, KeystoreKind, LedgerTarget, StandaloneVault, DEFAULT_GAP_LIMIT,
+    AccountScheme, ChainBackend, KeystoreKind, LedgerTarget, StandaloneVault, WalletAccount,
+    DEFAULT_GAP_LIMIT,
 };
 use the_coin::storage::Storage;
 use the_coin::transaction::Transaction;
@@ -134,10 +138,25 @@ enum WalletCliCommand {
         #[arg(long)]
         passphrase: String,
     },
+    /// Manage standalone vault security settings.
+    Vault {
+        #[command(subcommand)]
+        action: VaultCommand,
+    },
     /// Manage BIP-44/49/84/86, BIP-388 Wallet Policy, Watch-Only xpub, and WIF accounts.
     Account {
         #[command(subcommand)]
         action: AccountCommand,
+    },
+    /// Inspect, freeze, and unfreeze account UTXOs for coin control.
+    Utxo {
+        #[command(subcommand)]
+        action: UtxoCommand,
+    },
+    /// Manage BIP-329 wallet labels (set, export JSONL, import JSONL).
+    Labels {
+        #[command(subcommand)]
+        action: LabelsCommand,
     },
     /// Derive a receive or change address for an account.
     Address {
@@ -165,22 +184,72 @@ enum WalletCliCommand {
         #[command(subcommand)]
         action: PsbtCommand,
     },
-    /// One-shot standalone send: build PSBT -> sign via Ledger APDU engine -> finalize -> broadcast.
+    /// One-shot standalone send (supports `--all` sweep, `--dry-run`, `--fee-rate auto`, and coin control).
     Send {
         #[arg(long)]
         account: String,
         #[arg(long)]
         to: String,
         #[arg(long)]
-        amount: String,
-        #[arg(long, default_value_t = 2)]
-        fee_rate: u64,
+        amount: Option<String>,
+        /// Sweep all spendable non-frozen UTXOs minus exact fee into `--to`.
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Build and print PSBT/fee preview without signing, broadcasting, or mutating vault.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Fee rate in sat/vB, or `auto` (default) to query backend estimate.
+        #[arg(long)]
+        fee_rate: Option<String>,
         #[arg(long, default_value = "bnb")]
         strategy: String,
         #[arg(long, default_value_t = false)]
         no_rbf: bool,
         #[arg(long)]
         memo: Option<String>,
+        /// Optional comma-separated list of `txid:vout` outpoints for manual coin control.
+        #[arg(long, value_delimiter = ',')]
+        utxos: Option<Vec<String>>,
+    },
+    /// Batch send to multiple recipients (`--to <addr:amount>` repeatable).
+    SendMany {
+        #[arg(long)]
+        account: String,
+        #[arg(long = "to", required = true)]
+        to: Vec<String>,
+        /// Fee rate in sat/vB, or `auto` (default) to query backend estimate.
+        #[arg(long)]
+        fee_rate: Option<String>,
+        #[arg(long, default_value = "bnb")]
+        strategy: String,
+        #[arg(long, default_value_t = false)]
+        no_rbf: bool,
+        #[arg(long)]
+        memo: Option<String>,
+        /// Build and print PSBT/fee preview without signing, broadcasting, or mutating vault.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Optional comma-separated list of `txid:vout` outpoints for manual coin control.
+        #[arg(long, value_delimiter = ',')]
+        utxos: Option<Vec<String>>,
+    },
+    /// One-click BIP-125 RBF fee bump from an existing RBF-enabled PSBT.
+    BumpFee {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        psbt: Option<String>,
+        #[arg(long)]
+        psbt_file: Option<PathBuf>,
+        /// New higher fee rate in sat/vB, or `auto` to query backend estimate.
+        #[arg(long)]
+        fee_rate: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        sign: bool,
+        #[arg(long, default_value_t = false)]
+        broadcast: bool,
     },
     /// Broadcast a signed canonical Bitcoin-wire raw transaction hex.
     Broadcast {
@@ -194,6 +263,61 @@ enum WalletCliCommand {
     },
     /// Print Ledger Live / BitcoinJS / Electrum / Sparrow currency specification JSON.
     NetworkParams,
+}
+
+#[derive(Subcommand)]
+enum VaultCommand {
+    /// Re-encrypt `wallet_vault.json` with a new passphrase.
+    ChangePassphrase {
+        #[arg(long)]
+        new_passphrase: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum UtxoCommand {
+    /// List cached UTXOs for an account along with freeze status and BIP-329 labels.
+    List {
+        #[arg(long)]
+        account: String,
+    },
+    /// Freeze an outpoint (`txid:vout`) so coin selection skips it.
+    Freeze {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        outpoint: String,
+    },
+    /// Unfreeze a previously frozen outpoint (`txid:vout`).
+    Unfreeze {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        outpoint: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum LabelsCommand {
+    /// Set or clear a BIP-329 label (`--type tx|addr|pubkey|input|output|xpub`).
+    Set {
+        #[arg(long = "type")]
+        kind: String,
+        #[arg(long = "ref")]
+        reference: String,
+        #[arg(long)]
+        label: String,
+    },
+    /// Export all BIP-329 labels as JSON Lines (to stdout or `--out <path>`).
+    Export {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Import BIP-329 labels from a `.jsonl` file.
+    Import {
+        #[arg(long)]
+        file: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -237,6 +361,18 @@ enum AccountCommand {
         #[arg(long)]
         name: String,
     },
+    /// Rename an existing account in the vault.
+    Rename {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        new_name: String,
+    },
+    /// Permanently delete an account from the vault.
+    Delete {
+        #[arg(long)]
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -247,35 +383,59 @@ enum PsbtCommand {
         #[arg(long)]
         to: String,
         #[arg(long)]
-        amount: String,
-        #[arg(long, default_value_t = 2)]
-        fee_rate: u64,
+        amount: Option<String>,
+        /// Sweep all spendable non-frozen UTXOs minus exact fee into `--to`.
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Fee rate in sat/vB, or `auto` (default) to query backend estimate.
+        #[arg(long)]
+        fee_rate: Option<String>,
         #[arg(long, default_value = "bnb")]
         strategy: String,
         #[arg(long, default_value_t = false)]
         no_rbf: bool,
         #[arg(long)]
         memo: Option<String>,
+        /// Optional comma-separated `txid:vout` outpoints for manual coin control.
+        #[arg(long, value_delimiter = ',')]
+        utxos: Option<Vec<String>>,
+        /// Write PSBTv0 Base64 to file instead of passing via stdout/args.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     Sign {
         #[arg(long)]
         account: String,
         #[arg(long)]
-        psbt: String,
+        psbt: Option<String>,
+        #[arg(long)]
+        psbt_file: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     Combine {
         #[arg(long, value_delimiter = ',')]
         psbts: Vec<String>,
+        #[arg(long = "psbt-file")]
+        psbt_files: Vec<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     Finalize {
         #[arg(long)]
-        psbt: String,
+        psbt: Option<String>,
+        #[arg(long)]
+        psbt_file: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         broadcast: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     Decode {
         #[arg(long)]
-        psbt: String,
+        psbt: Option<String>,
+        #[arg(long)]
+        psbt_file: Option<PathBuf>,
     },
 }
 
@@ -306,9 +466,13 @@ enum LedgerCommand {
         #[arg(long)]
         account: String,
         #[arg(long)]
-        psbt: String,
+        psbt: Option<String>,
+        #[arg(long)]
+        psbt_file: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         finalize: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -319,6 +483,70 @@ fn parse_strategy(s: &str) -> Result<PickingStrategy, String> {
         "merge" => Ok(PickingStrategy::Merge),
         other => Err(format!("unknown picking strategy '{other}' (use bnb, deep-first, or merge)")),
     }
+}
+
+fn resolve_fee_rate(spec: Option<&str>, backend: &ChainBackend) -> Result<u64, String> {
+    match spec.map(str::trim) {
+        None | Some("") => Ok(backend.estimate_fee_sat_per_vb()),
+        Some(s) if s.eq_ignore_ascii_case("auto") => Ok(backend.estimate_fee_sat_per_vb()),
+        Some(s) => {
+            let rate = s.parse::<u64>().map_err(|_| {
+                format!("invalid --fee-rate '{s}' (expected positive integer sat/vB or 'auto')")
+            })?;
+            if rate == 0 {
+                return Err("--fee-rate must be at least 1 sat/vB".into());
+            }
+            Ok(rate)
+        }
+    }
+}
+
+fn resolve_fee_rate_json(val: Option<&Value>, backend: &ChainBackend) -> Result<u64, String> {
+    match val {
+        None | Some(Value::Null) => Ok(backend.estimate_fee_sat_per_vb()),
+        Some(Value::Number(n)) => {
+            let rate = n
+                .as_u64()
+                .ok_or_else(|| "fee_rate must be a positive integer or 'auto'".to_string())?;
+            if rate == 0 {
+                return Err("fee_rate must be at least 1 sat/vB".into());
+            }
+            Ok(rate)
+        }
+        Some(Value::String(s)) => resolve_fee_rate(Some(s), backend),
+        Some(_) => Err("fee_rate must be a positive integer or 'auto'".into()),
+    }
+}
+
+fn load_psbt_arg(psbt: Option<&str>, psbt_file: Option<&Path>) -> Result<BitcoinPsbt, String> {
+    match (psbt, psbt_file) {
+        (Some(_), Some(_)) => Err("specify either --psbt or --psbt-file, not both".into()),
+        (Some(s), None) => parse_psbt_any(s),
+        (None, Some(path)) => {
+            let raw = fs::read_to_string(path)
+                .map_err(|e| format!("failed to read PSBT file {}: {e}", path.display()))?;
+            parse_psbt_any(&raw)
+        }
+        (None, None) => Err("must provide either --psbt <base64|hex> or --psbt-file <path>".into()),
+    }
+}
+
+fn write_out_file(path: &Path, content: &str) -> Result<(), String> {
+    fs::write(path, content)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+fn parse_recipient_spec(spec: &str) -> Result<(String, u64), String> {
+    let (addr, amt_str) = spec
+        .trim()
+        .rsplit_once(':')
+        .ok_or_else(|| format!("invalid --to '{spec}' (expected '<address>:<amount>')"))?;
+    let addr_trimmed = addr.trim();
+    if addr_trimmed.is_empty() {
+        return Err(format!("empty address in --to '{spec}'"));
+    }
+    let units = parse_coins(amt_str.trim())?;
+    Ok((addr_trimmed.to_string(), units))
 }
 
 fn parse_ledger_target(spec: &str) -> Result<LedgerTarget, String> {
@@ -408,6 +636,115 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
             vault.save(&wallet_dir, Some(&passphrase))?;
             println!("Vault encrypted with ChaCha20-Poly1305 + PBKDF2.");
         }
+        WalletCliCommand::Vault { action } => match action {
+            VaultCommand::ChangePassphrase { new_passphrase } => {
+                if new_passphrase.len() < 8 {
+                    return Err("new passphrase must be at least 8 characters".into());
+                }
+                let vault = StandaloneVault::load(&wallet_dir, pass)?;
+                vault.save(&wallet_dir, Some(&new_passphrase))?;
+                println!("Vault passphrase updated and re-encrypted.");
+            }
+        },
+        WalletCliCommand::Utxo { action } => match action {
+            UtxoCommand::List { account } => {
+                let vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let acct = vault.resolve_account(&account)?;
+                if acct.utxo_cache.is_empty() {
+                    println!("No cached UTXOs for account '{}'.", acct.name);
+                } else {
+                    for u in &acct.utxo_cache {
+                        let op = WalletAccount::outpoint_key(&u.txid, u.vout);
+                        let frozen = acct.is_outpoint_frozen(&u.txid, u.vout);
+                        let label = vault
+                            .labels
+                            .get(&format!("output:{op}"))
+                            .map(|s| format!(" | label=\"{s}\""))
+                            .unwrap_or_default();
+                        println!(
+                            "{} | {} | h={} | spendable={} | frozen={} | {}{}",
+                            op,
+                            format_coins(u.value),
+                            u.height,
+                            u.spendable,
+                            frozen,
+                            u.address,
+                            label
+                        );
+                    }
+                }
+            }
+            UtxoCommand::Freeze { account, outpoint } => {
+                let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let acct = vault.resolve_account_mut(&account)?;
+                let added = acct.freeze_outpoint(&outpoint)?;
+                vault.save(&wallet_dir, pass)?;
+                if added {
+                    println!("Froze outpoint {} on account '{}'.", outpoint.trim(), account);
+                } else {
+                    println!("Outpoint {} was already frozen on account '{}'.", outpoint.trim(), account);
+                }
+            }
+            UtxoCommand::Unfreeze { account, outpoint } => {
+                let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let acct = vault.resolve_account_mut(&account)?;
+                let removed = acct.unfreeze_outpoint(&outpoint)?;
+                vault.save(&wallet_dir, pass)?;
+                if removed {
+                    println!("Unfroze outpoint {} on account '{}'.", outpoint.trim(), account);
+                } else {
+                    println!("Outpoint {} was not frozen on account '{}'.", outpoint.trim(), account);
+                }
+            }
+        },
+        WalletCliCommand::Labels { action } => match action {
+            LabelsCommand::Set {
+                kind,
+                reference,
+                label,
+            } => {
+                let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+                vault.set_label(&kind, &reference, &label)?;
+                vault.save(&wallet_dir, pass)?;
+                if label.trim().is_empty() {
+                    println!("Cleared BIP-329 label for {}:{}.", kind.trim(), reference.trim());
+                } else {
+                    println!(
+                        "Set BIP-329 label for {}:{} => \"{}\".",
+                        kind.trim(),
+                        reference.trim(),
+                        label.trim()
+                    );
+                }
+            }
+            LabelsCommand::Export { out } => {
+                let vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let jsonl = vault.export_bip329_jsonl();
+                if let Some(out_path) = out {
+                    write_out_file(&out_path, &jsonl)?;
+                    println!(
+                        "Exported {} BIP-329 label(s) to {}.",
+                        vault.labels.len(),
+                        out_path.display()
+                    );
+                } else {
+                    println!("{jsonl}");
+                }
+            }
+            LabelsCommand::Import { file } => {
+                let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let raw = fs::read_to_string(&file)
+                    .map_err(|e| format!("failed to read {}: {e}", file.display()))?;
+                let count = vault.import_bip329_jsonl(&raw)?;
+                vault.save(&wallet_dir, pass)?;
+                println!(
+                    "Imported {} BIP-329 label record(s) from {} (total={}).",
+                    count,
+                    file.display(),
+                    vault.labels.len()
+                );
+            }
+        },
         WalletCliCommand::Account { action } => match action {
             AccountCommand::New { name, scheme, index } => {
                 let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
@@ -508,6 +845,18 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
                 });
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
             }
+            AccountCommand::Rename { name, new_name } => {
+                let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+                vault.rename_account(&name, &new_name)?;
+                vault.save(&wallet_dir, pass)?;
+                println!("Renamed account '{}' -> '{}'.", name, new_name.trim());
+            }
+            AccountCommand::Delete { name } => {
+                let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+                let removed = vault.delete_account(&name)?;
+                vault.save(&wallet_dir, pass)?;
+                println!("Deleted account '{}' ({:?}).", removed.name, removed.scheme);
+            }
         },
         WalletCliCommand::Address {
             account,
@@ -580,27 +929,44 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
                 account,
                 to,
                 amount,
+                all,
                 fee_rate,
                 strategy,
                 no_rbf,
                 memo,
+                utxos,
+                out,
             } => {
                 let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
                 let acct = vault.resolve_account_mut(&account)?;
-                let amount_units = parse_coins(&amount)?;
+                let amount_units = if all {
+                    0
+                } else {
+                    let amt_str = amount
+                        .as_deref()
+                        .ok_or_else(|| "--amount is required unless --all is specified".to_string())?;
+                    parse_coins(amt_str)?
+                };
+                let rate = resolve_fee_rate(fee_rate.as_deref(), &backend)?;
                 let strat = parse_strategy(&strategy)?;
-                let (psbt, fee, change_used) = create_psbt_for_account_mut(
+                let recipients = [(to, amount_units)];
+                let (psbt, fee, change_used) = create_batch_psbt_for_account_mut(
                     acct,
-                    &to,
-                    amount_units,
-                    fee_rate,
+                    &recipients,
+                    all,
+                    rate,
                     !no_rbf,
                     0,
                     memo.map(|m| m.into_bytes()),
                     strat,
+                    utxos.as_deref(),
                 )?;
                 if change_used {
                     vault.save(&wallet_dir, pass)?;
+                }
+                let v0_b64 = psbt.to_string();
+                if let Some(ref out_path) = out {
+                    write_out_file(out_path, &v0_b64)?;
                 }
                 let v2 = PsbtV2::from_bitcoin_psbt(&psbt).map_err(|e| e.to_string())?;
                 let v2_b64 = base64::Engine::encode(
@@ -608,36 +974,72 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
                     v2.serialize(),
                 );
                 println!("{}", serde_json::to_string_pretty(&json!({
+                    "fee_rate_sat_per_vb": rate,
                     "fee_units": fee,
                     "fee_formatted": format_coins(fee),
-                    "psbt_v0_base64": psbt.to_string(),
+                    "out_file": out.as_ref().map(|p| p.display().to_string()),
+                    "psbt_v0_base64": v0_b64,
                     "psbt_v2_base64": v2_b64,
                 })).unwrap());
             }
-            PsbtCommand::Sign { account, psbt } => {
+            PsbtCommand::Sign {
+                account,
+                psbt,
+                psbt_file,
+                out,
+            } => {
                 let vault = StandaloneVault::load(&wallet_dir, pass)?;
                 let acct = vault.resolve_account(&account)?;
-                let mut parsed = parse_psbt_any(&psbt)?;
+                let mut parsed = load_psbt_arg(psbt.as_deref(), psbt_file.as_deref())?;
                 let sigs = sign_psbt_for_account(&mut parsed, acct, &vault, bip39_pass)?;
+                let v0_b64 = parsed.to_string();
+                if let Some(ref out_path) = out {
+                    write_out_file(out_path, &v0_b64)?;
+                }
                 println!("{}", serde_json::to_string_pretty(&json!({
                     "signatures_added": sigs,
-                    "psbt_v0_base64": parsed.to_string(),
+                    "out_file": out.as_ref().map(|p| p.display().to_string()),
+                    "psbt_v0_base64": v0_b64,
                 })).unwrap());
             }
-            PsbtCommand::Combine { psbts } => {
-                let mut parsed = Vec::with_capacity(psbts.len());
+            PsbtCommand::Combine {
+                psbts,
+                psbt_files,
+                out,
+            } => {
+                let mut parsed = Vec::with_capacity(psbts.len() + psbt_files.len());
                 for p in &psbts {
                     parsed.push(parse_psbt_any(p)?);
                 }
+                for f in &psbt_files {
+                    let raw = fs::read_to_string(f)
+                        .map_err(|e| format!("failed to read PSBT file {}: {e}", f.display()))?;
+                    parsed.push(parse_psbt_any(&raw)?);
+                }
+                if parsed.is_empty() {
+                    return Err("provide at least one --psbts or --psbt-file".into());
+                }
                 let combined = combine_psbts(&parsed)?;
-                println!("{}", combined);
+                let combined_str = combined.to_string();
+                if let Some(ref out_path) = out {
+                    write_out_file(out_path, &combined_str)?;
+                }
+                println!("{combined_str}");
             }
-            PsbtCommand::Finalize { psbt, broadcast } => {
-                let mut parsed = parse_psbt_any(&psbt)?;
+            PsbtCommand::Finalize {
+                psbt,
+                psbt_file,
+                broadcast,
+                out,
+            } => {
+                let mut parsed = load_psbt_arg(psbt.as_deref(), psbt_file.as_deref())?;
                 let btc_tx = finalize_psbt(&mut parsed)?;
                 let raw_hex = hex::encode(bitcoin::consensus::encode::serialize(&btc_tx));
                 let coin_tx = Transaction::from_bitcoin_tx(&btc_tx).map_err(|e| e.to_string())?;
                 let txid = coin_tx.txid_hex();
+                if let Some(ref out_path) = out {
+                    write_out_file(out_path, &raw_hex)?;
+                }
                 let broadcast_res = if broadcast {
                     Some(backend.broadcast_raw_hex(&raw_hex, network)?)
                 } else {
@@ -646,11 +1048,12 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
                 println!("{}", serde_json::to_string_pretty(&json!({
                     "txid": txid,
                     "raw_hex": raw_hex,
+                    "out_file": out.as_ref().map(|p| p.display().to_string()),
                     "broadcast": broadcast_res,
                 })).unwrap());
             }
-            PsbtCommand::Decode { psbt } => {
-                let parsed = parse_psbt_any(&psbt)?;
+            PsbtCommand::Decode { psbt, psbt_file } => {
+                let parsed = load_psbt_arg(psbt.as_deref(), psbt_file.as_deref())?;
                 println!("{}", serde_json::to_string_pretty(&decode_psbt_json(&parsed, network)).unwrap());
             }
         },
@@ -658,27 +1061,62 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
             account,
             to,
             amount,
+            all,
+            dry_run,
             fee_rate,
             strategy,
             no_rbf,
             memo,
+            utxos,
         } => {
             let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
             let acct = vault.resolve_account_mut(&account)?;
             if !cli.offline {
                 let _ = sync_account(acct, &backend, DEFAULT_GAP_LIMIT)?;
             }
-            let amount_units = parse_coins(&amount)?;
+            let amount_units = if all {
+                0
+            } else {
+                let amt_str = amount
+                    .as_deref()
+                    .ok_or_else(|| "--amount is required unless --all is specified".to_string())?;
+                parse_coins(amt_str)?
+            };
+            let rate = resolve_fee_rate(fee_rate.as_deref(), &backend)?;
             let strat = parse_strategy(&strategy)?;
-            let (mut psbt, fee, _change_used) = create_psbt_for_account_mut(
+            let recipients = [(to, amount_units)];
+            if dry_run {
+                let (psbt, fee) = create_batch_psbt_for_account(
+                    acct,
+                    &recipients,
+                    all,
+                    rate,
+                    !no_rbf,
+                    0,
+                    memo.map(|m| m.into_bytes()),
+                    strat,
+                    utxos.as_deref(),
+                )?;
+                let mut info = decode_psbt_json(&psbt, network);
+                if let Some(obj) = info.as_object_mut() {
+                    obj.insert("dry_run".into(), json!(true));
+                    obj.insert("sweep_all".into(), json!(all));
+                    obj.insert("fee_rate_sat_per_vb".into(), json!(rate));
+                    obj.insert("fee_formatted".into(), json!(format_coins(fee)));
+                }
+                println!("{}", serde_json::to_string_pretty(&info).unwrap());
+                return Ok(());
+            }
+            let (mut psbt, fee, _change_used) = create_batch_psbt_for_account_mut(
                 acct,
-                &to,
-                amount_units,
-                fee_rate,
+                &recipients,
+                all,
+                rate,
                 !no_rbf,
                 0,
                 memo.map(|m| m.into_bytes()),
                 strat,
+                utxos.as_deref(),
             )?;
             let acct_clone = acct.clone();
             sign_psbt_for_account(&mut psbt, &acct_clone, &vault, bip39_pass)?;
@@ -687,8 +1125,122 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
             let res = backend.broadcast_raw_hex(&raw_hex, network)?;
             vault.save(&wallet_dir, pass)?;
             println!("Signed & broadcast via LedgerHQ PSBT pipeline:");
-            println!("  TXID: {}", res);
-            println!("  Fee:  {}", format_coins(fee));
+            println!("  TXID:     {}", res);
+            println!("  Fee Rate: {} sat/vB", rate);
+            println!("  Fee:      {}", format_coins(fee));
+        }
+        WalletCliCommand::SendMany {
+            account,
+            to,
+            fee_rate,
+            strategy,
+            no_rbf,
+            memo,
+            dry_run,
+            utxos,
+        } => {
+            let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+            let acct = vault.resolve_account_mut(&account)?;
+            if !cli.offline {
+                let _ = sync_account(acct, &backend, DEFAULT_GAP_LIMIT)?;
+            }
+            let mut recipients = Vec::with_capacity(to.len());
+            for spec in &to {
+                recipients.push(parse_recipient_spec(spec)?);
+            }
+            let rate = resolve_fee_rate(fee_rate.as_deref(), &backend)?;
+            let strat = parse_strategy(&strategy)?;
+            if dry_run {
+                let (psbt, fee) = create_batch_psbt_for_account(
+                    acct,
+                    &recipients,
+                    false,
+                    rate,
+                    !no_rbf,
+                    0,
+                    memo.map(|m| m.into_bytes()),
+                    strat,
+                    utxos.as_deref(),
+                )?;
+                let mut info = decode_psbt_json(&psbt, network);
+                if let Some(obj) = info.as_object_mut() {
+                    obj.insert("dry_run".into(), json!(true));
+                    obj.insert("fee_rate_sat_per_vb".into(), json!(rate));
+                    obj.insert("fee_formatted".into(), json!(format_coins(fee)));
+                }
+                println!("{}", serde_json::to_string_pretty(&info).unwrap());
+                return Ok(());
+            }
+            let (mut psbt, fee, _change_used) = create_batch_psbt_for_account_mut(
+                acct,
+                &recipients,
+                false,
+                rate,
+                !no_rbf,
+                0,
+                memo.map(|m| m.into_bytes()),
+                strat,
+                utxos.as_deref(),
+            )?;
+            let acct_clone = acct.clone();
+            sign_psbt_for_account(&mut psbt, &acct_clone, &vault, bip39_pass)?;
+            let btc_tx = finalize_psbt(&mut psbt)?;
+            let raw_hex = hex::encode(bitcoin::consensus::encode::serialize(&btc_tx));
+            let res = backend.broadcast_raw_hex(&raw_hex, network)?;
+            vault.save(&wallet_dir, pass)?;
+            println!("Signed & broadcast batch send ({} recipients):", recipients.len());
+            println!("  TXID:     {}", res);
+            println!("  Fee Rate: {} sat/vB", rate);
+            println!("  Fee:      {}", format_coins(fee));
+        }
+        WalletCliCommand::BumpFee {
+            account,
+            psbt,
+            psbt_file,
+            fee_rate,
+            out,
+            sign,
+            broadcast,
+        } => {
+            let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+            let orig_psbt = load_psbt_arg(psbt.as_deref(), psbt_file.as_deref())?;
+            let rate = resolve_fee_rate(fee_rate.as_deref(), &backend)?;
+            let acct = vault.resolve_account_mut(&account)?;
+            let (mut bumped, new_fee, change_used) =
+                create_rbf_bump_psbt_mut(acct, &orig_psbt, rate)?;
+            let acct_clone = acct.clone();
+            if change_used {
+                vault.save(&wallet_dir, pass)?;
+            }
+            let sigs = if sign || broadcast {
+                Some(sign_psbt_for_account(&mut bumped, &acct_clone, &vault, bip39_pass)?)
+            } else {
+                None
+            };
+            let v0_b64 = bumped.to_string();
+            if let Some(ref out_path) = out {
+                write_out_file(out_path, &v0_b64)?;
+            }
+            let (raw_hex, txid, broadcast_res) = if broadcast {
+                let btc_tx = finalize_psbt(&mut bumped)?;
+                let hex_str = hex::encode(bitcoin::consensus::encode::serialize(&btc_tx));
+                let coin_tx = Transaction::from_bitcoin_tx(&btc_tx).map_err(|e| e.to_string())?;
+                let bres = backend.broadcast_raw_hex(&hex_str, network)?;
+                (Some(hex_str), Some(coin_tx.txid_hex()), Some(bres))
+            } else {
+                (None, None, None)
+            };
+            println!("{}", serde_json::to_string_pretty(&json!({
+                "fee_rate_sat_per_vb": rate,
+                "fee_units": new_fee,
+                "fee_formatted": format_coins(new_fee),
+                "signatures_added": sigs,
+                "txid": txid,
+                "raw_hex": raw_hex,
+                "broadcast": broadcast_res,
+                "out_file": out.as_ref().map(|p| p.display().to_string()),
+                "psbt_v0_base64": v0_b64,
+            })).unwrap());
         }
         WalletCliCommand::Broadcast { tx } => {
             let res = backend.broadcast_raw_hex(&tx, network)?;
@@ -761,24 +1313,32 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
                 LedgerCommand::Sign {
                     account,
                     psbt,
+                    psbt_file,
                     finalize,
+                    out,
                 } => {
                     let vault = StandaloneVault::load(&wallet_dir, pass)?;
                     let acct = vault.resolve_account(&account)?;
-                    let mut parsed = parse_psbt_any(&psbt)?;
+                    let mut parsed = load_psbt_arg(psbt.as_deref(), psbt_file.as_deref())?;
                     let count = ledger_sign_psbt(&mut parsed, acct, &target)?;
+                    let v0_b64 = parsed.to_string();
+                    if let Some(ref out_path) = out {
+                        write_out_file(out_path, &v0_b64)?;
+                    }
                     if finalize {
                         let btc_tx = finalize_psbt(&mut parsed)?;
                         let raw_hex = hex::encode(bitcoin::consensus::encode::serialize(&btc_tx));
                         println!("{}", serde_json::to_string_pretty(&json!({
                             "signatures_added": count,
                             "raw_hex": raw_hex,
-                            "psbt_v0_base64": parsed.to_string(),
+                            "out_file": out.as_ref().map(|p| p.display().to_string()),
+                            "psbt_v0_base64": v0_b64,
                         })).unwrap());
                     } else {
                         println!("{}", serde_json::to_string_pretty(&json!({
                             "signatures_added": count,
-                            "psbt_v0_base64": parsed.to_string(),
+                            "out_file": out.as_ref().map(|p| p.display().to_string()),
+                            "psbt_v0_base64": v0_b64,
                         })).unwrap());
                     }
                 }
@@ -949,16 +1509,57 @@ struct PsbtCreateReq {
     account: String,
     to: String,
     amount: String,
-    #[serde(default = "default_rate")]
-    fee_rate: u64,
+    #[serde(default)]
+    fee_rate: Option<Value>,
     #[serde(default = "default_bnb")]
     strategy: String,
     #[serde(default = "default_true")]
     rbf: bool,
     memo: Option<String>,
 }
-fn default_rate() -> u64 {
-    2
+
+#[derive(Deserialize)]
+struct BatchRecipientReq {
+    to: String,
+    #[serde(default)]
+    amount: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PsbtBatchReq {
+    account: String,
+    recipients: Vec<BatchRecipientReq>,
+    #[serde(default)]
+    sweep_all: bool,
+    #[serde(default)]
+    fee_rate: Option<Value>,
+    #[serde(default = "default_bnb")]
+    strategy: String,
+    #[serde(default = "default_true")]
+    rbf: bool,
+    memo: Option<String>,
+    #[serde(default)]
+    selected_outpoints: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct UtxoFreezeReq {
+    account: String,
+    outpoint: String,
+    #[serde(default = "default_true")]
+    freeze: bool,
+}
+
+#[derive(Deserialize)]
+struct LabelsPostReq {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(rename = "ref", default)]
+    reference: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    jsonl: Option<String>,
 }
 fn default_bnb() -> String {
     "bnb".into()
@@ -1400,6 +2001,14 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 return;
             };
             let pass = ctx.passphrase.lock().unwrap().clone();
+            let backend = ctx.backend();
+            let fee_rate = match resolve_fee_rate_json(req.fee_rate.as_ref(), &backend) {
+                Ok(r) => r,
+                Err(e) => {
+                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                    return;
+                }
+            };
             match (
                 parse_coins(&req.amount),
                 parse_strategy(&req.strategy),
@@ -1410,7 +2019,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         acct,
                         req.to.trim(),
                         amt,
-                        req.fee_rate,
+                        fee_rate,
                         req.rbf,
                         0,
                         req.memo.filter(|m| !m.trim().is_empty()).map(|m| m.into_bytes()),
@@ -1425,6 +2034,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                             }
                             let mut info = decode_psbt_json(&psbt, ctx.network);
                             if let Some(obj) = info.as_object_mut() {
+                                obj.insert("fee_rate_sat_per_vb".into(), json!(fee_rate));
                                 obj.insert("fee_formatted".into(), json!(format_coins(fee)));
                             }
                             send_json(stream, "200 OK", &info);
@@ -1436,6 +2046,188 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                     send_json(stream, "400 Bad Request", &json!({ "error": e }));
                 }
+            }
+        }
+        ("POST", "/api/standalone/psbt/batch") => {
+            let Ok(req) = serde_json::from_str::<PsbtBatchReq>(&body) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+                return;
+            };
+            let pass = ctx.passphrase.lock().unwrap().clone();
+            let backend = ctx.backend();
+            let fee_rate = match resolve_fee_rate_json(req.fee_rate.as_ref(), &backend) {
+                Ok(r) => r,
+                Err(e) => {
+                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                    return;
+                }
+            };
+            let strat = match parse_strategy(&req.strategy) {
+                Ok(s) => s,
+                Err(e) => {
+                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                    return;
+                }
+            };
+            let mut recipients = Vec::with_capacity(req.recipients.len());
+            for r in &req.recipients {
+                let units = if req.sweep_all {
+                    0
+                } else {
+                    match r.amount.as_deref().map(parse_coins) {
+                        Some(Ok(v)) => v,
+                        Some(Err(e)) => {
+                            send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                            return;
+                        }
+                        None => {
+                            send_json(stream, "400 Bad Request", &json!({ "error": "recipient amount is required unless sweep_all is true" }));
+                            return;
+                        }
+                    }
+                };
+                recipients.push((r.to.trim().to_string(), units));
+            }
+            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+                Ok(mut vault) => match vault.resolve_account_mut(&req.account) {
+                    Ok(acct) => match create_batch_psbt_for_account_mut(
+                        acct,
+                        &recipients,
+                        req.sweep_all,
+                        fee_rate,
+                        req.rbf,
+                        0,
+                        req.memo.filter(|m| !m.trim().is_empty()).map(|m| m.into_bytes()),
+                        strat,
+                        req.selected_outpoints.as_deref(),
+                    ) {
+                        Ok((psbt, fee, change_used)) => {
+                            if change_used {
+                                if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                                    send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
+                                    return;
+                                }
+                            }
+                            let mut info = decode_psbt_json(&psbt, ctx.network);
+                            if let Some(obj) = info.as_object_mut() {
+                                obj.insert("fee_rate_sat_per_vb".into(), json!(fee_rate));
+                                obj.insert("fee_formatted".into(), json!(format_coins(fee)));
+                            }
+                            send_json(stream, "200 OK", &info);
+                        }
+                        Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+                    },
+                    Err(e) => send_json(stream, "404 Not Found", &json!({ "error": e })),
+                },
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/standalone/utxo/freeze") => {
+            let Ok(req) = serde_json::from_str::<UtxoFreezeReq>(&body) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+                return;
+            };
+            let pass = ctx.passphrase.lock().unwrap().clone();
+            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+                Ok(mut vault) => match vault.resolve_account_mut(&req.account) {
+                    Ok(acct) => {
+                        let res = if req.freeze {
+                            acct.freeze_outpoint(&req.outpoint)
+                        } else {
+                            acct.unfreeze_outpoint(&req.outpoint)
+                        };
+                        match res {
+                            Ok(changed) => {
+                                let frozen_list: Vec<String> =
+                                    acct.frozen_outpoints.iter().cloned().collect();
+                                if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                                    send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
+                                    return;
+                                }
+                                send_json(
+                                    stream,
+                                    "200 OK",
+                                    &json!({
+                                        "ok": true,
+                                        "account": req.account,
+                                        "outpoint": req.outpoint.trim(),
+                                        "frozen": req.freeze,
+                                        "changed": changed,
+                                        "frozen_outpoints": frozen_list,
+                                    }),
+                                );
+                            }
+                            Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+                        }
+                    }
+                    Err(e) => send_json(stream, "404 Not Found", &json!({ "error": e })),
+                },
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+            }
+        }
+        ("GET", "/api/standalone/labels") => {
+            let pass = ctx.passphrase.lock().unwrap().clone();
+            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+                Ok(vault) => {
+                    let jsonl = vault.export_bip329_jsonl();
+                    send_json(
+                        stream,
+                        "200 OK",
+                        &json!({
+                            "labels": vault.labels,
+                            "jsonl": jsonl,
+                            "count": vault.labels.len(),
+                        }),
+                    );
+                }
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/standalone/labels") => {
+            let Ok(req) = serde_json::from_str::<LabelsPostReq>(&body) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+                return;
+            };
+            let pass = ctx.passphrase.lock().unwrap().clone();
+            match StandaloneVault::load(&ctx.wallet_dir, pass.as_deref()) {
+                Ok(mut vault) => {
+                    let imported = if let Some(ref jsonl) = req.jsonl {
+                        match vault.import_bip329_jsonl(jsonl) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                                return;
+                            }
+                        }
+                    } else if let (Some(ref kind), Some(ref reference)) = (&req.kind, &req.reference) {
+                        if let Err(e) = vault.set_label(kind, reference, req.label.as_deref().unwrap_or("")) {
+                            send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                            return;
+                        }
+                        1
+                    } else {
+                        send_json(
+                            stream,
+                            "400 Bad Request",
+                            &json!({ "error": "provide either {type, ref, label} or {jsonl}" }),
+                        );
+                        return;
+                    };
+                    if let Err(e) = vault.save(&ctx.wallet_dir, pass.as_deref()) {
+                        send_json(stream, "500 Internal Server Error", &json!({ "error": format!("failed to save vault: {e}") }));
+                        return;
+                    }
+                    send_json(
+                        stream,
+                        "200 OK",
+                        &json!({
+                            "ok": true,
+                            "imported": imported,
+                            "count": vault.labels.len(),
+                        }),
+                    );
+                }
+                Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
             }
         }
         ("POST", "/api/standalone/psbt/sign") => {
@@ -2131,6 +2923,7 @@ fn build_state(ctx: &AppContext) -> Value {
                             "descriptor": a.multipath_descriptor(),
                             "receive_address": recv0,
                             "balance": bal,
+                            "frozen_outpoints": a.frozen_outpoints,
                         })
                     })
                     .collect();
