@@ -2,6 +2,12 @@
 
 All notable changes to **The Coin (`COIN`)** are documented in this file.
 
+## [0.8.2] - 2026-12-20
+
+### Release Engineering & Android Signing
+- Wired GitHub Actions `release.yml` `android` job to the `android-production-signing` environment to decode the PKCS12 release keystore at build time, sign `the-coin-android.apk` with the production release key (`CN=The Coin Android Release`), remove the temporary keystore immediately after building (`if: always()`), and verify the APK signature and SHA-256 certificate digest with `apksigner` before publishing.
+- Synchronized version bumps across workspace crates, native Android (`versionCode = 82`, `versionName = "0.8.2"`), and mobile wallet manifests.
+
 ## [0.8.1] - 2026-12-12
 
 ### Security & Consensus Hardening (PR #5)

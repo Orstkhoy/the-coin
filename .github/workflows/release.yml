@@ -65,6 +65,7 @@ jobs:
             ${{ matrix.checksum_artifact }}
 
   android:
+    environment: android-production-signing
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -78,8 +79,31 @@ jobs:
       - name: Install Android SDK Platform 36
         run: |
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
-      - name: Run Android Unit Tests & Build Release APK
+      - name: Decode Android Release Keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then
+              echo "ERROR: Missing required signing secret $var in environment android-production-signing"
+              exit 1
+            fi
+          done
+          KEYSTORE_FILE="${RUNNER_TEMP}/the-coin-release.p12"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          test -s "$KEYSTORE_FILE"
+          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+      - name: Run Android Unit Tests & Build Signed Release APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           chmod +x gradlew
@@ -93,10 +117,24 @@ jobs:
             fi
             sleep $((attempt * 15))
           done
-      - name: Package Android APK and SHA256SUM
+      - name: Clean Up Android Release Keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/the-coin-release.p12"
+      - name: Verify Signed APK, Package and SHA256SUM
         run: |
           set -euo pipefail
-          APK=$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK" ]; then
+            echo "ERROR: Expected signed APK at $APK"
+            ls -la android/app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+          CERT_OUT=$("${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$APK")
+          echo "$CERT_OUT"
+          echo "$CERT_OUT" | grep -qi "SHA-256 digest: beb0b9e463b8f16383991d475a6763f02ec4cdc5f24eaa5ef052c3e5a7393d66" || {
+            echo "ERROR: APK certificate SHA-256 digest does not match expected release keystore!"
+            exit 1
+          }
           cp "$APK" the-coin-android.apk
           sha256sum the-coin-android.apk > SHA256SUMS-android.txt
       - name: Publish Android APK to GitHub Release
