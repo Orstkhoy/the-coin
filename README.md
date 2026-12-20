@@ -1,4 +1,4 @@
-# The Coin (`COIN`) v0.8.2
+# The Coin (`COIN`) v0.8.3
 
 A full-featured, ultra-scarce, fair-launch Bitcoin-architecture Layer-1 cryptocurrency built from scratch in Rust — with a **non-custodial iOS & Android LedgerHQ Mobile Wallet (`mobile/`)**, a **native Kotlin + Jetpack Compose Android Miner & Wallet App (`android/`)**, standalone **Desktop Miner & Wallet (`the-coin-miner`)**, **The Coin Studio (`the-coin-wallet`)**, and **Core Full Node & Zero-Knowledge Block Explorer (`the-coin`)**.
 
@@ -127,6 +127,8 @@ cd android
 ---
 
 ## Release History
+
+- **`v0.8.3`** — Organized embedded web UIs into `web/`, fixed verified UI bugs & inconsistencies across Explorer, Desktop Miner, Desktop Studio, Native Android, and Expo Mobile, and simplified wallet backup/setup (one-click `.json` backup export in Miner & Studio + Confirm Passphrase guard + Studio `POST /api/standalone/export-backup`).
 
 - **`v0.8.2`** — Production-signed native Android release APK (`the-coin-android.apk`, `versionCode 82`): wired `release.yml` to the `android-production-signing` environment with temporary keystore cleanup and `apksigner` certificate digest verification.
 - **`v0.8.1`** — Second full audit hardening release (PR #5): fixes RBF `bump-fee` multi-internal-output preservation, concrete Mainnet/Testnet `audit_rules_height` activation, `sigops_cost_with_prevouts` enforcement, BIP-34 coinbase bounds & BIP-141 witness commitment fixes, incremental `redb` UTXO diff persistence, mempool policy ordering & BIP-125 anti-pinning, Explorer `POST /api/tx` direct P2P relay, Prometheus `/metrics` formatting, RPC concurrency locks + `getblocktemplate` `default_witness_commitment` + `submitblock`, `docker-compose.yml` `--web-listen` fix, Studio vault locks / atomic encryption / Host check / unlocked cache, Android Keystore & lock-race hardening, and Mobile failed-receipt unlock.

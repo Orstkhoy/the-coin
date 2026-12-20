@@ -2,6 +2,15 @@
 
 All notable changes to **The Coin (`COIN`)** are documented in this file.
 
+## [0.8.3] - 2026-12-20
+
+### Repository Structure, Cross-UI Fixes & Easier Wallet Backup
+- Organized embedded web UIs into a dedicated top-level `web/` directory (`web/explorer.html`, `web/studio.html`, `web/miner.html`) and documented the repository layout in `README.md`.
+- **Web Explorer (`web/explorer.html`):** Fixed pre-poll `Genesis #0` chip, hardcoded `21,000,000 COIN` max supply text, zero-chainwork operator precedence, witness-commitment badges, and added one-click Copy buttons, full balance/output/fee rendering, and `?q=` URL deep-linking.
+- **Desktop Miner (`web/miner.html`):** Fixed subsidy placeholder, Sweep + Custom Fixed Fee sync, UTF-8 memo byte counter, block Explorer deep-links, locked-vault button gating, 1s DOM thrashing, and added one-click **Save Backup File (.json)** in the secret modal.
+- **Desktop Studio (`web/studio.html`, `src/bin/the-coin-wallet.rs`):** Fixed `initLocalHd()` seed display, `initStandaloneVault()` restore overwrite warning, `/api/sync` without local peer, `"auto"` PSBT fee rate, RPC mode label, and added **Confirm Passphrase** validation + `POST /api/standalone/export-backup` one-click JSON backup export.
+- **Native Android & Expo Mobile (`android/`, `mobile/`):** Wired all 6 omitted `WalletScreen` callbacks in `MainActivity.kt`, fixed Keystore vault status label, Send empty-amount validation, theme token consistency, Explorer nested JSON formatting, and Expo `ScanButton` `title` prop.
+
 ## [0.8.2] - 2026-12-20
 
 ### Release Engineering & Android Signing

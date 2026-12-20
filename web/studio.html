@@ -934,7 +934,7 @@
 
     function render() {
       if (!state) return;
-      document.getElementById('sb-net-tag').textContent = 'LedgerHQ Studio v0.8.2 · ' + state.network;
+      document.getElementById('sb-net-tag').textContent = 'LedgerHQ Studio v0.8.3 · ' + state.network;
       document.getElementById('hdr-network').textContent = state.network;
       document.getElementById('hdr-mempool').textContent = (state.mempool_count || 0) + ' mempool';
       document.getElementById('sb-height').textContent = '#' + (state.height ?? 0);
