@@ -321,10 +321,17 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
                         onExportKey = vm::showPrivateKey,
                         onRenameWallet = vm::renameWallet,
                         onDeleteWallet = vm::deleteWallet,
-                        onUpdateEndpoints = vm::updateCustomEndpoints,
-                        onResetEndpoints = vm::resetEndpointsToDefault,
-                        onQuickCreateWithPassphrase = vm::quickCreateWalletWithPassphrase,
-                        onRestoreSeedWithPassphrase = vm::restoreFromMnemonicWithPassphrase,
+                        onUpdateEndpoints = vm::updateEndpoints,
+                        onResetEndpoints = vm::resetEndpointsToDefaults,
+                        onQuickCreateWithPassphrase = { pass -> vm.quickCreateWallet(bip39Passphrase = pass) },
+                        onRestoreSeedWithPassphrase = { mnemonic, pass, onErr, onOk ->
+                            vm.restoreFromSeed(
+                                mnemonic = mnemonic,
+                                onError = onErr,
+                                onSuccess = onOk,
+                                bip39Passphrase = pass,
+                            )
+                        },
                     )
                     2 -> ActivityScreen(
                         state = state,
