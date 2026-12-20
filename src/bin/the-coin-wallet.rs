@@ -57,7 +57,7 @@ use the_coin::storage::Storage;
 use the_coin::transaction::Transaction;
 use the_coin::wallet::WalletStore;
 
-const APP_HTML: &str = include_str!("studio.html");
+const APP_HTML: &str = include_str!("../../web/studio.html");
 const DEFAULT_EXPLORER_URL: &str = "https://the-coin-mainnet-production.up.railway.app";
 const MAX_CONCURRENT_HTTP: usize = 32;
 
@@ -2586,10 +2586,44 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 }
             }
         }
+        ("POST", "/api/standalone/export-backup") => {
+            let vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let vault = match ctx.load_vault_locked(&vlock) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_json(stream, "401 Unauthorized", &json!({ "error": e }));
+                    return;
+                }
+            };
+            let accounts: Vec<serde_json::Value> = vault
+                .accounts
+                .values()
+                .map(|a| {
+                    json!({
+                        "name": a.name,
+                        "scheme": format!("{:?}", a.scheme),
+                        "keystore": format!("{:?}", a.keystore),
+                        "descriptor": a.multipath_descriptor(),
+                    })
+                })
+                .collect();
+            send_json(
+                stream,
+                "200 OK",
+                &json!({
+                    "app": "the-coin-studio",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "network": format!("{:?}", ctx.network).to_lowercase(),
+                    "fingerprint": vault.master_fingerprint,
+                    "mnemonic": vault.master_mnemonic,
+                    "accounts": accounts,
+                }),
+            );
+        }
         // --- Existing Studio Wallet + Miner Endpoints ---
         ("POST", "/api/sync") => {
             let Some(ref peer) = ctx.peer else {
-                send_json(stream, "400 Bad Request", &json!({ "error": "No seed peer configured" }));
+                send_json(stream, "200 OK", &json!({ "updated": false, "mempool_added": 0, "height": 0, "message": "Using remote backend (click Sync Accounts for Explorer/RPC balances)" }));
                 return;
             };
             let _lock = ctx.chain_lock.lock().unwrap_or_else(|e| e.into_inner());

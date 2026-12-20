@@ -150,7 +150,7 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
       <Field label="Fee rate · base units per vbyte" value={rate} set={setRate} keyboardType="number-pad"/>
       {!sweep&&<><Txt tone="label">COIN SELECTION</Txt><Choices items={['CoinSelect','DeepFirst','Merge']} value={strategy} set={pick}/></>}
       <Toggle title="Allow fee replacement" on={rbf} set={setRbf}/>
-      <Field label="Public memo (optional, 80 bytes)" value={memo} set={setMemo}/><Button primary title="Review payment" onPress={()=>run(build)}/></Card>}
+      <Field label="Public memo (optional, 80 bytes)" value={memo} set={setMemo}/><Button primary title="Review payment" disabled={!to.trim()||(!sweep&&!amount.trim())} onPress={()=>run(build)}/></Card>}
     {screen==='Activity'&&<>{!!newId&&<Card><Txt>Submitted to node</Txt><Txt tone="mono" selectable>{newId}</Txt></Card>}
       <Card><Field label="Inspect transaction ID" value={lookup} set={setLookup}/><Row><Button title="Inspect" onPress={()=>inspect(lookup.trim())}/><Button title="Refresh" onPress={()=>run(refresh)}/></Row>
       {detail&&<><Txt tone="mono" selectable>{detail.txid}</Txt><Txt>{detail.status} · {detail.confirmations} confirmations</Txt>{detail.block&&<Txt tone="mono">{detail.block}</Txt>}<Txt>{detail.proofMessage}</Txt>{detail.memos.map((m,i)=><Txt key={i}>{m}</Txt>)}</>}</Card>
@@ -173,7 +173,7 @@ export function Wallet({profile,config,run,alive,authorize,configure,switchNetwo
       {profile.kind==='seed'&&<><Field label="Child index for WIF export" value={exportIndex} set={setExportIndex} keyboardType="number-pad"/><Toggle title="Export from change chain" on={change} set={setChange}/></>}
       {['seed','wif'].includes(profile.kind)&&<Button title="Reveal private WIF" onPress={()=>run(async()=>{if(profile.kind==='seed'&&(!/^\d+$/.test(exportIndex)||Number(exportIndex)>=2**31))throw new Error('Invalid child index.');const s=await authorize();guard();setBackup(await engine<string>('exportWif',{account:acct(),...s,index:Number(exportIndex||0),change}));})}/>}
       {!!backup&&<><Txt tone="mono">{backup}</Txt><Button title="Hide backup" onPress={()=>setBackup('')}/></>}</Card>
-      <Card><Txt>Wallet vault</Txt><Txt tone="muted">Remove the stored wallet on {net} from this device to switch or onboard a different wallet.</Txt><Button title="Reset / Switch Wallet" onPress={confirmReset}/></Card></>}
+      <Card><Txt>Wallet vault</Txt><Txt tone="muted">Remove the stored wallet on {net} from this device to switch or onboard a different wallet.</Txt><Button title="Reset / Switch Wallet" onPress={confirmReset}/><Txt tone="muted">The Coin LedgerHQ Mobile · v0.8.2</Txt></Card></>}
     </Page><View style={{flexDirection:'row',borderTopWidth:1,borderColor:c.line,backgroundColor:c.card,paddingVertical:6}}>
     {([['Wallet',LayoutGrid],['Activity',History],['Workbench',Workflow],['Settings',Settings2]] as const).map(([name,Icon])=><Pressable key={name} accessibilityRole="tab" accessibilityState={{selected:primaryTab===name}} onPress={()=>navigate(name)} style={{flex:1,minHeight:50,alignItems:'center',justifyContent:'center',gap:4}}>
     <Icon color={primaryTab===name?c.text:c.muted} size={20}/><Txt tone="label" color={primaryTab===name?c.text:c.muted}>{name}</Txt></Pressable>)}</View></>;

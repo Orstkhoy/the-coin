@@ -27,7 +27,7 @@ use crate::script::{Opcode, Script};
 use crate::storage::Storage;
 use crate::transaction::Transaction;
 
-const EXPLORER_HTML: &str = include_str!("explorer.html");
+const EXPLORER_HTML: &str = include_str!("../web/explorer.html");
 const MAX_HTTP_REQ_PER_MIN: u32 = 180;
 const MAX_CONCURRENT_HTTP: usize = 64;
 const MAX_EXPLORER_BODY_BYTES: usize = 524_288;

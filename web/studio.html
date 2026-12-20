@@ -445,12 +445,19 @@
                 </div>
                 <span class="pill" id="ov-enc-pill">Unencrypted</span>
               </div>
-              <div class="form-row">
-                <label>New Passphrase (min 8 characters)</label>
-                <input type="password" id="enc-pass" placeholder="Enter strong passphrase..." autocomplete="off" spellcheck="false" />
+              <div class="form-grid">
+                <div class="form-row">
+                  <label>New Passphrase (min 8 characters)</label>
+                  <input type="password" id="enc-pass" placeholder="Enter strong passphrase..." autocomplete="off" spellcheck="false" />
+                </div>
+                <div class="form-row">
+                  <label>Confirm Passphrase</label>
+                  <input type="password" id="enc-pass-confirm" placeholder="Re-enter passphrase..." autocomplete="off" spellcheck="false" />
+                </div>
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button class="btn" onclick="encryptVault()">Encrypt Vault at Rest</button>
+                <button class="btn" id="btn-studio-encrypt" onclick="encryptVault()">Encrypt Vault at Rest</button>
+                <button class="btn" id="btn-studio-backup" onclick="downloadStudioBackup()">Save Backup File (.json)</button>
                 <button class="btn" id="btn-studio-lock" onclick="lockVault()" hidden>Lock Vault</button>
                 <button class="btn" onclick="loadNetworkSpec()">Export Ledger Live Spec</button>
               </div>
@@ -563,8 +570,8 @@
                   <input id="psbt-amount" class="mono" placeholder="1.0" />
                 </div>
                 <div class="form-row">
-                  <label>Fee Rate (sat/vB)</label>
-                  <input id="psbt-feerate" type="number" min="1" value="2" />
+                  <label>Fee Rate (sat/vB or "auto")</label>
+                  <input id="psbt-feerate" type="text" value="auto" placeholder="auto or 2" />
                 </div>
                 <div class="form-row full">
                   <label>OP_RETURN Memo (optional)</label>
@@ -773,7 +780,7 @@
               </div>
               <div class="form-row">
                 <label>CPU Threads</label>
-                <input id="miner-threads" type="number" min="1" max="64" value="4" />
+                <input id="miner-threads" type="number" min="1" max="16" value="4" />
               </div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -927,19 +934,26 @@
 
     function render() {
       if (!state) return;
-      document.getElementById('sb-net-tag').textContent = 'LedgerHQ Wallet · ' + state.network;
+      document.getElementById('sb-net-tag').textContent = 'LedgerHQ Studio v0.8.2 · ' + state.network;
       document.getElementById('hdr-network').textContent = state.network;
       document.getElementById('hdr-mempool').textContent = (state.mempool_count || 0) + ' mempool';
       document.getElementById('sb-height').textContent = '#' + (state.height ?? 0);
       document.getElementById('kpi-height').textContent = '#' + (state.height ?? 0);
       document.getElementById('kpi-diff').textContent = 'Difficulty ' + Number(state.difficulty || 1).toFixed(2) + 'x';
-      document.getElementById('sb-mode').textContent = state.offline ? 'Air-Gapped' : (state.explorer_url ? 'Explorer API' : 'P2P / Local');
+      document.getElementById('sb-mode').textContent = state.offline ? 'Air-Gapped' : (state.rpc_url ? 'JSON-RPC' : (state.explorer_url ? 'Explorer API' : 'P2P / Local'));
       document.getElementById('sb-dot').className = 'dot ' + (state.offline ? 'warn' : 'ok');
 
       const locked = state.wallet_encrypted && !state.wallet_unlocked;
       document.getElementById('lock-banner').hidden = !locked;
       const lockBtn = document.getElementById('btn-studio-lock');
       if (lockBtn) lockBtn.hidden = !(state.wallet_encrypted && state.wallet_unlocked);
+      const encBtn = document.getElementById('btn-studio-encrypt');
+      if (encBtn) {
+        encBtn.textContent = state.wallet_encrypted ? 'Change Passphrase' : 'Encrypt Vault at Rest';
+        encBtn.disabled = locked;
+      }
+      const bakBtn = document.getElementById('btn-studio-backup');
+      if (bakBtn) bakBtn.disabled = locked;
       document.getElementById('sb-vault-state').textContent = state.wallet_encrypted ? (state.wallet_unlocked ? 'Unlocked' : 'Locked') : 'Plaintext';
       document.getElementById('ov-enc-pill').textContent = state.wallet_encrypted ? 'Encrypted' : 'Unencrypted';
       document.getElementById('ov-enc-pill').className = 'pill ' + (state.wallet_encrypted ? 'pill-ok' : 'pill-warn');
@@ -1068,11 +1082,12 @@
         const actions = document.getElementById('ov-mnemonic-actions');
         lastDisplayedMnemonic = res.mnemonic || '';
         out.hidden = false;
-        out.textContent = 'Master Fingerprint: ' + (res.fingerprint || '-') + '\nBIP-39 Mnemonic (BACK UP OFFLINE):\n' + lastDisplayedMnemonic;
+        const existingWarn = (res.existing && m) ? 'NOTE: A vault already existed, so your pasted phrase did not overwrite it. Showing your existing seed:\n' : '';
+        out.textContent = existingWarn + 'Master Fingerprint: ' + (res.fingerprint || '-') + '\nBIP-39 Mnemonic (BACK UP OFFLINE):\n' + lastDisplayedMnemonic;
         if (actions) actions.hidden = !lastDisplayedMnemonic;
         if (mnemonicHideTimer) clearTimeout(mnemonicHideTimer);
         mnemonicHideTimer = setTimeout(clearMnemonicDisplay, 60000);
-        toast('Standalone BIP-39 vault ready', 'ok');
+        toast(res.existing && m ? 'Existing vault kept (not overwritten)' : 'Standalone BIP-39 vault ready', res.existing && m ? 'warn' : 'ok');
         refresh();
       } catch (e) { toast(e.message, 'err'); }
     }
@@ -1106,7 +1121,8 @@
         const account = document.getElementById('psbt-account').value;
         const to = document.getElementById('psbt-to').value.trim();
         const amount = document.getElementById('psbt-amount').value.trim();
-        const fee_rate = Number(document.getElementById('psbt-feerate').value || 2);
+        const rawFee = document.getElementById('psbt-feerate').value.trim();
+        const fee_rate = (!rawFee || rawFee.toLowerCase() === 'auto') ? 'auto' : Number(rawFee);
         const strategy = document.getElementById('psbt-strategy').value;
         const rbf = document.getElementById('psbt-rbf').checked;
         const memo = document.getElementById('psbt-memo').value.trim() || null;
@@ -1204,11 +1220,29 @@
     async function encryptVault() {
       try {
         const passphrase = document.getElementById('enc-pass').value;
+        const confirmPass = document.getElementById('enc-pass-confirm').value;
         if (passphrase.length < 8) return toast('Passphrase must be at least 8 characters', 'err');
+        if (passphrase !== confirmPass) return toast('Passphrases do not match', 'err');
         await api('/api/wallets/encrypt', 'POST', { passphrase });
         document.getElementById('enc-pass').value = '';
+        document.getElementById('enc-pass-confirm').value = '';
         toast('Vault encrypted with ChaCha20-Poly1305', 'ok');
         refresh();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function downloadStudioBackup() {
+      try {
+        const res = await api('/api/standalone/export-backup', 'POST', {});
+        const blob = new Blob([JSON.stringify(res, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'the-coin-studio-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        toast('Saved Studio wallet backup JSON', 'ok');
       } catch (e) { toast(e.message, 'err'); }
     }
     async function loadNetworkSpec() {
@@ -1232,7 +1266,17 @@
     async function initLocalHd() {
       try {
         const res = await api('/api/wallets/init-hd', 'POST', {});
-        toast('Local HD seed initialized', 'ok');
+        if (res.mnemonic) {
+          const out = document.getElementById('ov-mnemonic-out');
+          const actions = document.getElementById('ov-mnemonic-actions');
+          lastDisplayedMnemonic = res.mnemonic;
+          out.hidden = false;
+          out.textContent = (res.existing ? 'Existing Local HD Seed:\n' : 'New Local HD Seed (BACK UP OFFLINE):\n') + res.mnemonic;
+          if (actions) actions.hidden = false;
+          if (mnemonicHideTimer) clearTimeout(mnemonicHideTimer);
+          mnemonicHideTimer = setTimeout(clearMnemonicDisplay, 60000);
+        }
+        toast(res.existing ? 'Loaded existing local HD seed' : 'Local HD seed initialized — back up in Overview!', 'ok');
         refresh();
       } catch (e) { toast(e.message, 'err'); }
     }
@@ -1277,7 +1321,7 @@
       } catch (e) { toast(e.message, 'err'); }
     }
     async function openDataDir() {
-      try { await api('/api/open-data-dir', 'POST', {}); } catch (_) {}
+      try { await api('/api/open-data-dir', 'POST', {}); } catch (e) { toast(e.message || 'Could not open data dir', 'err'); }
     }
 
     document.addEventListener('click', (e) => {
@@ -1295,7 +1339,7 @@
 
     initTheme();
     refresh();
-    setInterval(refresh, 3000);
+    setInterval(() => { if (!document.hidden) refresh(); }, 3000);
   </script>
 </body>
 </html>

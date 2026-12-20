@@ -512,8 +512,8 @@ fun WalletScreen(
                 ) {
                     StatusPill(
                         text = when {
-                            !state.vaultEncrypted -> "Vault: Unencrypted"
-                            state.vaultUnlocked -> "Vault: Encrypted"
+                            !state.vaultEncrypted -> "Vault: Keystore Protected"
+                            state.vaultUnlocked -> "Vault: Passphrase Unlocked"
                             else -> "Vault: Locked"
                         },
                         fg = when {

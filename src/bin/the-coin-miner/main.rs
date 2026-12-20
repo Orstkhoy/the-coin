@@ -38,7 +38,7 @@ use the_coin::wallet::{Wallet, WalletStore};
 
 use miner::{run_miner_loop, MinerState};
 
-const APP_HTML: &str = include_str!("app.html");
+const APP_HTML: &str = include_str!("../../../web/miner.html");
 const MAINNET_EXPLORER_URL: &str = "https://the-coin-mainnet-production.up.railway.app/";
 
 fn default_explorer_url(network: Network) -> String {

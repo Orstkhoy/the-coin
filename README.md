@@ -25,6 +25,20 @@ A full-featured, ultra-scarce, fair-launch Bitcoin-architecture Layer-1 cryptocu
 
 ---
 
+## Repository Layout
+
+| Directory | Purpose |
+| --- | --- |
+| `src/` | Core Rust blockchain library, full node (`main.rs`), P2P/RPC/Explorer backend, and desktop binaries (`src/bin/the-coin-wallet.rs`, `src/bin/the-coin-miner/`) |
+| `web/` | Embedded web UIs (`web/explorer.html`, `web/studio.html`, `web/miner.html`) compiled into their respective Rust binaries via `include_str!` |
+| `android/` | Native Kotlin + Jetpack Compose Android Miner & Wallet app (`com.thecoin.wallet`) |
+| `mobile/` | Expo / React Native + Rust FFI (`mobile/core`) LedgerHQ Mobile Wallet for iOS & Android (`org.thecoin.wallet`) |
+| `docs/` | Protocol architecture, monetary policy, and audit reports |
+| `tests/` | Rust protocol & script integration tests |
+| `vendor/` | Vendored `ledger_bitcoin_client` crate |
+
+---
+
 ## Applications Included in This Repository
 
 ### 1. LedgerHQ Mobile Wallet — iOS & Android (`mobile/` -> `the-coin-mobile-ledger-android-unsigned.apk`)

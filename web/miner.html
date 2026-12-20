@@ -548,7 +548,7 @@
               <input id="miner-payout-input" name="to" type="text" class="mono" required
                      autocorrect="off" autocapitalize="none" spellcheck="false"
                      placeholder="Create/log in to a wallet or paste your address" />
-              <span id="miner-payout-hint" class="hint">Block rewards (currently 50.00000000 COIN) mature after 6 confirmations on Mainnet.</span>
+              <span id="miner-payout-hint" class="hint">Block rewards (currently 0.10000000 COIN) mature after 6 confirmations on Mainnet.</span>
             </div>
 
             <div class="thread-box">
@@ -584,12 +584,12 @@
             <svg id="spark-svg" class="spark-svg" viewBox="0 0 360 92" preserveAspectRatio="none" aria-label="Live hashrate sparkline">
               <defs>
                 <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="#4ade80" stop-opacity="0.35" />
-                  <stop offset="100%" stop-color="#4ade80" stop-opacity="0.0" />
+                  <stop offset="0%" stop-color="var(--green)" stop-opacity="0.35" />
+                  <stop offset="100%" stop-color="var(--green)" stop-opacity="0.0" />
                 </linearGradient>
               </defs>
               <path id="spark-area" d="" fill="url(#sparkFill)" />
-              <path id="spark-line" d="" fill="none" stroke="#4ade80" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" />
+              <path id="spark-line" d="" fill="none" stroke="var(--green)" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" />
             </svg>
             <div style="display: flex; justify-content: space-between; font-size: 0.74rem; color: var(--muted);">
               <span>30s ago</span>
@@ -824,8 +824,8 @@
             </div>
 
             <div class="field">
-              <label for="send-memo">Optional OP_RETURN Memo (max 80 bytes)</label>
-              <input id="send-memo" name="memo" type="text" maxlength="80" placeholder="Optional on-chain note" />
+              <label for="send-memo">Optional OP_RETURN Memo <span id="send-memo-bytes" class="mono" style="font-weight: 500; color: var(--muted);">(0 / 80 bytes)</span></label>
+              <input id="send-memo" name="memo" type="text" placeholder="Optional on-chain note (max 80 UTF-8 bytes)" />
             </div>
 
             <label class="checkbox-row">
@@ -916,6 +916,7 @@
       <div id="dlg-secret-meta" class="mono" style="font-size: 0.78rem; color: var(--soft); white-space: pre-line;"></div>
       <div class="dlg-actions">
         <button id="btn-copy-secret" type="button" class="btn btn-primary" autofocus>Copy Secret</button>
+        <button id="btn-download-secret" type="button" class="btn">Save Backup File (.json)</button>
         <form method="dialog"><button type="submit" class="btn">Done</button></form>
       </div>
     </div>
@@ -1642,7 +1643,7 @@
           const tdLink = document.createElement("td");
           const a = document.createElement("a");
           a.className = "link";
-          a.href = state.explorer_url;
+          a.href = state.explorer_url.replace(/\/+$/, "") + "/?q=" + encodeURIComponent(String(b.height));
           a.target = "_blank";
           a.rel = "noopener";
           a.textContent = "Explorer";
@@ -1766,16 +1767,31 @@
         const hdPill = document.getElementById("w-hd-pill");
         hdPill.textContent = s.hd_enabled ? "BIP39 HD: Active" : "BIP39 HD: Not Set";
         hdPill.className = s.hd_enabled ? "pill pill-accent" : "pill";
+        const isLocked = s.wallet_encrypted && !s.wallet_unlocked;
         document.getElementById("btn-lock-vault").hidden = !(s.wallet_encrypted && s.wallet_unlocked);
+        document.getElementById("btn-backup-mnemonic").disabled = isLocked || !s.hd_enabled;
+        document.getElementById("btn-open-import").disabled = isLocked;
+        const encBtn = document.getElementById("btn-open-encrypt");
+        encBtn.textContent = s.wallet_encrypted ? "Change Passphrase" : "Encrypt Vault";
+        encBtn.disabled = isLocked;
+        const newWalletBtn = document.querySelector('#new-wallet-form button[type="submit"]');
+        if (newWalletBtn) newWalletBtn.disabled = isLocked;
+        const initHdBtn = document.getElementById("btn-init-hd");
+        if (initHdBtn) initHdBtn.disabled = isLocked;
 
         renderPortfolio(s);
         renderSparkline(m.hashrate_history);
-        renderWallets(s);
-        renderActivity(s);
-        renderBlocks(s);
-        renderLogs(m.logs || []);
+        const wSig = JSON.stringify([s.wallets, s.wallet_unlocked, s.selected_payout_address]);
+        if (wSig !== lastRenderSigs.wallets) { lastRenderSigs.wallets = wSig; renderWallets(s); }
+        const aSig = JSON.stringify([s.activity, activityFilter]);
+        if (aSig !== lastRenderSigs.activity) { lastRenderSigs.activity = aSig; renderActivity(s); }
+        const bSig = JSON.stringify(s.recent_blocks);
+        if (bSig !== lastRenderSigs.blocks) { lastRenderSigs.blocks = bSig; renderBlocks(s); }
+        const lSig = JSON.stringify(m.logs || []);
+        if (lSig !== lastRenderSigs.logs) { lastRenderSigs.logs = lSig; renderLogs(m.logs || []); }
       }
 
+      const lastRenderSigs = { wallets: "", activity: "", blocks: "", logs: "" };
       let pollFailures = 0;
       async function poll() {
         try {
@@ -1962,6 +1978,41 @@
         }
       });
 
+      document.getElementById("btn-download-secret").addEventListener("click", () => {
+        const secretVal = document.getElementById("dlg-secret-value").textContent.trim();
+        const titleVal = document.getElementById("dlg-secret-title").textContent.trim();
+        if (!secretVal) return;
+        const payload = {
+          app: "the-coin-miner",
+          version: "0.8.2",
+          network: (latestState && latestState.network) || "mainnet",
+          exported_at: new Date().toISOString(),
+          kind: titleVal,
+          secret: secretVal,
+          note: "Keep this file offline and private. Anyone with this secret controls your COIN."
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "the-coin-wallet-backup-" + new Date().toISOString().slice(0, 10) + ".json";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        toast("Saved wallet backup JSON file", "ok");
+      });
+
+      const memoInput = document.getElementById("send-memo");
+      const memoBytesEl = document.getElementById("send-memo-bytes");
+      if (memoInput && memoBytesEl) {
+        memoInput.addEventListener("input", () => {
+          const byteLen = new TextEncoder().encode(memoInput.value).length;
+          memoBytesEl.textContent = `(${byteLen} / 80 bytes)`;
+          memoBytesEl.style.color = byteLen > 80 ? "var(--red)" : "var(--muted)";
+        });
+      }
+
       document.getElementById("btn-copy-secret").addEventListener("click", () => {
         copyText(document.getElementById("dlg-secret-value").textContent, "Secret copied to clipboard");
       });
@@ -2099,6 +2150,9 @@
       sweepChk.addEventListener("change", () => {
         document.getElementById("send-result").hidden = true;
         amtInput.disabled = sweepChk.checked;
+        const fixedWrap = document.getElementById("send-fixed-fee-wrap");
+        const selectedPreset = document.querySelector('input[name="fee_preset"]:checked')?.value || "20";
+        if (fixedWrap) fixedWrap.hidden = sweepChk.checked || selectedPreset !== "fixed";
         if (sweepChk.checked) {
           amtInput.value = "";
           amtInput.placeholder = "Sweeping 100% of available UTXOs";
@@ -2176,7 +2230,7 @@
       });
 
       poll();
-      setInterval(poll, 1000);
+      setInterval(() => { if (!document.hidden) poll(); }, 1000);
     })();
   </script>
 </body>

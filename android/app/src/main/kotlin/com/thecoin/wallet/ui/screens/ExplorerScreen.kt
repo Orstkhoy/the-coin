@@ -104,8 +104,12 @@ fun ExplorerScreen(
                             StatusPill(text = kind.uppercase(), fg = p.accent, bg = p.accentDim)
                             TextButton(onClick = onClearSearch) { Text("Clear", color = p.soft) }
                         }
-                        data?.entries?.take(10)?.forEach { (k, v) ->
-                            val cleanVal = v.toString().trim('"').take(64)
+                        data?.entries?.take(12)?.forEach { (k, v) ->
+                            val cleanVal = when {
+                                v is kotlinx.serialization.json.JsonArray -> "${v.size} item(s)"
+                                v is kotlinx.serialization.json.JsonObject -> "{${v.size} field(s)}"
+                                else -> v.toString().trim('"').take(64)
+                            }
                             Text("$k: $cleanVal", fontFamily = MonoFont, fontSize = 11.sp, color = p.text)
                         }
                     }

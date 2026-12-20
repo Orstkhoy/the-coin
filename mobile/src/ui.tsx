@@ -35,7 +35,7 @@ export function Field({label,value,set,secret=false,multi=false,...props}:{label
     secureTextEntry={secret} autoCorrect={false} autoCapitalize="none" autoComplete="off" importantForAutofill="noExcludeDescendants" spellCheck={false}
     placeholderTextColor={c.muted} style={{backgroundColor:c.raised,color:c.text,borderColor:c.line,borderWidth:1,borderRadius:14,minHeight:multi?78:48,paddingHorizontal:14,paddingVertical:12,fontSize:16}} {...props}/></View>;
 }
-export function Toggle({title,on,set}:{title:string;on:boolean;set:(b:boolean)=>void}){const c=useColors(),busy=useContext(Busy);return <View style={{flexDirection:'row',justifyContent:'space-between',alignItems:'center'}}><Txt>{title}</Txt><Switch accessibilityLabel={title} value={on} disabled={busy} onValueChange={set} trackColor={{true:'#63834d',false:c.muted}}/></View>;}
+export function Toggle({title,on,set}:{title:string;on:boolean;set:(b:boolean)=>void}){const c=useColors(),busy=useContext(Busy);return <View style={{flexDirection:'row',justifyContent:'space-between',alignItems:'center'}}><Txt>{title}</Txt><Switch accessibilityLabel={title} value={on} disabled={busy} onValueChange={set} trackColor={{true:c.accent,false:c.muted}}/></View>;}
 export function Header({network,lock}:{network:string;lock?:()=>void}){const c=useColors();return <View style={{paddingHorizontal:22,paddingVertical:10,flexDirection:'row',alignItems:'center',justifyContent:'space-between'}}>
   <Row><View style={{width:32,height:32,borderRadius:16,backgroundColor:c.accent,alignItems:'center',justifyContent:'center'}}><Layers color={c.ink} size={19}/></View><Text style={{color:c.text,fontSize:18,fontWeight:'700'}}>The Coin</Text></Row>
   <Row><View style={{width:7,height:7,borderRadius:4,backgroundColor:c.accent}}/><Txt tone="label">{network.toUpperCase()}</Txt>{lock&&<Pressable accessibilityLabel="Lock wallet" onPress={lock} hitSlop={8} style={{padding:8}}><LockKeyhole size={18} color={c.muted}/></Pressable>}</Row></View>;}
@@ -61,7 +61,7 @@ export function ScanButton({onData,psbt=false,title}:{onData:(s:string)=>void;ps
       done.current=true;setOpen(false);onData(data);
     }catch(e){parts.current.clear();setMessage(String(e));}
   };
-  return <><Button title="Scan QR" onPress={()=>{parts.current.clear();done.current=false;setMessage('');setOpen(true);}}/><Modal visible={open} onRequestClose={()=>setOpen(false)} animationType="slide"><SafeAreaView style={{flex:1,padding:20,backgroundColor:c.bg,gap:18}}>
+  return <><Button title={title||"Scan QR"} onPress={()=>{parts.current.clear();done.current=false;setMessage('');setOpen(true);}}/><Modal visible={open} onRequestClose={()=>setOpen(false)} animationType="slide"><SafeAreaView style={{flex:1,padding:20,backgroundColor:c.bg,gap:18}}>
     <Row><Scan color={c.text}/><Txt tone="title">{title||(psbt?'Scan PSBT':'Scan address')}</Txt></Row>
     {permission?.granted?<CameraView style={{flex:1}} barcodeScannerSettings={{barcodeTypes:['qr']}} onBarcodeScanned={e=>receive(e.data)}/>:<Button title="Allow camera" onPress={()=>void ask()}/>}
     <Txt>{message}</Txt><Button title="Close scanner" onPress={()=>setOpen(false)}/></SafeAreaView></Modal></>;

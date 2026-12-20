@@ -319,6 +319,12 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
                             selectedTab = 0
                         },
                         onExportKey = vm::showPrivateKey,
+                        onRenameWallet = vm::renameWallet,
+                        onDeleteWallet = vm::deleteWallet,
+                        onUpdateEndpoints = vm::updateCustomEndpoints,
+                        onResetEndpoints = vm::resetEndpointsToDefault,
+                        onQuickCreateWithPassphrase = vm::quickCreateWalletWithPassphrase,
+                        onRestoreSeedWithPassphrase = vm::restoreFromMnemonicWithPassphrase,
                     )
                     2 -> ActivityScreen(
                         state = state,

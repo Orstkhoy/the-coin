@@ -226,14 +226,14 @@ fun SendScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = { onPreview(fromAddr, toAddr, amountText, feeRate, sweep, rbf, memo) },
-                        enabled = !state.isSending && fromAddr.isNotBlank() && isAddressValid,
+                        enabled = !state.isSending && fromAddr.isNotBlank() && isAddressValid && (sweep || amountText.isNotBlank()),
                         modifier = Modifier.weight(1f).height(46.dp),
                         border = BorderStroke(1.dp, p.borderStrong),
                     ) { Text("Preview Fee", color = p.text, fontWeight = FontWeight.Bold) }
 
                     Button(
                         onClick = { onBroadcast(fromAddr, toAddr, amountText, feeRate, sweep, rbf, memo) },
-                        enabled = !state.isSending && fromAddr.isNotBlank() && isAddressValid,
+                        enabled = !state.isSending && fromAddr.isNotBlank() && isAddressValid && (sweep || amountText.isNotBlank()),
                         modifier = Modifier.weight(1f).height(46.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
                     ) {

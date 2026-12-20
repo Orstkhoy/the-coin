@@ -986,7 +986,7 @@
 
       <div class="quick-chips" id="quick-chips">
         <span>Quick inspect:</span>
-        <button type="button" class="chip" data-query="0">Genesis #0</button>
+        <button type="button" class="chip" data-q="0">Genesis #0</button>
       </div>
     </section>
 
@@ -1093,7 +1093,10 @@
               <p style="margin:0;font-size:0.86rem;color:var(--text-soft);">
                 To keep your private keys 100% under your control (encrypted with ChaCha20-Poly1305), use the dedicated <strong>The Coin Wallet &amp; Miner Desktop App</strong> to import any key, manage BIP39 HD wallets, mine Mainnet blocks, and send transactions:
               </p>
-              <div class="code-box" style="margin:0;"># Run the dedicated Wallet &amp; Miner Desktop App locally:
+              <div class="code-box" style="margin:0;"># Run the standalone Wallet &amp; Miner Desktop App (recommended):
+the-coin-miner
+
+# Or launch The Coin Studio (LedgerHQ / PSBT / Multisig):
 the-coin-wallet --network mainnet
 
 # Or import a browser-generated key into the CLI:
@@ -1390,12 +1393,12 @@ docker compose up -d --build</div>
 
         openModal(`Block #${b.height}`, `
           <div class="kv-grid">
-            <div class="kv"><div class="k">Block Hash</div><div class="v mono">${esc(b.hash)}</div></div>
+            <div class="kv"><div class="k">Block Hash <button type="button" class="chip" data-copy-val="${esc(b.hash)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(b.hash)}</div></div>
             <div class="kv"><div class="k">Previous Hash</div><div class="v mono">${b.height > 0 ? `<button type="button" class="chip mono" data-inspect-block="${b.height - 1}">${esc(shortHash(b.prev_hash, 22))}</button>` : esc(shortHash(b.prev_hash, 22))}</div></div>
-            <div class="kv"><div class="k">Merkle Root</div><div class="v mono">${esc(b.merkle_root)}</div></div>
+            <div class="kv"><div class="k">Merkle Root <button type="button" class="chip" data-copy-val="${esc(b.merkle_root)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(b.merkle_root)}</div></div>
             <div class="kv"><div class="k">Reward &amp; Fees</div><div class="v">${esc(b.reward_formatted)}</div></div>
             <div class="kv"><div class="k">Compact nBits / Nonce</div><div class="v mono">${esc(b.bits)} · nonce ${esc(b.nonce)}</div></div>
-            <div class="kv"><div class="k">Weight / BIP141 Witness</div><div class="v">${esc(b.weight)} WU · ${b.witness_commitment_valid ? '<span class="tag tag-green">VALID</span>' : '<span class="tag tag-amber">N/A</span>'}</div></div>
+            <div class="kv"><div class="k">Weight / BIP141 Witness</div><div class="v">${esc(b.weight)} WU · ${b.witness_commitment_valid === true ? '<span class="tag tag-green">VALID</span>' : (b.witness_commitment_valid === false && b.has_segwit ? '<span class="tag tag-red">INVALID</span>' : '<span class="tag tag-amber">N/A</span>')}</div></div>
           </div>
           <div class="section-title" style="margin-top:4px;">Transactions (${b.transactions.length})</div>
           ${txsHtml}
@@ -1412,8 +1415,8 @@ docker compose up -d --build</div>
         if (tx.error) return showToast(tx.error);
 
         const outputsHtml = (tx.outputs || []).map((o) => `
-          <div class="kv" style="display:flex;justify-content:space-between;align-items:center;">
-            <span><span class="mono" style="color:var(--muted);">#${o.vout}</span> · <span class="tag tag-sky">${esc(o.script_type)}</span></span>
+          <div class="kv" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span><span class="mono" style="color:var(--muted);">#${o.vout}</span> · <span class="tag tag-sky">${esc(o.script_type)}</span>${o.address ? ` <button type="button" class="chip mono" data-copy-val="${esc(o.address)}" title="Copy address">${esc(shortHash(o.address, 22))}</button>` : ''}</span>
             <strong class="mono">${esc(o.value_formatted)}</strong>
           </div>
         `).join('');
@@ -1439,10 +1442,10 @@ docker compose up -d --build</div>
           <div class="kv-grid">
             <div class="kv"><div class="k">Status</div><div class="v"><span class="tag ${tx.confirmations > 0 ? 'tag-green' : 'tag-amber'}">${esc(tx.status)} (${tx.confirmations} conf)</span></div></div>
             <div class="kv"><div class="k">Block</div><div class="v">${tx.block_height !== undefined ? `<button type="button" class="chip" data-inspect-block="${tx.block_height}">Block #${tx.block_height}</button>` : 'Pending in Mempool'}</div></div>
-            <div class="kv"><div class="k">TXID (Non-Witness)</div><div class="v mono">${esc(tx.txid)}</div></div>
-            <div class="kv"><div class="k">WTXID (BIP141 Witness)</div><div class="v mono">${esc(tx.wtxid)}</div></div>
+            <div class="kv"><div class="k">TXID (Non-Witness) <button type="button" class="chip" data-copy-val="${esc(tx.txid)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(tx.txid)}</div></div>
+            <div class="kv"><div class="k">WTXID (BIP141 Witness) <button type="button" class="chip" data-copy-val="${esc(tx.wtxid)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(tx.wtxid)}</div></div>
             <div class="kv"><div class="k">Size / Weight</div><div class="v" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><span>${tx.vsize} vB · ${tx.weight} WU</span>${tx.segwit ? '<span class="tag tag-sky">SegWit</span>' : ''}${tx.rbf ? '<span class="tag tag-violet">RBF</span>' : ''}</div></div>
-            <div class="kv"><div class="k">Total Output Value</div><div class="v"><strong>${esc(tx.total_out_formatted)}</strong></div></div>
+            <div class="kv"><div class="k">Total Output Value</div><div class="v"><strong>${esc(tx.total_out_formatted)}</strong>${tx.fee_formatted ? ` <span class="mono" style="font-size:0.78rem;color:var(--muted);">· Fee ${esc(tx.fee_formatted)}${tx.fee_rate ? ' (' + esc(tx.fee_rate) + ' u/vB)' : ''}</span>` : ''}</div></div>
           </div>
           ${tx.memos && tx.memos.length ? `<div class="kv"><div class="k">OP_RETURN Memo</div><div class="v mono" style="color:var(--accent-bright);">${tx.memos.map(esc).join('<br/>')}</div></div>` : ''}
           <div class="section-title">Outputs (${tx.outputs.length})</div>
@@ -1469,10 +1472,11 @@ docker compose up -d --build</div>
 
       openModal('Address Inspector', `
         <div class="kv-grid">
-          <div class="kv"><div class="k">Address</div><div class="v mono">${esc(a.address)}</div></div>
+          <div class="kv"><div class="k">Address <button type="button" class="chip" data-copy-val="${esc(a.address)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(a.address)}</div></div>
           <div class="kv"><div class="k">Script Format</div><div class="v"><span class="tag tag-violet">${esc(a.type)}</span></div></div>
-          <div class="kv"><div class="k">Total Balance</div><div class="v"><strong>${esc(a.total_formatted)}</strong></div></div>
-          <div class="kv"><div class="k">Spendable (Mature)</div><div class="v" style="color:var(--green);"><strong>${esc(a.spendable_formatted)}</strong></div></div>
+          <div class="kv"><div class="k">Available to Send</div><div class="v" style="color:var(--green);"><strong>${esc(a.available_formatted || a.spendable_formatted)}</strong></div></div>
+          <div class="kv"><div class="k">Confirmed / Maturing</div><div class="v"><strong>${esc(a.total_formatted)}</strong>${a.immature_formatted && a.immature_formatted !== '0.00000000 COIN' ? ` <span style="font-size:0.78rem;color:var(--accent-bright);">(${esc(a.immature_formatted)} maturing)</span>` : ''}</div></div>
+          ${(a.pending_in_formatted && a.pending_in_formatted !== '0.00000000 COIN') || (a.pending_out_formatted && a.pending_out_formatted !== '0.00000000 COIN') ? `<div class="kv"><div class="k">Pending Mempool</div><div class="v mono" style="font-size:0.82rem;">In: ${esc(a.pending_in_formatted || '0')} · Out: ${esc(a.pending_out_formatted || '0')}</div></div>` : ''}
         </div>
         <div class="section-title">Unspent Outputs / UTXOs (${a.utxo_count})</div>
         <div style="display:flex;flex-direction:column;gap:8px;">${utxosHtml}</div>
@@ -1735,12 +1739,12 @@ docker compose up -d --build</div>
         document.getElementById('kpi-target-sub').textContent = `Target: ${d.target_block_time_secs}s / block`;
         document.getElementById('kpi-supply').textContent = d.circulating_formatted;
         document.getElementById('supply-bar').style.width = Math.min(100, Math.max(1.5, d.circulating_pct)).toFixed(4) + '%';
-        document.getElementById('kpi-supply-pct').textContent = `${Number(d.circulating_pct).toFixed(5)}% of 21,000,000 COIN`;
+        document.getElementById('kpi-supply-pct').textContent = `${Number(d.circulating_pct).toFixed(5)}% of ${d.max_supply_formatted || '42,000.00000000 COIN'}`;
         document.getElementById('kpi-subsidy').textContent = d.subsidy_formatted;
         document.getElementById('kpi-halving').textContent = `${Number(d.blocks_until_halving).toLocaleString()} blocks to next halving`;
         document.getElementById('kpi-utxos').textContent = `${d.utxos} UTXOs`;
         document.getElementById('kpi-mempool').textContent = `${d.mempool_count} pending (${d.mempool_vbytes} vB)`;
-        document.getElementById('kpi-work').textContent = '0x' + d.chainwork.replace(/^0+/, '') || '0x0';
+        document.getElementById('kpi-work').textContent = '0x' + (d.chainwork.replace(/^0+/, '') || '0');
         document.getElementById('kpi-maturity').textContent = `Coinbase maturity: ${d.coinbase_maturity} block(s)`;
         document.getElementById('mempool-tab-count').textContent = d.mempool_count;
 
@@ -1777,7 +1781,7 @@ docker compose up -d --build</div>
           <button type="button" class="block-cube" data-block="${b.height}">
             <div class="cube-top">
               <span class="cube-height">#${b.height}</span>
-              ${b.has_segwit ? '<span class="tag tag-sky">SegWit</span>' : '<span style="color:var(--muted);font-size:0.74rem;">' + esc(relTime(b.timestamp)) + '</span>'}
+              <span style="display:inline-flex;align-items:center;gap:4px;">${b.has_segwit ? '<span class="tag tag-sky">SegWit</span>' : ''}<span style="color:var(--muted);font-size:0.72rem;">${esc(relTime(b.timestamp))}</span></span>
             </div>
             <div class="cube-meta">
               <strong style="color:var(--text);">${esc(b.reward_formatted)}</strong>
@@ -1848,8 +1852,16 @@ docker compose up -d --build</div>
       }
     }
 
+    document.querySelectorAll('#quick-chips [data-q]').forEach((c) => {
+      c.addEventListener('click', () => runSearch(c.dataset.q));
+    });
     refresh();
-    setInterval(refresh, 4000);
+    setInterval(() => { if (!document.hidden) refresh(); }, 4000);
+    const initialQuery = new URLSearchParams(window.location.search).get('q');
+    if (initialQuery) {
+      document.getElementById('search-input').value = initialQuery;
+      runSearch(initialQuery);
+    }
   </script>
 </body>
 </html>

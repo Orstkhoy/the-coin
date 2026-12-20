@@ -335,8 +335,8 @@ fun MineScreen(
                         modifier = Modifier.fillMaxWidth().height(50.dp),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFF22C55E),
-                            contentColor = Color(0xFF041309),
+                            containerColor = p.green,
+                            contentColor = p.accentInk,
                         ),
                     ) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = null)
@@ -349,7 +349,7 @@ fun MineScreen(
                         modifier = Modifier.fillMaxWidth().height(50.dp),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFFEF4444),
+                            containerColor = p.red,
                             contentColor = Color.White,
                         ),
                     ) {
