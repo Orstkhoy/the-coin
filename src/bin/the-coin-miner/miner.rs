@@ -519,11 +519,7 @@ pub fn run_miner_loop(
         };
 
         if append_ok {
-            miner.blocks_found.fetch_add(1, Ordering::Relaxed);
-            miner
-                .reward_earned_units
-                .fetch_add(coinbase_reward, Ordering::Relaxed);
-
+            let mut accepted_by_network = true;
             let peer_msg = match peer.as_deref() {
                 Some(p) => match broadcast_block(p, &mined_block, network) {
                     Ok(ack) => {
@@ -532,14 +528,29 @@ pub fn run_miner_loop(
                     }
                     Err(e) => {
                         peer_connected.store(false, Ordering::Relaxed);
+                        accepted_by_network = false;
+                        miner.log(
+                            "warn",
+                            format!(
+                                "Block #{} broadcast to {p} failed: {e}",
+                                mined_block.height
+                            ),
+                        );
                         format!("broadcast err: {e}")
                     }
                 },
                 None => "saved locally".into(),
             };
 
+            if accepted_by_network {
+                miner.blocks_found.fetch_add(1, Ordering::Relaxed);
+                miner
+                    .reward_earned_units
+                    .fetch_add(coinbase_reward, Ordering::Relaxed);
+            }
+
             miner.log(
-                "mined",
+                if accepted_by_network { "mined" } else { "warn" },
                 format!(
                     "MINED Block #{} ({}...) | {} hashes in {:.2}s ({:.1} kH/s) | +{} | {}",
                     mined_block.height,

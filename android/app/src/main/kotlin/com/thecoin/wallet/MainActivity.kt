@@ -67,6 +67,7 @@ import com.thecoin.wallet.ui.components.ImportRestoreDialog
 import com.thecoin.wallet.ui.components.SecretDialog
 import com.thecoin.wallet.ui.components.StatusPill
 import com.thecoin.wallet.ui.components.VaultPassphraseDialog
+import com.thecoin.wallet.ui.components.VerifyPassphraseDialog
 import com.thecoin.wallet.ui.screens.ActivityScreen
 import com.thecoin.wallet.ui.screens.ExplorerScreen
 import com.thecoin.wallet.ui.screens.MineScreen
@@ -107,6 +108,12 @@ class MainActivity : ComponentActivity() {
 
 private data class NavTab(val label: String, val icon: ImageVector)
 
+private data class PendingSecretReveal(
+    val title: String,
+    val subtitle: String,
+    val onAuthorized: () -> Unit,
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TheCoinApp(vm: AppViewModel = viewModel()) {
@@ -119,6 +126,7 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var showImportDialog by remember { mutableStateOf(false) }
     var vaultDialogMode by remember { mutableStateOf<String?>(null) } // "encrypt" or "unlock"
+    var pendingSecretReveal by remember { mutableStateOf<PendingSecretReveal?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -135,6 +143,18 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
             NavTab("Send", Icons.AutoMirrored.Rounded.Send),
             NavTab("Explorer", Icons.Rounded.Explore),
         )
+    }
+
+    fun requestSecretReveal(title: String, subtitle: String, action: () -> Unit) {
+        if (state.vaultEncrypted) {
+            pendingSecretReveal = PendingSecretReveal(
+                title = title,
+                subtitle = subtitle,
+                onAuthorized = action,
+            )
+        } else {
+            action()
+        }
     }
 
     fun copyToClipboard(text: String, label: String, sensitive: Boolean = false) {
@@ -181,14 +201,33 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
             )
         }
 
+        pendingSecretReveal?.let { req ->
+            VerifyPassphraseDialog(
+                title = req.title,
+                subtitle = req.subtitle,
+                onSubmit = { passphrase, onErr ->
+                    vm.verifyVaultPassphrase(
+                        passphrase = passphrase,
+                        onError = onErr,
+                        onSuccess = {
+                            pendingSecretReveal = null
+                            req.onAuthorized()
+                        },
+                    )
+                },
+                onDismiss = { pendingSecretReveal = null },
+            )
+        }
+
         if (showImportDialog) {
             ImportRestoreDialog(
-                onRestoreSeed = { mnemonic, passphrase, onErr ->
+                onRestoreSeed = { mnemonic, passphrase, replaceExisting, onErr ->
                     vm.restoreFromSeed(
                         mnemonic = mnemonic,
                         onError = onErr,
                         onSuccess = { showImportDialog = false },
                         bip39Passphrase = passphrase,
+                        replaceExisting = replaceExisting,
                     )
                 },
                 onImportKey = { hex, lbl, pref, onErr ->
@@ -237,7 +276,10 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
                             }
                             Column {
                                 Text("The Coin", fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     StatusPill(
                                         text = "v2 #${state.status.height}",
                                         fg = if (state.networkOnline) p.green else p.amber,
@@ -308,7 +350,13 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
                         state = state,
                         onQuickCreate = vm::quickCreateWallet,
                         onCreateAddress = vm::createNewWallet,
-                        onBackupSeed = vm::backupMnemonic,
+                        onBackupSeed = {
+                            requestSecretReveal(
+                                title = "Confirm Vault Passphrase",
+                                subtitle = "Enter your vault passphrase to reveal your BIP39 recovery phrase.",
+                                action = vm::backupMnemonic,
+                            )
+                        },
                         onOpenImport = { showImportDialog = true },
                         onOpenEncrypt = { vaultDialogMode = "encrypt" },
                         onOpenUnlock = { vaultDialogMode = "unlock" },
@@ -318,18 +366,25 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
                             vm.setPayoutAddress(addr)
                             selectedTab = 0
                         },
-                        onExportKey = vm::showPrivateKey,
+                        onExportKey = { wallet ->
+                            requestSecretReveal(
+                                title = "Confirm Vault Passphrase",
+                                subtitle = "Enter your vault passphrase to reveal the private key for '${wallet.label}'.",
+                                action = { vm.showPrivateKey(wallet) },
+                            )
+                        },
                         onRenameWallet = vm::renameWallet,
                         onDeleteWallet = vm::deleteWallet,
                         onUpdateEndpoints = vm::updateEndpoints,
                         onResetEndpoints = vm::resetEndpointsToDefaults,
                         onQuickCreateWithPassphrase = { pass -> vm.quickCreateWallet(bip39Passphrase = pass) },
-                        onRestoreSeedWithPassphrase = { mnemonic, pass, onErr, onOk ->
+                        onRestoreSeedWithPassphrase = { mnemonic, pass, replaceExisting, onErr, onOk ->
                             vm.restoreFromSeed(
                                 mnemonic = mnemonic,
                                 onError = onErr,
                                 onSuccess = onOk,
                                 bip39Passphrase = pass,
+                                replaceExisting = replaceExisting,
                             )
                         },
                     )

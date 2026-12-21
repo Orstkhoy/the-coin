@@ -136,8 +136,17 @@ pub fn run_explorer_with_relay(
 
 fn allow_ip(map: &mut HashMap<String, (Instant, u32)>, ip: &str) -> bool {
     let now = Instant::now();
-    if map.len() > 4096 {
+    if map.len() >= 4096 {
         map.retain(|_, (ts, _)| now.duration_since(*ts).as_secs() < 60);
+    }
+    if map.len() >= 8_192 && !map.contains_key(ip) {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, (ts, _))| *ts)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
     }
     let entry = map.entry(ip.to_string()).or_insert((now, 0));
     if now.duration_since(entry.0).as_secs() >= 60 {
@@ -238,6 +247,7 @@ fn handle_request_full(
 
     let mut content_length: Option<usize> = None;
     let mut forwarded_ip: Option<String> = None;
+    let mut expect_continue = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
@@ -262,6 +272,10 @@ fn handle_request_full(
                 content_length = Some(parsed);
             } else if k.trim().eq_ignore_ascii_case("x-forwarded-for") {
                 forwarded_ip = extract_forwarded_ip(v);
+            } else if k.trim().eq_ignore_ascii_case("expect")
+                && v.trim().to_ascii_lowercase().contains("100-continue")
+            {
+                expect_continue = true;
             }
         }
     }
@@ -298,7 +312,11 @@ fn handle_request_full(
     }
 
     if method == "POST" && (path == "/api/tx" || path == "/transactions/send") {
-        while raw.len() - header_end < content_length {
+        if expect_continue && raw.len().saturating_sub(header_end) < content_length {
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = stream.flush();
+        }
+        while raw.len().saturating_sub(header_end) < content_length {
             let now = Instant::now();
             if now >= deadline {
                 send_json(
@@ -314,7 +332,15 @@ fn handle_request_full(
                 Ok(n) => raw.extend_from_slice(&chunk[..n]),
             }
         }
-        let body = String::from_utf8_lossy(&raw[header_end..raw.len().min(header_end + content_length)])
+        if raw.len().saturating_sub(header_end) < content_length {
+            send_json(
+                stream,
+                "400 Bad Request",
+                &json!({ "error": "Incomplete request body (truncated before Content-Length)" }),
+            );
+            return;
+        }
+        let body = String::from_utf8_lossy(&raw[header_end..header_end + content_length])
             .trim()
             .to_string();
         let raw_hex = if body.starts_with('{') {
@@ -342,9 +368,11 @@ fn handle_request_full(
         let relay_info: Result<(Network, String, bool), (&'static str, String)> =
             if let Some(state) = shared_state {
                 let mut guard = lock_unpoisoned(state);
+                let prev_mempool = guard.mempool.clone();
                 if let Err(e) = guard.add_to_mempool(tx.clone()) {
                     Err(("400 Bad Request", e.to_string()))
                 } else if let Err(e) = storage.save_chain(&guard) {
+                    guard.mempool = prev_mempool;
                     Err(("500 Internal Server Error", e.to_string()))
                 } else {
                     let net = guard.network;
@@ -651,7 +679,7 @@ fn build_status(chain: &Blockchain) -> Value {
 
     let circulating_units: u64 = chain.utxo_set.utxos.values().map(|e| e.output.value).sum();
     let circulating_pct = (circulating_units as f64 / MAX_SUPPLY as f64) * 100.0;
-    let current_subsidy = block_subsidy(height, params.halving_interval);
+    let current_subsidy = block_subsidy(if height == 0 { 1 } else { height }, params.halving_interval);
     let next_halving_height = ((height / params.halving_interval) + 1) * params.halving_interval;
     let blocks_until_halving = next_halving_height.saturating_sub(height);
 
@@ -700,6 +728,7 @@ fn build_status(chain: &Blockchain) -> Value {
         "circulating_formatted": format_coins(circulating_units),
         "max_supply_formatted": format_coins(MAX_SUPPLY),
         "circulating_pct": circulating_pct,
+        "genesis_reward": 0,
         "subsidy_formatted": format_coins(current_subsidy),
         "halving_interval": params.halving_interval,
         "blocks_until_halving": blocks_until_halving,

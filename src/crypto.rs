@@ -224,6 +224,16 @@ pub fn xonly_pubkey_from_private(privkey: &[u8; 32]) -> Result<Hash256, CryptoEr
     Ok(out)
 }
 
+/// Sign a 32-byte prehashed Bitcoin sighash (`SHA256d`) using libsecp256k1 ECDSA (strict low-S DER).
+pub fn sign_ecdsa_prehash(privkey: &[u8; 32], digest: &Hash256) -> Result<Vec<u8>, CryptoError> {
+    let secp = bitcoin::secp256k1::Secp256k1::signing_only();
+    let sk = bitcoin::secp256k1::SecretKey::from_slice(privkey)
+        .map_err(|_| CryptoError::InvalidPrivateKey)?;
+    let msg = bitcoin::secp256k1::Message::from_digest(*digest);
+    let sig = secp.sign_ecdsa(&msg, &sk);
+    Ok(sig.serialize_der().to_vec())
+}
+
 /// Sign a message using secp256k1 ECDSA and return a DER-encoded signature.
 pub fn sign_ecdsa(privkey: &[u8; 32], message: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let signing_key =

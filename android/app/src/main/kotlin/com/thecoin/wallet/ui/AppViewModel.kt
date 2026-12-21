@@ -436,6 +436,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun verifyVaultPassphrase(
+        passphrase: String,
+        onError: (String) -> Unit,
+        onSuccess: () -> Unit,
+    ) {
+        viewModelScope.launch {
+            val valid = withContext(Dispatchers.IO) {
+                vault.verifyPassphrase(passphrase)
+            }
+            if (valid) {
+                onSuccess()
+            } else {
+                onError("Wrong passphrase — please check and try again")
+            }
+        }
+    }
+
     fun backupMnemonic() {
         viewModelScope.launch {
             runCatching {
@@ -477,19 +494,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         onError: (String) -> Unit,
         onSuccess: () -> Unit,
         bip39Passphrase: String = "",
+        replaceExisting: Boolean = false,
     ) {
         viewModelScope.launch {
             try {
                 val normalized = Bip39.validate(mnemonic).getOrThrow()
+                val existingSeed = withContext(Dispatchers.IO) {
+                    if (vault.isUnlocked()) vault.load().hdMnemonic else null
+                }
+                if (existingSeed != null && existingSeed != normalized && !replaceExisting) {
+                    onError("An HD seed already exists in this vault. Confirm replace to overwrite it.")
+                    return@launch
+                }
+
                 val master = withContext(Dispatchers.IO) {
                     ExtendedKey.fromSeed(Bip39.mnemonicToSeed(normalized, bip39Passphrase))
                 }
-                // Scan BIP84 (SegWit) and BIP44 (Legacy) with gap limit 5 against Mainnet Explorer
+                // Scan BIP84 (SegWit) and BIP44 (Legacy) with gap limit 20 against Mainnet Explorer.
                 val discovered = ArrayList<Pair<CoinAddress.AddressType, Int>>()
                 for (type in listOf(CoinAddress.AddressType.SEGWIT, CoinAddress.AddressType.LEGACY)) {
                     var gap = 0
                     var idx = 0
-                    while (gap < 5 && idx < 40) {
+                    while (gap < 20 && idx < 60) {
                         val child = master.derivePath("${type.pathPrefix}/$idx")
                         val pub = CryptoUtils.publicKeyCompressed(child.key32)
                         val addr = CoinAddress.addressFromPubKey(pub, type)
@@ -507,7 +533,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 val restored = withContext(Dispatchers.IO) {
-                    vault.restoreFromMnemonic(normalized, discovered, bip39Passphrase)
+                    vault.restoreFromMnemonic(
+                        mnemonic = normalized,
+                        discovered = discovered,
+                        bip39Passphrase = bip39Passphrase,
+                        replaceExisting = replaceExisting,
+                    )
                 }
                 syncVaultState()
                 onSuccess()
@@ -537,10 +568,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     "SEGWIT" -> CoinAddress.AddressType.SEGWIT
                     else -> {
                         val legacyAddr = CoinAddress.addressFromPubKey(pub, CoinAddress.AddressType.LEGACY)
-                        val legacyFunded = runCatching {
-                            explorer.fetchAddressBalance(legacyAddr).confirmedUnits > 0
+                        val legacyUsed = runCatching {
+                            val bal = explorer.fetchAddressBalance(legacyAddr)
+                            bal.confirmedUnits > 0 ||
+                                bal.pendingInUnits > 0 ||
+                                runCatching { explorer.fetchAddressTxs(legacyAddr).isNotEmpty() }.getOrDefault(false)
                         }.getOrDefault(false)
-                        if (legacyFunded) CoinAddress.AddressType.LEGACY else CoinAddress.AddressType.SEGWIT
+                        if (legacyUsed) CoinAddress.AddressType.LEGACY else CoinAddress.AddressType.SEGWIT
                     }
                 }
                 val imported = withContext(Dispatchers.IO) {
@@ -606,7 +640,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // --- Send COIN Actions ---
 
     fun clearSendFeedback() {
-        _ui.value = _ui.value.copy(sendError = null, sendBroadcastTxid = null)
+        _ui.value = _ui.value.copy(sendError = null, sendBroadcastTxid = null, sendPreview = null)
     }
 
     fun previewTransaction(

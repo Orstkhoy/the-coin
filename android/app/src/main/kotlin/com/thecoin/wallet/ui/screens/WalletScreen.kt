@@ -88,7 +88,7 @@ fun WalletScreen(
     onUpdateEndpoints: ((explorerUrl: String, p2pHost: String, p2pPort: Int) -> Unit)? = null,
     onResetEndpoints: (() -> Unit)? = null,
     onQuickCreateWithPassphrase: ((bip39Passphrase: String) -> Unit)? = null,
-    onRestoreSeedWithPassphrase: ((mnemonic: String, bip39Passphrase: String, onError: (String) -> Unit, onSuccess: () -> Unit) -> Unit)? = null,
+    onRestoreSeedWithPassphrase: ((mnemonic: String, bip39Passphrase: String, replaceExisting: Boolean, onError: (String) -> Unit, onSuccess: () -> Unit) -> Unit)? = null,
 ) {
     val p = LocalCoinPalette.current
     val port = state.portfolio
@@ -109,13 +109,14 @@ fun WalletScreen(
     val quickCreateWithPassphraseAction: (String) -> Unit = onQuickCreateWithPassphrase ?: { pass ->
         if (pass.isEmpty()) onQuickCreate() else fallbackVm?.quickCreateWallet(bip39Passphrase = pass)
     }
-    val restoreWithPassphraseAction: (String, String, (String) -> Unit, () -> Unit) -> Unit =
-        onRestoreSeedWithPassphrase ?: { mnemonic, pass, onErr, onOk ->
+    val restoreWithPassphraseAction: (String, String, Boolean, (String) -> Unit, () -> Unit) -> Unit =
+        onRestoreSeedWithPassphrase ?: { mnemonic, pass, replaceExisting, onErr, onOk ->
             fallbackVm?.restoreFromSeed(
                 mnemonic = mnemonic,
                 onError = onErr,
                 onSuccess = onOk,
                 bip39Passphrase = pass,
+                replaceExisting = replaceExisting,
             )
         }
 
@@ -141,6 +142,7 @@ fun WalletScreen(
     var restoreBip39Passphrase by remember { mutableStateOf("") }
     var showRestorePass by remember { mutableStateOf(false) }
     var restoreError by remember { mutableStateOf<String?>(null) }
+    var confirmReplaceSeed by remember { mutableStateOf(false) }
     var isRestoring by remember { mutableStateOf(false) }
 
     qrWallet?.let { w ->
@@ -414,7 +416,7 @@ fun WalletScreen(
                     }
                     OutlinedTextField(
                         value = restoreMnemonic,
-                        onValueChange = { restoreMnemonic = it; restoreError = null },
+                        onValueChange = { restoreMnemonic = it; restoreError = null; confirmReplaceSeed = false },
                         label = { Text("BIP39 Recovery Phrase") },
                         placeholder = { Text("word1 word2 word3 ...") },
                         minLines = 3,
@@ -422,7 +424,7 @@ fun WalletScreen(
                     )
                     OutlinedTextField(
                         value = restoreBip39Passphrase,
-                        onValueChange = { restoreBip39Passphrase = it; restoreError = null },
+                        onValueChange = { restoreBip39Passphrase = it; restoreError = null; confirmReplaceSeed = false },
                         label = { Text("BIP-39 Passphrase (optional)") },
                         placeholder = { Text("Leave blank if none was used") },
                         singleLine = true,
@@ -453,25 +455,41 @@ fun WalletScreen(
                     onClick = {
                         isRestoring = true
                         restoreError = null
+                        val shouldReplace = confirmReplaceSeed
                         restoreWithPassphraseAction(
                             restoreMnemonic,
                             restoreBip39Passphrase,
+                            shouldReplace,
                             { err ->
                                 isRestoring = false
                                 restoreError = err
+                                confirmReplaceSeed = err.contains("Confirm replace", ignoreCase = true)
                             },
                             {
                                 isRestoring = false
                                 restoreMnemonic = ""
                                 restoreBip39Passphrase = ""
                                 showRestorePass = false
+                                confirmReplaceSeed = false
                                 showRestoreHdDialog = false
                             },
                         )
                     },
                     enabled = !isRestoring && restoreMnemonic.trim().isNotEmpty(),
-                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
-                ) { Text(if (isRestoring) "Scanning..." else "Restore Seed", fontWeight = FontWeight.Bold) }
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (confirmReplaceSeed) p.red else p.accent,
+                        contentColor = if (confirmReplaceSeed) Color.White else p.accentInk,
+                    ),
+                ) {
+                    Text(
+                        when {
+                            isRestoring -> "Scanning..."
+                            confirmReplaceSeed -> "Replace Existing Seed"
+                            else -> "Restore Seed"
+                        },
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
             },
             dismissButton = {
                 TextButton(
@@ -594,6 +612,7 @@ fun WalletScreen(
                         OutlinedButton(
                             onClick = {
                                 restoreError = null
+                                confirmReplaceSeed = false
                                 showRestoreHdDialog = true
                             },
                             border = BorderStroke(1.dp, p.borderStrong),
@@ -658,6 +677,7 @@ fun WalletScreen(
                         OutlinedButton(
                             onClick = {
                                 restoreError = null
+                                confirmReplaceSeed = false
                                 showRestoreHdDialog = true
                             },
                             modifier = Modifier.weight(1f),

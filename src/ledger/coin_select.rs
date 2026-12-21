@@ -227,6 +227,7 @@ fn select_coins_bnb(
     #[derive(Clone, Copy)]
     struct EffectiveUtxo {
         index: usize,
+        input_vbytes: u64,
         effective_fees: i128,
         long_term_fees: i128,
         effective_value: i128,
@@ -235,14 +236,19 @@ fn select_coins_bnb(
     let mut current_available_value: i128 = 0;
     let mut effective_utxos = Vec::new();
     for (i, c) in candidates.iter().enumerate() {
+        let c_in_vbytes = c.script_format.input_vbytes();
+        let _ = c_in_vbytes
+            .checked_mul(fee_per_vb)
+            .ok_or_else(|| "fee calculation overflow".to_string())?;
         let out_effective_fees = effective_fees
-            .checked_mul(signed_utxo_size as i128)
+            .checked_mul(c_in_vbytes as i128)
             .ok_or_else(|| "fee calculation overflow".to_string())?;
         let out_effective_value = c.value as i128 - out_effective_fees;
         if out_effective_value > 0 {
-            let out_long_term_fees = LONG_TERM_FEES * signed_utxo_size as i128;
+            let out_long_term_fees = LONG_TERM_FEES * c_in_vbytes as i128;
             effective_utxos.push(EffectiveUtxo {
                 index: i,
+                input_vbytes: c_in_vbytes,
                 effective_fees: out_effective_fees,
                 long_term_fees: out_long_term_fees,
                 effective_value: out_effective_value,
@@ -341,20 +347,31 @@ fn select_coins_bnb(
     if !best_selection.is_empty() {
         let mut selected = Vec::new();
         let mut total: u64 = 0;
+        let mut inputs_vbytes: u64 = 0;
         for (i, take) in best_selection.iter().enumerate() {
             if *take {
-                let c = candidates[effective_utxos[i].index].clone();
+                let eu = effective_utxos[i];
+                let c = candidates[eu.index].clone();
                 total = total
                     .checked_add(c.value)
                     .ok_or_else(|| "input total overflow".to_string())?;
+                inputs_vbytes = inputs_vbytes
+                    .checked_add(eu.input_vbytes)
+                    .ok_or_else(|| "vbytes calculation overflow".to_string())?;
                 selected.push(c);
             }
         }
-        let inputs_vbytes = (selected.len() as u64)
-            .checked_mul(signed_utxo_size)
-            .ok_or_else(|| "vbytes calculation overflow".to_string())?;
-        let vbytes = base_vbytes
-            .checked_add(inputs_vbytes)
+        let has_witness = selected
+            .iter()
+            .any(|c| c.script_format != ScriptFormat::Legacy);
+        let eff_fixed = if has_witness {
+            11
+        } else {
+            fixed_size
+        };
+        let vbytes = eff_fixed
+            .checked_add(non_change_outputs_vbytes)
+            .and_then(|v| v.checked_add(inputs_vbytes))
             .ok_or_else(|| "vbytes calculation overflow".to_string())?;
         let fee = total.saturating_sub(amount);
         return Ok(CoinSelectionResult {
@@ -391,7 +408,6 @@ fn select_coins_ordered(
     by_height: bool,
 ) -> Result<CoinSelectionResult, String> {
     let fixed = input_format.fixed_overhead_vbytes();
-    let per_in = input_format.input_vbytes();
     let per_out = change_format.output_vbytes();
 
     let mut vbytes = fixed
@@ -400,20 +416,23 @@ fn select_coins_ordered(
     let mut fee = vbytes
         .checked_mul(fee_per_vb)
         .ok_or_else(|| "fee calculation overflow".to_string())?;
-    let per_in_fee = per_in
-        .checked_mul(fee_per_vb)
-        .ok_or_else(|| "fee calculation overflow".to_string())?;
     let per_out_fee = per_out
         .checked_mul(fee_per_vb)
         .ok_or_else(|| "fee calculation overflow".to_string())?;
 
     // Exclude uneconomical/dust UTXOs whose value does not strictly exceed their own input fee,
-    // preventing DeepFirst, BnB fallback, and Merge from burning net value.
-    let mut ordered: Vec<CoinCandidate> = candidates
-        .iter()
-        .filter(|c| c.value > per_in_fee)
-        .cloned()
-        .collect();
+    // using each candidate's own script format input weight.
+    let mut ordered: Vec<CoinCandidate> = Vec::new();
+    for c in candidates {
+        let c_in_fee = c
+            .script_format
+            .input_vbytes()
+            .checked_mul(fee_per_vb)
+            .ok_or_else(|| "fee calculation overflow".to_string())?;
+        if c.value > c_in_fee {
+            ordered.push(c.clone());
+        }
+    }
     if by_height {
         ordered.sort_by_key(|c| c.height);
     } else {
@@ -422,6 +441,7 @@ fn select_coins_ordered(
 
     let mut total: u64 = 0;
     let mut selected = Vec::new();
+    let mut saw_witness = input_format != ScriptFormat::Legacy;
 
     for c in ordered {
         let required = amount
@@ -430,15 +450,35 @@ fn select_coins_ordered(
         if total >= required {
             break;
         }
+        let c_in_vbytes = c.script_format.input_vbytes();
+        let c_in_fee = c_in_vbytes
+            .checked_mul(fee_per_vb)
+            .ok_or_else(|| "fee calculation overflow".to_string())?;
+        if !saw_witness && c.script_format != ScriptFormat::Legacy {
+            saw_witness = true;
+            if fixed < 11 {
+                let extra = 11 - fixed;
+                vbytes = vbytes
+                    .checked_add(extra)
+                    .ok_or_else(|| "vbytes calculation overflow".to_string())?;
+                fee = fee
+                    .checked_add(
+                        extra
+                            .checked_mul(fee_per_vb)
+                            .ok_or_else(|| "fee calculation overflow".to_string())?,
+                    )
+                    .ok_or_else(|| "fee calculation overflow".to_string())?;
+            }
+        }
         total = total
             .checked_add(c.value)
             .ok_or_else(|| "input total overflow".to_string())?;
         selected.push(c);
         vbytes = vbytes
-            .checked_add(per_in)
+            .checked_add(c_in_vbytes)
             .ok_or_else(|| "vbytes calculation overflow".to_string())?;
         fee = fee
-            .checked_add(per_in_fee)
+            .checked_add(c_in_fee)
             .ok_or_else(|| "fee calculation overflow".to_string())?;
     }
 

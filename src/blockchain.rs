@@ -977,6 +977,9 @@ impl Blockchain {
                     ),
                 });
             }
+            // Protocol rule: unlike Bitcoin BIP-34 minimal CScriptNum encoding, The Coin's
+            // coinbase script_sig must begin with a data push whose first 8 bytes match
+            // `block.height.to_le_bytes()` (fixed-width 8-byte little-endian u64).
             let height_ok = match script_sig.ops.first() {
                 Some(Opcode::PushBytes(data)) if data.len() >= 8 => {
                     data[..8] == block.height.to_le_bytes()

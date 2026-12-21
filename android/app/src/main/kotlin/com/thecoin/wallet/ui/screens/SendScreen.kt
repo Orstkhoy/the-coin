@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -23,6 +24,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -38,6 +40,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.thecoin.wallet.crypto.CoinAddress
+import com.thecoin.wallet.crypto.CoinParams
 import com.thecoin.wallet.crypto.formatCoins
 import com.thecoin.wallet.ui.AppUiState
 import com.thecoin.wallet.ui.components.CoinCard
@@ -61,6 +64,7 @@ fun SendScreen(
     var feeRate by remember { mutableLongStateOf(20L) }
     var rbf by remember { mutableStateOf(true) }
     var memo by remember { mutableStateOf("") }
+    var showConfirmDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.wallets) {
         if (fromAddr.isBlank() || state.wallets.none { it.wallet.address == fromAddr }) {
@@ -75,6 +79,14 @@ fun SendScreen(
     }
     val isAddressValid = addressValidation?.isSuccess == true
     val isAddressError = addressValidation != null && addressValidation.isFailure
+    val memoBytes = remember(memo) { memo.toByteArray(Charsets.UTF_8).size }
+    val isMemoTooLong = memoBytes > CoinParams.MAX_MEMO_BYTES
+    val canSubmit = !state.isSending &&
+        fromAddr.isNotBlank() &&
+        isAddressValid &&
+        !isMemoTooLong &&
+        (sweep || amountText.isNotBlank())
+
     val addressFeedback = when {
         addressValidation == null -> null
         addressValidation.isSuccess -> when (addressValidation.getOrNull()) {
@@ -86,6 +98,46 @@ fun SendScreen(
             null -> null
         }
         else -> "Invalid address: ${addressValidation.exceptionOrNull()?.message ?: "unrecognized format"}"
+    }
+
+    if (showConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showConfirmDialog = false },
+            containerColor = p.card,
+            title = { Text("Confirm Transaction", color = p.text, fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Review the details below before signing and broadcasting to Mainnet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = p.soft,
+                    )
+                    PreviewRow("Recipient", trimmedTo)
+                    PreviewRow("Amount", if (sweep) "MAX (Sweep)" else "${amountText.trim()} COIN")
+                    PreviewRow("Fee Rate", "$feeRate sat/vB")
+                    if (memo.isNotBlank()) {
+                        PreviewRow("Memo", memo.trim())
+                    }
+                    PreviewRow("RBF", if (rbf) "Enabled" else "Disabled")
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirmDialog = false
+                        onBroadcast(fromAddr, toAddr, amountText, feeRate, sweep, rbf, memo)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
+                ) {
+                    Text("Confirm & Send", fontWeight = FontWeight.Black)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmDialog = false }) {
+                    Text("Cancel", color = p.soft)
+                }
+            },
+        )
     }
 
     LazyColumn(
@@ -126,7 +178,13 @@ fun SendScreen(
                     DropdownMenu(expanded = fromMenuOpen, onDismissRequest = { fromMenuOpen = false }) {
                         state.wallets.forEach { w ->
                             DropdownMenuItem(
-                                text = { Text("${w.wallet.label} — ${formatCoins(w.balance.availableUnits)}", fontFamily = MonoFont, fontSize = 12.sp) },
+                                text = {
+                                    Text(
+                                        "${w.wallet.label} — ${formatCoins(w.balance.availableUnits)}",
+                                        fontFamily = MonoFont,
+                                        fontSize = 12.sp,
+                                    )
+                                },
                                 onClick = {
                                     fromAddr = w.wallet.address
                                     fromMenuOpen = false
@@ -184,7 +242,12 @@ fun SendScreen(
                     listOf(5L to "Economy\n5 sat/vB", 20L to "Standard\n20 sat/vB", 50L to "Priority\n50 sat/vB").forEach { (r, lbl) ->
                         val active = feeRate == r
                         OutlinedButton(
-                            onClick = { feeRate = r },
+                            onClick = {
+                                if (feeRate != r) {
+                                    feeRate = r
+                                    onClearFeedback()
+                                }
+                            },
                             modifier = Modifier.weight(1f),
                             contentPadding = PaddingValues(vertical = 8.dp),
                             border = BorderStroke(1.dp, if (active) p.accent else p.borderStrong),
@@ -196,8 +259,23 @@ fun SendScreen(
 
                 OutlinedTextField(
                     value = memo,
-                    onValueChange = { memo = it },
-                    label = { Text("Optional OP_RETURN Memo (max 80 bytes)") },
+                    onValueChange = {
+                        memo = it
+                        onClearFeedback()
+                    },
+                    label = { Text("Optional OP_RETURN Memo (max ${CoinParams.MAX_MEMO_BYTES} bytes)") },
+                    isError = isMemoTooLong,
+                    supportingText = {
+                        Text(
+                            text = if (isMemoTooLong) {
+                                "$memoBytes / ${CoinParams.MAX_MEMO_BYTES} bytes (too long)"
+                            } else {
+                                "$memoBytes / ${CoinParams.MAX_MEMO_BYTES} bytes"
+                            },
+                            color = if (isMemoTooLong) p.red else p.muted,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -208,7 +286,13 @@ fun SendScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text("Enable BIP125 Replace-By-Fee (RBF)", style = MaterialTheme.typography.bodySmall, color = p.soft)
-                    Switch(checked = rbf, onCheckedChange = { rbf = it })
+                    Switch(
+                        checked = rbf,
+                        onCheckedChange = {
+                            rbf = it
+                            onClearFeedback()
+                        },
+                    )
                 }
 
                 if (state.sendError != null) {
@@ -226,14 +310,14 @@ fun SendScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = { onPreview(fromAddr, toAddr, amountText, feeRate, sweep, rbf, memo) },
-                        enabled = !state.isSending && fromAddr.isNotBlank() && isAddressValid && (sweep || amountText.isNotBlank()),
+                        enabled = canSubmit,
                         modifier = Modifier.weight(1f).height(46.dp),
                         border = BorderStroke(1.dp, p.borderStrong),
                     ) { Text("Preview Fee", color = p.text, fontWeight = FontWeight.Bold) }
 
                     Button(
-                        onClick = { onBroadcast(fromAddr, toAddr, amountText, feeRate, sweep, rbf, memo) },
-                        enabled = !state.isSending && fromAddr.isNotBlank() && isAddressValid && (sweep || amountText.isNotBlank()),
+                        onClick = { showConfirmDialog = true },
+                        enabled = canSubmit,
                         modifier = Modifier.weight(1f).height(46.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
                     ) {
@@ -286,6 +370,14 @@ private fun PreviewRow(label: String, value: String) {
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(label, style = MaterialTheme.typography.bodySmall, color = p.soft)
-        Text(value, fontFamily = MonoFont, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = p.text)
+        Text(
+            value,
+            fontFamily = MonoFont,
+            fontWeight = FontWeight.Bold,
+            fontSize = 12.sp,
+            color = p.text,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }

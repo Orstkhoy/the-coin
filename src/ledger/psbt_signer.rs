@@ -157,7 +157,18 @@ pub fn build_unsigned_batch_psbt(
         .map(|s| output_vbytes_for_script_len(s.len()))
         .unwrap_or(0);
 
-    let input_format = available_inputs[0].script_format;
+    let input_format = if available_inputs
+        .iter()
+        .any(|d| d.script_format != ScriptFormat::Legacy)
+    {
+        available_inputs
+            .iter()
+            .find(|d| d.script_format != ScriptFormat::Legacy)
+            .map(|d| d.script_format)
+            .unwrap_or(available_inputs[0].script_format)
+    } else {
+        ScriptFormat::Legacy
+    };
     let sequence = if rbf {
         Sequence::ENABLE_RBF_NO_LOCKTIME
     } else {
@@ -571,10 +582,15 @@ pub fn sign_psbt_with_xpriv(
                     let tweaked_kp =
                         Keypair::from_seckey_slice(&secp, &*tweaked_bytes).map_err(|e| e.to_string())?;
                     let expected_out_xpk = tweaked_kp.x_only_public_key().0;
-                    if ScriptBuf::new_p2tr_tweaked(TweakedPublicKey::dangerous_assume_tweaked(
-                        expected_out_xpk,
-                    )) == *spk
-                    {
+                    let matches_tweaked = ScriptBuf::new_p2tr_tweaked(
+                        TweakedPublicKey::dangerous_assume_tweaked(expected_out_xpk),
+                    ) == *spk;
+                    let matches_untweaked = !matches_tweaked
+                        && merkle_root.is_none()
+                        && ScriptBuf::new_p2tr_tweaked(
+                            TweakedPublicKey::dangerous_assume_tweaked(child_xpk),
+                        ) == *spk;
+                    if matches_tweaked || matches_untweaked {
                         let sighash = compute_taproot_sighash(
                             idx,
                             &mut cache,
@@ -583,7 +599,13 @@ pub fn sign_psbt_with_xpriv(
                             sighash_type,
                         )?;
                         let msg = Message::from_digest_slice(&sighash).map_err(|e| e.to_string())?;
-                        let sig = secp.sign_schnorr(&msg, &tweaked_kp);
+                        let kp_untweaked = child.to_keypair(&secp);
+                        let signing_kp = if matches_tweaked {
+                            &tweaked_kp
+                        } else {
+                            &kp_untweaked
+                        };
+                        let sig = secp.sign_schnorr(&msg, signing_kp);
                         psbt.inputs[idx].tap_key_sig = Some(taproot::Signature {
                             signature: sig,
                             sighash_type,

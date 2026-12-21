@@ -49,7 +49,7 @@ A 100% non-custodial **Expo / React Native + Native Rust FFI (`mobile/core`, `co
 
 ### 2. Native Android Miner & Wallet App (`android/` -> `the-coin-android.apk`)
 A 100% native **Kotlin + Jetpack Compose Material 3** Android application (not a WebView wrapper) with Liner OLED Dark & Apple Light themes:
-- **On-Device Non-Custodial Wallet**: Full BIP-39 12/24-word mnemonic generation & checksum validation, BIP-32/BIP-84 (`coin1q...`) & BIP-44 (`C...`) HD key derivation, raw private key import with auto-format detection, and **AES-256-GCM + PBKDF2-HMAC-SHA256 (100k rounds)** encrypted local vault with Lock/Unlock.
+- **On-Device Non-Custodial Wallet**: Full BIP-39 12/24-word mnemonic generation & checksum validation, BIP-32/BIP-84 (`coin1q...`) & BIP-44 (`C...`) HD key derivation, raw private key import with auto-format detection, and **AES-256-GCM + PBKDF2-HMAC-SHA256 (600k rounds, auto-upgraded from 100k)** encrypted local vault with Lock/Unlock.
 - **Native Multi-Threaded SHA-256d CPU Miner**: Connects over TCP (`CON2`) to `iriguchi.proxy.rlwy.net:57364`, auto-switches stale block templates, displays a real-time **500ms hashrate sparkline**, **24-Hour Global Emission Ceiling** meter (`1× NORMAL` vs `10× THROTTLE`), configurable thread slider (Eco / Balanced / Full), and broadcasts mined blocks directly to Mainnet.
 - **Full Balance Breakdown & Activity**: Hero **Available to Send** card, stacked allocation bar (`Available`, `Maturing`, `Pending In`, `Pending Out`), QR code Receive sheet, and filterable transaction history (`All`, `Payments`, `Mined`, `Pending`).
 - **Native On-Device Transaction Signing**: Builds & signs BIP-143 SegWit (`P2WPKH`) and Legacy (`P2PKH`) transactions locally with sat/vB fee speeds (Economy / Standard / Priority), **Send Max (Sweep)**, `OP_RETURN` memos (up to 80 bytes), BIP-125 RBF, dry-run Fee Preview, and live Mainnet broadcast.
@@ -100,6 +100,11 @@ cargo build --release --bins
 # Run all-in-one P2P seed + Zero-Knowledge Explorer node
 ./target/release/the-coin --network mainnet serve
 ```
+
+#### Environment Variables & Custom Miner Notes
+- **`THE_COIN_RPC_AUTH`** — Set RPC authentication credentials (`user:password` or token) via environment variable instead of exposing them on the command line.
+- **`THE_COIN_WALLET_PASSPHRASE`** — Provide the encrypted wallet vault passphrase via environment variable for headless or automated node/wallet workflows.
+- **Custom Miner Coinbase Height Convention** — Custom miners constructing block templates must encode the block height in the coinbase scriptSig using the **8-byte little-endian (LE)** integer convention.
 
 ### Build the LedgerHQ Mobile Wallet from Source (iOS & Android, `mobile/`)
 Requires **Node 22**, **Rust**, `cargo-ndk` (Android), and Xcode (iOS):

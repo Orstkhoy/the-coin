@@ -985,6 +985,9 @@ impl SoftwareLedgerDevice {
                 if n_keys == 0 {
                     return Err("wallet policy has 0 keys".into());
                 }
+                if n_keys > 64 {
+                    return Err(format!("wallet policy has too many keys ({n_keys} > 64)"));
+                }
                 if rest.len() != 32 {
                     return Err("missing keys root".into());
                 }
@@ -1148,6 +1151,9 @@ impl SoftwareLedgerDevice {
                 let next = idx_now + 1;
                 if next < sess.n_inputs {
                     let (nn, kroot, _) = sess.input_commitments[next];
+                    if nn == 0 {
+                        return Err("empty input map".into());
+                    }
                     sess.phase = SessionPhase::FetchInputMapKeys(next);
                     let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(kroot, nn as u64, 0);
                     sess.current_fetch = Some(fk);
@@ -1233,6 +1239,9 @@ impl SoftwareLedgerDevice {
                 let next = idx_now + 1;
                 if next < sess.n_outputs {
                     let (nn, kroot, _) = sess.output_commitments[next];
+                    if nn == 0 {
+                        return Err("empty output map".into());
+                    }
                     sess.phase = SessionPhase::FetchOutputMapKeys(next);
                     let (fk, ccmd) = ActivePsbtSession::start_merkle_leaf(kroot, nn as u64, 0);
                     sess.current_fetch = Some(fk);

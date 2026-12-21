@@ -1,5 +1,5 @@
 //! Production-style TCP P2P networking for The Coin:
-//! - Network-specific magic framing (`COIN` / `TCON` / `RCON`)
+//! - Network-specific magic framing (`CON2` / `TCN2` / `RCN2`)
 //! - `Version` / `VerAck` handshake, `Ping` / `Pong`
 //! - Headers-first sync (`GetHeaders` / `Headers`) + cumulative-chainwork fork adoption
 //! - Inventory gossip (`Inv` / `GetData`) + block & transaction relay
@@ -1054,6 +1054,27 @@ pub fn run_node_with_state_and_relay(
                             "[P2P] Fork-recovery sync adopted heavier chain from {peer} (height={h})"
                         );
                     }
+                    if let Ok(mut s) = TcpStream::connect_timeout(
+                        &peer.parse().unwrap_or_else(|_| ([0, 0, 0, 0], 0).into()),
+                        Duration::from_secs(3),
+                    ) {
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+                        let net = lock_unpoisoned(&sync_state).network;
+                        if send_message(&mut s, &P2pMessage::GetAddr, net).is_ok() {
+                            if let Ok(P2pMessage::Addr(addrs)) = read_message(&mut s, net) {
+                                let mut kp = lock_unpoisoned(&sync_peers);
+                                for a in addrs {
+                                    if is_valid_peer_addr(&a, net)
+                                        && !kp.contains(&a)
+                                        && kp.len() < MAX_KNOWN_PEERS
+                                    {
+                                        kp.push(a);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -1099,8 +1120,17 @@ pub fn run_node_with_state_and_relay(
                 continue;
             }
         }
-        if active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_PEERS {
-            eprintln!("[P2P] Connection cap ({MAX_CONCURRENT_PEERS}) reached; dropping {peer_ip}");
+        const RESERVED_NON_PROXY_SLOTS: usize = 8;
+        let current_conns = active_conns.load(Ordering::Relaxed);
+        let conn_cap = if is_proxy {
+            MAX_CONCURRENT_PEERS.saturating_sub(RESERVED_NON_PROXY_SLOTS)
+        } else {
+            MAX_CONCURRENT_PEERS
+        };
+        if current_conns >= conn_cap {
+            eprintln!(
+                "[P2P] Connection cap ({conn_cap}, is_proxy={is_proxy}) reached; dropping {peer_ip}"
+            );
             continue;
         }
         let per_ip_guard = if !is_proxy {
@@ -1135,10 +1165,24 @@ pub fn run_node_with_state_and_relay(
 
         thread::spawn(move || {
             let _conn_guard = guard;
+            let local_score = std::cell::Cell::new(0u32);
+            let conn_rate_start = Instant::now();
+            let conn_msg_count = std::cell::Cell::new(0u32);
+            const MAX_PROXY_MSGS_PER_CONN_WINDOW: u32 = 30;
+            const PROXY_WINDOW_SECS: u64 = 10;
 
-            let record_misbehavior = |points: u32| {
+            let record_misbehavior = |points: u32| -> bool {
+                let next_local = local_score.get().saturating_add(points);
+                local_score.set(next_local);
                 if is_proxy {
-                    return; // Never ban shared reverse-proxy/CGNAT IPs.
+                    // Never ban shared reverse-proxy/CGNAT IPs globally; disconnect only this connection.
+                    if next_local >= BAN_THRESHOLD {
+                        eprintln!(
+                            "[P2P] Disconnecting abusive proxied connection from {peer_ip} (local_score={next_local})"
+                        );
+                        return true;
+                    }
+                    return false;
                 }
                 let mut scores = lock_unpoisoned(&ban_scores);
                 let now = Instant::now();
@@ -1166,8 +1210,20 @@ pub fn run_node_with_state_and_relay(
                         "[P2P] Peer {peer_ip} BANNED for {BAN_DURATION_SECS}s (score={})",
                         entry.0
                     );
+                    return true;
                 }
+                false
             };
+
+            // Per-connection rate limit for proxied connections.
+            if is_proxy && conn_rate_start.elapsed().as_secs() < PROXY_WINDOW_SECS {
+                let c = conn_msg_count.get().saturating_add(1);
+                conn_msg_count.set(c);
+                if c > MAX_PROXY_MSGS_PER_CONN_WINDOW {
+                    eprintln!("[P2P] Proxy connection rate limit exceeded for {peer_ip}; closing");
+                    return;
+                }
+            }
 
             let msg = match read_message_with_header_timeout(
                 &mut stream,
@@ -1215,23 +1271,36 @@ pub fn run_node_with_state_and_relay(
                 }
                 P2pMessage::Pong(_) => {}
                 P2pMessage::GetHeaders { from_height } => {
-                    let response = {
+                    let headers: Vec<BlockHeader> = {
                         let guard = lock_unpoisoned(&state);
                         let start = usize::try_from(from_height).unwrap_or(usize::MAX);
-                        let blocks = guard.blocks.get(start..).unwrap_or_default();
-                        let page = bounded_page(blocks.iter().map(|b| &b.header), MAX_MESSAGE_BYTES);
-                        if page.len() == blocks.len() { P2pMessage::Headers(page) }
-                        else { P2pMessage::Ack("use GetBlocksRange".into()) }
+                        guard
+                            .blocks
+                            .get(start..)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|b| b.header.clone())
+                            .collect()
+                    };
+                    let page = bounded_page(headers.iter(), MAX_MESSAGE_BYTES);
+                    let response = if page.len() == headers.len() {
+                        P2pMessage::Headers(page)
+                    } else {
+                        P2pMessage::Ack("use GetBlocksRange".into())
                     };
                     let _ = send_message(&mut stream, &response, network);
                 }
                 P2pMessage::Headers(_) => {}
                 P2pMessage::GetBlocks => {
-                    let response = {
+                    let blocks: Vec<Block> = {
                         let guard = lock_unpoisoned(&state);
-                        let page = bounded_page(guard.blocks.iter(), MAX_MESSAGE_BYTES);
-                        if page.len() == guard.blocks.len() { P2pMessage::Blocks(page) }
-                        else { P2pMessage::Ack("use GetBlocksRange".into()) }
+                        guard.blocks.clone()
+                    };
+                    let page = bounded_page(blocks.iter(), MAX_MESSAGE_BYTES);
+                    let response = if page.len() == blocks.len() {
+                        P2pMessage::Blocks(page)
+                    } else {
+                        P2pMessage::Ack("use GetBlocksRange".into())
                     };
                     let _ = send_message(&mut stream, &response, network);
                 }
@@ -1369,7 +1438,12 @@ pub fn run_node_with_state_and_relay(
                         } else {
                             match guard.add_to_mempool(tx.clone()) {
                                 Ok((fee, replaced)) => {
-                                    let _ = storage.save_chain(&guard);
+                                    if let Err(e) = storage.save_chain(&guard) {
+                                        eprintln!(
+                                            "[P2P] Warning: failed to persist chain after accepting tx {}: {e}",
+                                            &txid[..12]
+                                        );
+                                    }
                                     println!(
                                         "[P2P] Accepted tx {}... (fee={fee}, rbf_replaced={}) from {peer_ip}",
                                         &txid[..12],
@@ -1378,7 +1452,25 @@ pub fn run_node_with_state_and_relay(
                                     ("tx accepted".to_string(), true)
                                 }
                                 Err(e) => {
-                                    record_misbehavior(10);
+                                    let is_benign_race = matches!(
+                                        e,
+                                        ChainError::Mempool(
+                                            crate::mempool::MempoolError::DuplicateTx(_)
+                                                | crate::mempool::MempoolError::FeeTooLow { .. }
+                                                | crate::mempool::MempoolError::InsufficientRbfFee { .. }
+                                                | crate::mempool::MempoolError::NonRbfConflict(_)
+                                                | crate::mempool::MempoolError::MempoolFull { .. }
+                                                | crate::mempool::MempoolError::WeightBudget
+                                                | crate::mempool::MempoolError::Tx(
+                                                    crate::transaction::TxError::MissingUtxo(_, _)
+                                                )
+                                        ) | ChainError::Tx(
+                                            crate::transaction::TxError::MissingUtxo(_, _)
+                                        )
+                                    );
+                                    if !is_benign_race {
+                                        record_misbehavior(10);
+                                    }
                                     eprintln!("[P2P] Rejected tx from {peer_ip}: {e}");
                                     (format!("rejected: {e}"), false)
                                 }

@@ -10,7 +10,6 @@ use thiserror::Error;
 use crate::block::{current_unix_timestamp, MAX_BLOCK_SIGOPS_COST};
 use crate::constants::{Network, MAX_BLOCK_WEIGHT};
 use crate::crypto::{hash_to_hex, sha256d, Hash256};
-use crate::script::{Opcode, Script};
 use crate::transaction::{OutPoint, Transaction, TxError, TxOutput, SEQUENCE_FINAL};
 use crate::utxo::{UtxoEntry, UtxoSet, DUST_LIMIT_UNITS};
 
@@ -61,70 +60,23 @@ const COINBASE_WEIGHT_RESERVE: usize = 4_000;
 /// Sigops cost reserved in block templates for the coinbase output (up to 1 legacy P2PKH = 4).
 const COINBASE_SIGOPS_RESERVE: usize = 4;
 
-fn legacy_script_sigops(script: &Script) -> usize {
-    script
-        .ops
-        .iter()
-        .map(|op| match op {
-            Opcode::OpCheckSig | Opcode::OpCheckSigVerify => 1,
-            Opcode::OpCheckMultiSig | Opcode::OpCheckMultiSigVerify => 20,
-            _ => 0,
-        })
-        .sum()
-}
-
-fn witness_script_sigops(script: &Script) -> usize {
-    script
-        .ops
-        .iter()
-        .map(|op| match op {
-            Opcode::OpCheckSig | Opcode::OpCheckSigVerify | Opcode::OpCheckSigAdd => 1,
-            Opcode::OpCheckMultiSig | Opcode::OpCheckMultiSigVerify => 20,
-            _ => 0,
-        })
-        .sum()
-}
-
 /// Compute BIP141-style signature operations cost for a single transaction,
-/// matching `Block::sigops_cost()`.
+/// delegating directly to `crate::block`'s unified Taproot-annex-stripping and raw-script
+/// sigops helpers so mempool and block accounting cannot diverge.
 pub(crate) fn tx_sigops_cost(tx: &Transaction) -> usize {
     let mut cost: usize = 0;
     for out in &tx.outputs {
-        cost = cost.saturating_add(legacy_script_sigops(&out.script_pubkey).saturating_mul(4));
+        cost = cost.saturating_add(
+            crate::block::legacy_script_sigops(&out.script_pubkey).saturating_mul(4),
+        );
     }
     let is_cb = tx.is_coinbase();
     for inp in &tx.inputs {
-        cost = cost.saturating_add(legacy_script_sigops(&inp.script_sig).saturating_mul(4));
+        cost = cost.saturating_add(
+            crate::block::legacy_script_sigops(&inp.script_sig).saturating_mul(4),
+        );
         if !is_cb && !inp.witness.is_empty() {
-            let last = inp.witness.last().unwrap();
-            let is_taproot_control_block = inp.witness.len() >= 2
-                && last.len() >= 33
-                && (last.len() - 33) % 32 == 0
-                && (last[0] & 0xfe) == 0xc0;
-            if is_taproot_control_block {
-                let tapscript_bytes = &inp.witness[inp.witness.len() - 2];
-                let ops = Script::parse_historical_bitcoin_script(
-                    bitcoin::Script::from_bytes(tapscript_bytes),
-                )
-                .map(|s| witness_script_sigops(&s))
-                .unwrap_or(1);
-                cost = cost.saturating_add(ops);
-            } else if inp.witness.len() >= 2 {
-                let witness_ops = Script::parse_historical_bitcoin_script(
-                    bitcoin::Script::from_bytes(last),
-                )
-                .map(|s| witness_script_sigops(&s))
-                .unwrap_or(0);
-                if witness_ops > 0 {
-                    cost = cost.saturating_add(witness_ops);
-                } else {
-                    // P2WPKH witness ([sig, pubkey]) counts as 1×1 witness sigop.
-                    cost = cost.saturating_add(1);
-                }
-            } else {
-                // P2TR key-path witness ([schnorr_sig]) counts as 1×1 witness sigop.
-                cost = cost.saturating_add(1);
-            }
+            cost = cost.saturating_add(crate::block::witness_only_sigops(&inp.witness));
         }
     }
     cost
@@ -979,12 +931,26 @@ impl Mempool {
         }
 
         // CPFP-safe capacity eviction using incrementally tracked `total_weight` (read-only until
-        // full validation succeeds). Evicts the lowest descendant-package fee rate first so a
-        // high-fee CPFP child protects its low-fee parent from premature eviction.
+        // full validation succeeds). Precomputes candidate `(rate, txid)` pairs once and only
+        // recomputes affected entries after a drop, avoiding redundant O(K * N * D) graph walks.
         let mut evicted_weight: usize = evicted_set
             .iter()
             .filter_map(|id| self.entries.get(id).map(|e| e.weight))
             .fold(0usize, usize::saturating_add);
+        let mut candidates: Vec<(Rate, Hash256)> = if self.entries.len().saturating_sub(evicted_set.len()) >= entry_limit
+            || self.total_weight.saturating_sub(evicted_weight).saturating_add(weight) > weight_limit
+        {
+            let mut list: Vec<(Rate, Hash256)> = self
+                .entries
+                .keys()
+                .filter(|id| !evicted_set.contains(*id))
+                .map(|&id| (self.descendant_package_rate(id, &evicted_set), id))
+                .collect();
+            list.sort_unstable_by(|(ra, ida), (rb, idb)| rb.cmp(ra).then_with(|| idb.cmp(ida)));
+            list
+        } else {
+            Vec::new()
+        };
         loop {
             let retained_count = self.entries.len().saturating_sub(evicted_set.len());
             let retained_weight = self.total_weight.saturating_sub(evicted_weight);
@@ -993,22 +959,37 @@ impl Mempool {
             if !over_entries && !over_weight {
                 break;
             }
-            let Some((worst_id, worst_rate)) = self
-                .entries
-                .keys()
-                .filter(|id| !evicted_set.contains(*id))
-                .map(|&id| (id, self.descendant_package_rate(id, &evicted_set)))
-                .min_by(|(id_a, rate_a), (id_b, rate_b)| {
-                    rate_a.cmp(rate_b).then_with(|| id_a.cmp(id_b))
-                })
-            else {
-                return Err(if over_entries {
-                    MempoolError::MempoolFull {
-                        max_entries: entry_limit,
+            let (worst_rate, worst_id) = loop {
+                match candidates.pop() {
+                    Some((cached_rate, id)) => {
+                        if evicted_set.contains(&id) {
+                            continue;
+                        }
+                        // Recompute only if this candidate could be impacted by earlier evictions.
+                        let fresh_rate = if evicted_set.is_empty() {
+                            cached_rate
+                        } else {
+                            self.descendant_package_rate(id, &evicted_set)
+                        };
+                        if fresh_rate != cached_rate {
+                            let pos = candidates.partition_point(|(r, other)| {
+                                r.cmp(&fresh_rate).then_with(|| other.cmp(&id)) == std::cmp::Ordering::Greater
+                            });
+                            candidates.insert(pos, (fresh_rate, id));
+                            continue;
+                        }
+                        break (fresh_rate, id);
                     }
-                } else {
-                    MempoolError::WeightBudget
-                });
+                    None => {
+                        return Err(if over_entries {
+                            MempoolError::MempoolFull {
+                                max_entries: entry_limit,
+                            }
+                        } else {
+                            MempoolError::WeightBudget
+                        });
+                    }
+                }
             };
             let drop = self.collect_descendants_excluding(&[worst_id], &evicted_set);
             if new_rate <= worst_rate || ancestors.iter().any(|a| drop.contains(a)) {
@@ -1277,7 +1258,7 @@ mod admission_tests {
     use super::*;
     use crate::blockchain::Blockchain;
     use crate::crypto::AddressType;
-    use crate::script::Script;
+    use crate::script::{Opcode, Script};
     use crate::transaction::{TxInput, TxOutput, SEQUENCE_RBF_ENABLED};
     use crate::wallet::Wallet;
 

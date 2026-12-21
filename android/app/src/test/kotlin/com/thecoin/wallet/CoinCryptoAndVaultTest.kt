@@ -62,6 +62,7 @@ class CoinCryptoAndVaultTest {
     @Test
     fun coinFormattingAndCompactPowTargets() {
         assertEquals("0.10000000 COIN", formatCoins(CoinParams.INITIAL_SUBSIDY))
+        assertEquals("-92233720368.54775808 COIN", formatCoins(Long.MIN_VALUE))
         assertEquals(10_000_000L, parseCoins("0.1"))
         assertEquals(123_456_789L, parseCoins("1.23456789"))
         assertEquals(CoinParams.MAX_SUPPLY, parseCoins("42000"))
@@ -108,7 +109,7 @@ class CoinCryptoAndVaultTest {
             feeRateSatPerVb = 20,
             sweep = false,
             rbf = true,
-            memoUtf8 = "android-v0.7.1",
+            memoUtf8 = "android-v0.8.4",
         )
         assertEquals(parseCoins("0.05"), tx.sentUnits)
         assertTrue(tx.feeUnits >= tx.vsize * 20L)
@@ -166,6 +167,8 @@ class CoinCryptoAndVaultTest {
             vault.encryptWithPassphrase("strongpass123")
             assertTrue(vault.isEncrypted())
             assertTrue(vault.isUnlocked())
+            assertTrue(vault.verifyPassphrase("strongpass123"))
+            assertFalse(vault.verifyPassphrase("wrongpass"))
 
             vault.lock()
             assertFalse(vault.isUnlocked())
@@ -180,6 +183,18 @@ class CoinCryptoAndVaultTest {
             val vault2 = WalletVault(File(dir, "vault2.json"), allowPlaintextForTest = true)
             val restored = vault2.restoreFromMnemonic(phrase)
             assertEquals(mainWallet.address, restored.wallets.first().address)
+
+            // Prevent silent seed mixing when restoring a different mnemonic without replaceExisting = true
+            val otherPhrase = Bip39.mnemonicFromEntropy(ByteArray(16))
+            if (otherPhrase != phrase) {
+                val mixErr = runCatching { vault2.restoreFromMnemonic(otherPhrase) }.exceptionOrNull()
+                assertTrue("Expected IllegalStateException for seed overwrite, got $mixErr", mixErr is IllegalStateException)
+
+                val replaced = vault2.restoreFromMnemonic(otherPhrase, replaceExisting = true)
+                assertEquals(otherPhrase, replaced.hdMnemonic)
+                assertEquals(1, replaced.wallets.size)
+                assertNotEquals(mainWallet.address, replaced.wallets.first().address)
+            }
         } finally {
             dir.deleteRecursively()
         }
@@ -248,13 +263,14 @@ class CoinCryptoAndVaultTest {
                 """.trimIndent()
             }
 
-            // 1. Legacy 100k-round vault unlocks and auto-upgrades on disk to 600,000 rounds
+            // 1. Legacy 100k-round vault (no AAD) unlocks and auto-upgrades on disk to 600,000 rounds with AAD
             val legacyFile = File(dir, "legacy_100k.json")
             legacyFile.writeText(makeEnvelope(100_000))
             val legacyVault = WalletVault(legacyFile, allowPlaintextForTest = true)
             legacyVault.unlock(passphrase)
             val upgradedText = legacyFile.readText()
             assertTrue("Expected upgraded kdfIterations 600000, got $upgradedText", upgradedText.contains("600000"))
+            assertTrue("Expected version field in upgraded envelope, got $upgradedText", upgradedText.contains("\"version\": 1"))
 
             // 2. Below minimum (50,000) is rejected
             val tooLowFile = File(dir, "low_kdf.json")

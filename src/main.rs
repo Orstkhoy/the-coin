@@ -27,7 +27,7 @@ use the_coin::wallet::WalletStore;
     about = "The Coin (COIN) — Full-featured Bitcoin-architecture cryptocurrency built from scratch in Rust"
 )]
 struct Cli {
-    /// Directory where chain.json, mempool.json, and wallets.json are stored.
+    /// Directory where chain.redb and wallets.json are stored.
     #[arg(long, global = true, default_value = ".the-coin")]
     data_dir: PathBuf,
 
@@ -217,6 +217,11 @@ fn run() -> Result<(), String> {
     let env_passphrase = std::env::var("THE_COIN_WALLET_PASSPHRASE")
         .ok()
         .filter(|s| !s.is_empty());
+    if cli.wallet_passphrase.is_some() {
+        eprintln!(
+            "Warning: passing --wallet-passphrase on the command line exposes it to other local users via process listings; prefer setting THE_COIN_WALLET_PASSPHRASE instead."
+        );
+    }
     let wallet_passphrase = cli.wallet_passphrase.or(env_passphrase);
     let pass = wallet_passphrase.as_deref();
 
@@ -452,10 +457,18 @@ fn run() -> Result<(), String> {
             );
             loop {
                 if let Some(ref peer_addr) = peer {
-                    if let Ok(true) = sync_from_peer(peer_addr, &mut chain) {
-                        let _ = storage.save_chain(&chain);
+                    match sync_from_peer(peer_addr, &mut chain) {
+                        Ok(true) => {
+                            if let Err(e) = storage.save_chain(&chain) {
+                                eprintln!("[Miner] Warning: failed to persist synced chain: {e}");
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => eprintln!("[Miner] Warning: sync_from_peer({peer_addr}) failed: {e}"),
                     }
-                    let _ = sync_mempool_from_peer(peer_addr, &mut chain);
+                    if let Err(e) = sync_mempool_from_peer(peer_addr, &mut chain) {
+                        eprintln!("[Miner] Warning: sync_mempool_from_peer({peer_addr}) failed: {e}");
+                    }
                 }
                 let started = Instant::now();
                 let (block, attempts) = chain
@@ -472,7 +485,9 @@ fn run() -> Result<(), String> {
                     khs
                 );
                 if let Some(ref peer_addr) = peer {
-                    let _ = broadcast_block(peer_addr, &block, chain.network);
+                    if let Err(e) = broadcast_block(peer_addr, &block, chain.network) {
+                        eprintln!("[Miner] Warning: broadcast_block({peer_addr}) failed: {e}");
+                    }
                 }
             }
         }
@@ -604,12 +619,12 @@ fn run() -> Result<(), String> {
         }
 
         Commands::Verify => {
-            let chain = storage.load_chain().map_err(|e| e.to_string())?;
-            chain.verify_chain().map_err(|e| e.to_string())?;
+            let chain = storage.load_chain_verified().map_err(|e| e.to_string())?;
             println!(
-                "VALID [{:?}]: All {} block(s), 256-bit PoW targets, MTP timestamps, Merkle roots, BIP141 witness commitments, and Script VM signatures verified.",
+                "VALID [{:?}]: All {} block(s), persisted UTXO_TABLE ({} UTXOs), 256-bit PoW targets, MTP timestamps, Merkle roots, BIP141 witness commitments, and Script VM signatures verified.",
                 chain.network,
-                chain.blocks.len()
+                chain.blocks.len(),
+                chain.utxo_set.len()
             );
         }
 

@@ -14,7 +14,7 @@ use crate::utxo::UtxoSet;
 /// Maximum consensus block signature operations cost (BIP141: 80,000 sigop cost units).
 pub const MAX_BLOCK_SIGOPS_COST: usize = 80_000;
 
-fn legacy_script_sigops(script: &Script) -> usize {
+pub(crate) fn legacy_script_sigops(script: &Script) -> usize {
     script
         .ops
         .iter()
@@ -29,7 +29,7 @@ fn legacy_script_sigops(script: &Script) -> usize {
 /// Count signature operations directly over raw `bitcoin::Script::instructions()`.
 /// Unrecognized opcodes (e.g., Tapscript `OP_SUCCESSx`, `OP_NOP`, etc.) are skipped rather
 /// than failing the parse and undercounting remaining sigops.
-fn count_bitcoin_script_sigops(script: &bitcoin::Script, witness: bool) -> usize {
+pub(crate) fn count_bitcoin_script_sigops(script: &bitcoin::Script, witness: bool) -> usize {
     use bitcoin::opcodes::all::*;
     use bitcoin::script::Instruction;
 
@@ -53,7 +53,7 @@ fn count_bitcoin_script_sigops(script: &bitcoin::Script, witness: bool) -> usize
 }
 
 /// Strip an optional BIP-341 Taproot annex (last witness item starting with `0x50` when `len >= 2`).
-fn strip_taproot_annex(witness: &[Vec<u8>]) -> &[Vec<u8>] {
+pub(crate) fn strip_taproot_annex(witness: &[Vec<u8>]) -> &[Vec<u8>] {
     if witness.len() >= 2 && witness.last().is_some_and(|w| w.first() == Some(&0x50)) {
         &witness[..witness.len() - 1]
     } else {
@@ -68,7 +68,7 @@ fn is_taproot_control_block(items: &[Vec<u8>]) -> bool {
         })
 }
 
-fn witness_only_sigops(witness: &[Vec<u8>]) -> usize {
+pub(crate) fn witness_only_sigops(witness: &[Vec<u8>]) -> usize {
     if witness.is_empty() {
         return 0;
     }

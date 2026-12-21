@@ -1,8 +1,8 @@
 package com.thecoin.wallet.miner
 
 import com.thecoin.wallet.crypto.CoinAddress
-import com.thecoin.wallet.crypto.CoinWire
 import com.thecoin.wallet.crypto.CoinParams
+import com.thecoin.wallet.crypto.CoinWire
 import com.thecoin.wallet.crypto.CryptoUtils
 import com.thecoin.wallet.crypto.formatCoins
 import com.thecoin.wallet.crypto.formatHashrate
@@ -21,6 +21,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -145,8 +148,27 @@ class CoinMinerEngine(
                     val bits = bitsHex.removePrefix("0x").removePrefix("0X").toLong(16)
                     val target32 = CryptoUtils.bitsToTarget(bits)
                     val subsidy = computeSubsidy(nextHeight)
-                    val times = status.recentBlocks.take(11).map { it.timestamp }.sorted()
-                    require(times.size.toLong() == minOf(11L, nextHeight)) { "Incomplete MTP window" }
+
+                    val expectedWindow = minOf(11, nextHeight.toInt())
+                    val timestampsByHeight = status.recentBlocks
+                        .associate { it.height to it.timestamp }
+                        .toMutableMap()
+                    val startHeight = maxOf(0L, status.height - expectedWindow + 1L)
+                    for (h in startHeight..status.height) {
+                        if (sessionStop.get() || activeSessionId.get() != sessionId) break
+                        if (!timestampsByHeight.containsKey(h)) {
+                            val blockObj = explorer.fetchBlock(h.toString())
+                            val ts = blockObj["timestamp"]?.jsonPrimitive?.longOrNull
+                                ?: blockObj["header"]?.jsonObject?.get("timestamp")?.jsonPrimitive?.longOrNull
+                            if (ts != null) {
+                                timestampsByHeight[h] = ts
+                            }
+                        }
+                    }
+                    val times = (startHeight..status.height)
+                        .mapNotNull { timestampsByHeight[it] }
+                        .sorted()
+                    require(times.size == expectedWindow) { "Incomplete MTP window" }
                     val now = System.currentTimeMillis() / 1000L
                     val blockTs = maxOf(now, times[times.size / 2] + 1)
                     require(blockTs <= now + 7200) { "Waiting for a permissible block timestamp" }
@@ -380,7 +402,7 @@ class CoinMinerEngine(
 
         /** Construct a canonical The Coin coinbase transaction whose `txid` matches `src/transaction.rs` bit-for-bit. */
         internal fun buildCoinbase(payoutAddress: String, subsidy: Long, height: Long): CoinbaseBuilt {
-            val tag = "the-coin-android-v0.7.1".toByteArray(Charsets.UTF_8)
+            val tag = "the-coin-android-v0.8.4".toByteArray(Charsets.UTF_8)
             val pushData = ByteBuffer.allocate(8 + tag.size)
                 .order(ByteOrder.LITTLE_ENDIAN)
                 .putLong(height)

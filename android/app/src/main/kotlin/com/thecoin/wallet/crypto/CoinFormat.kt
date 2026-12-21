@@ -23,9 +23,10 @@ object CoinParams {
 
 fun formatCoins(units: Long): String {
     val neg = units < 0
-    val abs = if (neg) -units else units
-    val whole = abs / CoinParams.UNITS_PER_COIN
-    val frac = abs % CoinParams.UNITS_PER_COIN
+    val abs = BigInteger.valueOf(units).abs()
+    val divisor = BigInteger.valueOf(CoinParams.UNITS_PER_COIN)
+    val whole = abs.divide(divisor)
+    val frac = abs.remainder(divisor)
     val prefix = if (neg) "-" else ""
     return "$prefix$whole.${frac.toString().padStart(8, '0')} ${CoinParams.COIN_TICKER}"
 }

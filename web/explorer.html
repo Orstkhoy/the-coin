@@ -1034,6 +1034,14 @@
         <div class="kpi-val mono" style="font-size:0.95rem;margin-top:12px;" id="kpi-work">—</div>
         <div class="kpi-sub" id="kpi-maturity">Coinbase maturity</div>
       </div>
+      <div class="card" id="kpi-emission-card">
+        <div class="kpi-label">24h Emission Ceiling <span class="tag tag-green" id="kpi-emission-badge">1× NORMAL</span></div>
+        <div class="kpi-val tabular" id="kpi-emission">—</div>
+        <div class="kpi-sub">
+          <div class="weight-track" style="margin:6px 0 4px;"><div class="weight-fill" id="emission-bar" style="width:0%"></div></div>
+          <span id="kpi-emission-sub">Ceiling: — / 24h</span>
+        </div>
+      </div>
     </section>
 
     <!-- Accessible Tabbed Explorer -->
@@ -1367,45 +1375,89 @@ docker compose up -d --build</div>
       if (!dialog.open) dialog.showModal();
     }
 
+    function renderBlockModal(b) {
+      const txsHtml = (b.transactions || []).map((tx) => `
+        <div class="tx-row">
+          <div class="tx-row-top">
+            <button type="button" class="chip mono" data-inspect-tx="${esc(tx.txid)}">${esc(shortHash(tx.txid, 26))}</button>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${tx.is_coinbase ? '<span class="tag tag-amber">COINBASE</span>' : ''}
+              ${tx.segwit ? '<span class="tag tag-sky">SEGWIT</span>' : ''}
+              ${tx.rbf ? '<span class="tag tag-violet">RBF</span>' : ''}
+              <span class="tag tag-green">${esc(tx.total_out_formatted)}</span>
+            </div>
+          </div>
+          <div style="font-size:0.8rem;color:var(--text-soft);">
+            ${tx.inputs_count} input(s) → ${tx.outputs_count} output(s) · ${tx.vsize} vB (${tx.weight} WU)
+          </div>
+          ${tx.memos && tx.memos.length ? tx.memos.map((m) => `<div class="mono" style="font-size:0.78rem;color:var(--accent-bright);">OP_RETURN: ${esc(m)}</div>`).join('') : ''}
+        </div>
+      `).join('');
+
+      openModal(`Block #${b.height}`, `
+        <div class="kv-grid">
+          <div class="kv"><div class="k">Block Hash <button type="button" class="chip" data-copy-val="${esc(b.hash)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(b.hash)}</div></div>
+          <div class="kv"><div class="k">Previous Hash</div><div class="v mono">${b.height > 0 ? `<button type="button" class="chip mono" data-inspect-block="${b.height - 1}">${esc(shortHash(b.prev_hash, 22))}</button>` : esc(shortHash(b.prev_hash, 22))}</div></div>
+          <div class="kv"><div class="k">Merkle Root <button type="button" class="chip" data-copy-val="${esc(b.merkle_root)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(b.merkle_root)}</div></div>
+          <div class="kv"><div class="k">Reward &amp; Fees</div><div class="v">${esc(b.reward_formatted)}</div></div>
+          <div class="kv"><div class="k">Compact nBits / Nonce</div><div class="v mono">${esc(b.bits)} · nonce ${esc(b.nonce)}</div></div>
+          <div class="kv"><div class="k">Weight / BIP141 Witness</div><div class="v">${esc(b.weight)} WU · ${b.witness_commitment_valid === true ? '<span class="tag tag-green">VALID</span>' : (b.witness_commitment_valid === false && b.has_segwit ? '<span class="tag tag-red">INVALID</span>' : '<span class="tag tag-amber">N/A</span>')}</div></div>
+        </div>
+        <div class="section-title" style="margin-top:4px;">Transactions (${(b.transactions || []).length})</div>
+        ${txsHtml}
+      `);
+    }
+
     async function inspectBlock(id) {
       try {
         const res = await fetch('/api/block/' + encodeURIComponent(id));
         const b = await res.json();
         if (b.error) return showToast(b.error);
-
-        const txsHtml = (b.transactions || []).map((tx) => `
-          <div class="tx-row">
-            <div class="tx-row-top">
-              <button type="button" class="chip mono" data-inspect-tx="${esc(tx.txid)}">${esc(shortHash(tx.txid, 26))}</button>
-              <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                ${tx.is_coinbase ? '<span class="tag tag-amber">COINBASE</span>' : ''}
-                ${tx.segwit ? '<span class="tag tag-sky">SEGWIT</span>' : ''}
-                ${tx.rbf ? '<span class="tag tag-violet">RBF</span>' : ''}
-                <span class="tag tag-green">${esc(tx.total_out_formatted)}</span>
-              </div>
-            </div>
-            <div style="font-size:0.8rem;color:var(--text-soft);">
-              ${tx.inputs_count} input(s) → ${tx.outputs_count} output(s) · ${tx.vsize} vB (${tx.weight} WU)
-            </div>
-            ${tx.memos && tx.memos.length ? tx.memos.map((m) => `<div class="mono" style="font-size:0.78rem;color:var(--accent-bright);">OP_RETURN: ${esc(m)}</div>`).join('') : ''}
-          </div>
-        `).join('');
-
-        openModal(`Block #${b.height}`, `
-          <div class="kv-grid">
-            <div class="kv"><div class="k">Block Hash <button type="button" class="chip" data-copy-val="${esc(b.hash)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(b.hash)}</div></div>
-            <div class="kv"><div class="k">Previous Hash</div><div class="v mono">${b.height > 0 ? `<button type="button" class="chip mono" data-inspect-block="${b.height - 1}">${esc(shortHash(b.prev_hash, 22))}</button>` : esc(shortHash(b.prev_hash, 22))}</div></div>
-            <div class="kv"><div class="k">Merkle Root <button type="button" class="chip" data-copy-val="${esc(b.merkle_root)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(b.merkle_root)}</div></div>
-            <div class="kv"><div class="k">Reward &amp; Fees</div><div class="v">${esc(b.reward_formatted)}</div></div>
-            <div class="kv"><div class="k">Compact nBits / Nonce</div><div class="v mono">${esc(b.bits)} · nonce ${esc(b.nonce)}</div></div>
-            <div class="kv"><div class="k">Weight / BIP141 Witness</div><div class="v">${esc(b.weight)} WU · ${b.witness_commitment_valid === true ? '<span class="tag tag-green">VALID</span>' : (b.witness_commitment_valid === false && b.has_segwit ? '<span class="tag tag-red">INVALID</span>' : '<span class="tag tag-amber">N/A</span>')}</div></div>
-          </div>
-          <div class="section-title" style="margin-top:4px;">Transactions (${b.transactions.length})</div>
-          ${txsHtml}
-        `);
+        renderBlockModal(b);
       } catch {
         showToast('Failed to load block');
       }
+    }
+
+    function renderTxModal(tx) {
+      const outputsHtml = (tx.outputs || []).map((o) => `
+        <div class="kv" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span><span class="mono" style="color:var(--muted);">#${o.vout}</span> · <span class="tag tag-sky">${esc(o.script_type)}</span>${o.address ? ` <button type="button" class="chip mono" data-copy-val="${esc(o.address)}" title="Copy address">${esc(shortHash(o.address, 22))}</button>` : ''}</span>
+          <strong class="mono">${esc(o.value_formatted)}</strong>
+        </div>
+      `).join('');
+
+      const proofHtml = tx.spv_proof ? `
+        <div class="proof-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <strong>Cryptographic SPV Merkle Inclusion Proof</strong>
+            <span class="tag tag-green">${tx.spv_proof.valid ? '✓ VERIFIED' : 'INVALID'}</span>
+          </div>
+          <div class="mono" style="font-size:0.78rem;color:var(--text-soft);word-break:break-all;">
+            Merkle Root: ${esc(tx.spv_proof.merkle_root)}
+          </div>
+          ${tx.spv_proof.steps.length ? tx.spv_proof.steps.map((s, i) => `
+            <div class="mono" style="font-size:0.76rem;margin-top:4px;color:var(--text-soft);">
+              [${i}] <span class="tag tag-amber">${esc(s.side)}</span> ${esc(s.hash)}
+            </div>
+          `).join('') : '<div style="font-size:0.78rem;color:var(--text-soft);margin-top:4px;">Single-transaction block (txid equals Merkle root).</div>'}
+        </div>
+      ` : '';
+
+      openModal(`Transaction ${shortHash(tx.txid, 16)}`, `
+        <div class="kv-grid">
+          <div class="kv"><div class="k">Status</div><div class="v"><span class="tag ${tx.confirmations > 0 ? 'tag-green' : 'tag-amber'}">${esc(tx.status)} (${tx.confirmations} conf)</span></div></div>
+          <div class="kv"><div class="k">Block</div><div class="v">${tx.block_height !== undefined ? `<button type="button" class="chip" data-inspect-block="${tx.block_height}">Block #${tx.block_height}</button>` : 'Pending in Mempool'}</div></div>
+          <div class="kv"><div class="k">TXID (Non-Witness) <button type="button" class="chip" data-copy-val="${esc(tx.txid)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(tx.txid)}</div></div>
+          <div class="kv"><div class="k">WTXID (BIP141 Witness) <button type="button" class="chip" data-copy-val="${esc(tx.wtxid)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(tx.wtxid)}</div></div>
+          <div class="kv"><div class="k">Size / Weight</div><div class="v" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><span>${tx.vsize} vB · ${tx.weight} WU</span>${tx.segwit ? '<span class="tag tag-sky">SegWit</span>' : ''}${tx.rbf ? '<span class="tag tag-violet">RBF</span>' : ''}</div></div>
+          <div class="kv"><div class="k">Total Output Value</div><div class="v"><strong>${esc(tx.total_out_formatted)}</strong>${tx.fee_formatted ? ` <span class="mono" style="font-size:0.78rem;color:var(--muted);">· Fee ${esc(tx.fee_formatted)}${tx.fee_rate ? ' (' + esc(tx.fee_rate) + ' sat/vB)' : ''}</span>` : ''}</div></div>
+        </div>
+        ${tx.memos && tx.memos.length ? `<div class="kv"><div class="k">OP_RETURN Memo</div><div class="v mono" style="color:var(--accent-bright);">${tx.memos.map(esc).join('<br/>')}</div></div>` : ''}
+        <div class="section-title">Outputs (${(tx.outputs || []).length})</div>
+        <div style="display:flex;flex-direction:column;gap:8px;">${outputsHtml}</div>
+        ${proofHtml}
+      `);
     }
 
     async function inspectTx(txid) {
@@ -1413,45 +1465,7 @@ docker compose up -d --build</div>
         const res = await fetch('/api/tx/' + encodeURIComponent(txid));
         const tx = await res.json();
         if (tx.error) return showToast(tx.error);
-
-        const outputsHtml = (tx.outputs || []).map((o) => `
-          <div class="kv" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-            <span><span class="mono" style="color:var(--muted);">#${o.vout}</span> · <span class="tag tag-sky">${esc(o.script_type)}</span>${o.address ? ` <button type="button" class="chip mono" data-copy-val="${esc(o.address)}" title="Copy address">${esc(shortHash(o.address, 22))}</button>` : ''}</span>
-            <strong class="mono">${esc(o.value_formatted)}</strong>
-          </div>
-        `).join('');
-
-        const proofHtml = tx.spv_proof ? `
-          <div class="proof-box">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-              <strong>Cryptographic SPV Merkle Inclusion Proof</strong>
-              <span class="tag tag-green">${tx.spv_proof.valid ? '✓ VERIFIED' : 'INVALID'}</span>
-            </div>
-            <div class="mono" style="font-size:0.78rem;color:var(--text-soft);word-break:break-all;">
-              Merkle Root: ${esc(tx.spv_proof.merkle_root)}
-            </div>
-            ${tx.spv_proof.steps.length ? tx.spv_proof.steps.map((s, i) => `
-              <div class="mono" style="font-size:0.76rem;margin-top:4px;color:var(--text-soft);">
-                [${i}] <span class="tag tag-amber">${esc(s.side)}</span> ${esc(s.hash)}
-              </div>
-            `).join('') : '<div style="font-size:0.78rem;color:var(--text-soft);margin-top:4px;">Single-transaction block (txid equals Merkle root).</div>'}
-          </div>
-        ` : '';
-
-        openModal(`Transaction ${shortHash(tx.txid, 16)}`, `
-          <div class="kv-grid">
-            <div class="kv"><div class="k">Status</div><div class="v"><span class="tag ${tx.confirmations > 0 ? 'tag-green' : 'tag-amber'}">${esc(tx.status)} (${tx.confirmations} conf)</span></div></div>
-            <div class="kv"><div class="k">Block</div><div class="v">${tx.block_height !== undefined ? `<button type="button" class="chip" data-inspect-block="${tx.block_height}">Block #${tx.block_height}</button>` : 'Pending in Mempool'}</div></div>
-            <div class="kv"><div class="k">TXID (Non-Witness) <button type="button" class="chip" data-copy-val="${esc(tx.txid)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(tx.txid)}</div></div>
-            <div class="kv"><div class="k">WTXID (BIP141 Witness) <button type="button" class="chip" data-copy-val="${esc(tx.wtxid)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(tx.wtxid)}</div></div>
-            <div class="kv"><div class="k">Size / Weight</div><div class="v" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><span>${tx.vsize} vB · ${tx.weight} WU</span>${tx.segwit ? '<span class="tag tag-sky">SegWit</span>' : ''}${tx.rbf ? '<span class="tag tag-violet">RBF</span>' : ''}</div></div>
-            <div class="kv"><div class="k">Total Output Value</div><div class="v"><strong>${esc(tx.total_out_formatted)}</strong>${tx.fee_formatted ? ` <span class="mono" style="font-size:0.78rem;color:var(--muted);">· Fee ${esc(tx.fee_formatted)}${tx.fee_rate ? ' (' + esc(tx.fee_rate) + ' u/vB)' : ''}</span>` : ''}</div></div>
-          </div>
-          ${tx.memos && tx.memos.length ? `<div class="kv"><div class="k">OP_RETURN Memo</div><div class="v mono" style="color:var(--accent-bright);">${tx.memos.map(esc).join('<br/>')}</div></div>` : ''}
-          <div class="section-title">Outputs (${tx.outputs.length})</div>
-          <div style="display:flex;flex-direction:column;gap:8px;">${outputsHtml}</div>
-          ${proofHtml}
-        `);
+        renderTxModal(tx);
       } catch {
         showToast('Failed to load transaction');
       }
@@ -1490,8 +1504,14 @@ docker compose up -d --build</div>
         const res = await fetch('/api/search/' + encodeURIComponent(q));
         const d = await res.json();
         if (d.error) return showToast(d.error);
-        if (d.kind === 'block') return inspectBlock(d.data.height);
-        if (d.kind === 'tx') return inspectTx(d.data.txid);
+        if (d.kind === 'block') {
+          if (d.data && Array.isArray(d.data.transactions)) return renderBlockModal(d.data);
+          return inspectBlock(d.data.height);
+        }
+        if (d.kind === 'tx') {
+          if (d.data && Array.isArray(d.data.outputs)) return renderTxModal(d.data);
+          return inspectTx(d.data.txid);
+        }
         if (d.kind === 'address') return renderAddressModal(d.data);
       } catch {
         showToast('Search failed');
@@ -1642,15 +1662,31 @@ docker compose up -d --build</div>
     }
 
     async function generateWalletInBrowser() {
-      // Sample valid private scalar 1 <= k < SECP_N via browser CSPRNG
-      let k = 0n;
-      while (k === 0n || k >= SECP_N) {
-        const rnd = new Uint8Array(32);
-        crypto.getRandomValues(rnd);
-        k = BigInt('0x' + bytesToHex(rnd));
+      const tapTweakTag = await sha256Bytes(new TextEncoder().encode('TapTweak'));
+      let k = 0n, px = 0n, py = 0n, q = null;
+      // Sample valid private scalar 1 <= k < SECP_N via browser CSPRNG, ensuring valid BIP-341 tweak
+      while (true) {
+        k = 0n;
+        while (k === 0n || k >= SECP_N) {
+          const rnd = new Uint8Array(32);
+          crypto.getRandomValues(rnd);
+          k = BigInt('0x' + bytesToHex(rnd));
+        }
+        [px, py] = scalarMulG(k);
+        const xBytes = bigIntToBytes32(px);
+        const pEven = (py & 1n) === 0n ? [px, py] : [px, SECP_P - py];
+        // BIP-341 key-path tweak: t = SHA256(SHA256("TapTweak") || SHA256("TapTweak") || xBytes)
+        const tweakInput = new Uint8Array(96);
+        tweakInput.set(tapTweakTag, 0);
+        tweakInput.set(tapTweakTag, 32);
+        tweakInput.set(xBytes, 64);
+        const t = BigInt('0x' + bytesToHex(await sha256Bytes(tweakInput)));
+        if (t >= SECP_N) continue;
+        q = pointAdd(pEven, scalarMulG(t));
+        if (q) break;
       }
+
       const privBytes = bigIntToBytes32(k);
-      const [px, py] = scalarMulG(k);
       const xBytes = bigIntToBytes32(px);
       const compressed = new Uint8Array(33);
       compressed[0] = (py & 1n) === 0n ? 0x02 : 0x03;
@@ -1658,7 +1694,7 @@ docker compose up -d --build</div>
 
       const pkh = ripemd160(await sha256Bytes(compressed));
       const segwitAddr = encodeSegwitAddress(currentNetMeta.bech32_hrp, 0, pkh);
-      const taprootAddr = encodeSegwitAddress(currentNetMeta.bech32_hrp, 1, xBytes);
+      const taprootAddr = encodeSegwitAddress(currentNetMeta.bech32_hrp, 1, bigIntToBytes32(q[0]));
       const legacyAddr = await encodeBase58Check(currentNetMeta.p2pkh_version, pkh);
 
       return {
@@ -1739,13 +1775,29 @@ docker compose up -d --build</div>
         document.getElementById('kpi-target-sub').textContent = `Target: ${d.target_block_time_secs}s / block`;
         document.getElementById('kpi-supply').textContent = d.circulating_formatted;
         document.getElementById('supply-bar').style.width = Math.min(100, Math.max(1.5, d.circulating_pct)).toFixed(4) + '%';
-        document.getElementById('kpi-supply-pct').textContent = `${Number(d.circulating_pct).toFixed(5)}% of ${d.max_supply_formatted || '42,000.00000000 COIN'}`;
+        document.getElementById('kpi-supply-pct').textContent = `${Number(d.circulating_pct).toFixed(5)}% of ${d.max_supply_formatted || '42000.00000000 COIN'}`;
         document.getElementById('kpi-subsidy').textContent = d.subsidy_formatted;
         document.getElementById('kpi-halving').textContent = `${Number(d.blocks_until_halving).toLocaleString()} blocks to next halving`;
         document.getElementById('kpi-utxos').textContent = `${d.utxos} UTXOs`;
         document.getElementById('kpi-mempool').textContent = `${d.mempool_count} pending (${d.mempool_vbytes} vB)`;
         document.getElementById('kpi-work').textContent = '0x' + (d.chainwork.replace(/^0+/, '') || '0');
         document.getElementById('kpi-maturity').textContent = `Coinbase maturity: ${d.coinbase_maturity} block(s)`;
+        if (d.emission) {
+          const em = d.emission;
+          const isThrottled = Boolean(em.throttled);
+          const factor = em.throttle_factor != null ? em.throttle_factor : (isThrottled ? 10 : 1);
+          const badge = document.getElementById('kpi-emission-badge');
+          badge.textContent = isThrottled ? `${factor}× THROTTLE` : `${factor}× NORMAL`;
+          badge.className = 'tag ' + (isThrottled ? 'tag-red' : 'tag-green');
+          document.getElementById('kpi-emission').textContent = em.mined_24h_formatted || '—';
+          document.getElementById('kpi-emission-sub').textContent = `Ceiling: ${em.ceiling_24h_formatted || '—'} / 24h`;
+          const minedNum = parseFloat(String(em.mined_24h_formatted || '0').replace(/,/g, '')) || 0;
+          const ceilNum = parseFloat(String(em.ceiling_24h_formatted || '0').replace(/,/g, '')) || 0;
+          const pct = ceilNum > 0 ? Math.min(100, Math.max(0, (minedNum / ceilNum) * 100)) : 0;
+          const bar = document.getElementById('emission-bar');
+          bar.style.width = pct.toFixed(1) + '%';
+          bar.style.background = isThrottled ? 'var(--red, #ef4444)' : '';
+        }
         document.getElementById('mempool-tab-count').textContent = d.mempool_count;
 
         // Quick inspect chips

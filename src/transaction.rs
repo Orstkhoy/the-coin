@@ -302,30 +302,88 @@ impl Transaction {
         }
     }
 
+    /// Sign a specific input using `wallet` with canonical Bitcoin consensus sighashes
+    /// (BIP-341 Taproot key-path with `Prevouts::All`, BIP-143 SegWit v0 P2WPKH, or Legacy P2PKH).
+    pub fn sign_input_with_prevouts(
+        &mut self,
+        input_idx: usize,
+        prevouts: &[TxOutput],
+        wallet: &Wallet,
+    ) -> Result<(), TxError> {
+        use bitcoin::{
+            hashes::Hash as BtcHash,
+            sighash::{EcdsaSighashType, Prevouts, SighashCache, TapSighashType},
+            Amount, TxOut,
+        };
+
+        let fail = || TxError::Script(ScriptError::EvalFalse);
+        if input_idx >= self.inputs.len() || prevouts.len() != self.inputs.len() {
+            return Err(fail());
+        }
+        let prev_output = &prevouts[input_idx];
+        let btc_tx = self.to_bitcoin_tx();
+        let mut cache = SighashCache::new(&btc_tx);
+
+        if prev_output.script_pubkey.is_p2tr().is_some() {
+            let btc_prevouts: Vec<TxOut> = prevouts
+                .iter()
+                .map(|o| TxOut {
+                    value: Amount::from_sat(o.value),
+                    script_pubkey: o.script_pubkey.to_bitcoin_script(),
+                })
+                .collect();
+            let sighash = cache
+                .taproot_key_spend_signature_hash(
+                    input_idx,
+                    &Prevouts::All(&btc_prevouts),
+                    TapSighashType::Default,
+                )
+                .map_err(|_| fail())?;
+            let digest: Hash256 = sighash.to_byte_array();
+            let sig = wallet.sign_schnorr(&digest)?;
+            self.inputs[input_idx].script_sig = Script::default();
+            self.inputs[input_idx].witness = vec![sig];
+        } else if prev_output.script_pubkey.is_p2wpkh().is_some() {
+            let spk = prev_output.script_pubkey.to_bitcoin_script();
+            let sighash = cache
+                .p2wpkh_signature_hash(
+                    input_idx,
+                    &spk,
+                    Amount::from_sat(prev_output.value),
+                    EcdsaSighashType::All,
+                )
+                .map_err(|_| fail())?;
+            let digest: Hash256 = sighash.to_byte_array();
+            let mut sig = wallet.sign_ecdsa_prehash(&digest)?;
+            sig.push(EcdsaSighashType::All as u8);
+            let pubkey = wallet.public_key_bytes()?;
+            self.inputs[input_idx].script_sig = Script::default();
+            self.inputs[input_idx].witness = vec![sig, pubkey];
+        } else {
+            let spk = prev_output.script_pubkey.to_bitcoin_script();
+            let sighash = cache
+                .legacy_signature_hash(input_idx, &spk, EcdsaSighashType::All.to_u32())
+                .map_err(|_| fail())?;
+            let digest: Hash256 = sighash.to_byte_array();
+            let mut sig = wallet.sign_ecdsa_prehash(&digest)?;
+            sig.push(EcdsaSighashType::All as u8);
+            let pubkey = wallet.public_key_bytes()?;
+            self.inputs[input_idx].script_sig = Script::p2pkh_sig(sig, pubkey);
+            self.inputs[input_idx].witness = Vec::new();
+        }
+        Ok(())
+    }
+
     /// Sign a specific input using `wallet`, automatically choosing Legacy P2PKH, SegWit P2WPKH, or Taproot P2TR.
+    /// For multi-input Taproot transactions, prefer `sign_input_with_prevouts` so `Prevouts::All` commits to every input's spent output.
     pub fn sign_input(
         &mut self,
         input_idx: usize,
         prev_output: &TxOutput,
         wallet: &Wallet,
     ) -> Result<(), TxError> {
-        let digest = self.sighash(input_idx, prev_output);
-        if prev_output.script_pubkey.is_p2tr().is_some() {
-            let sig = wallet.sign_schnorr(&digest)?;
-            self.inputs[input_idx].script_sig = Script::default();
-            self.inputs[input_idx].witness = vec![sig];
-        } else if prev_output.script_pubkey.is_p2wpkh().is_some() {
-            let sig = wallet.sign_ecdsa(&digest)?;
-            let pubkey = wallet.public_key_bytes()?;
-            self.inputs[input_idx].script_sig = Script::default();
-            self.inputs[input_idx].witness = vec![sig, pubkey];
-        } else {
-            let sig = wallet.sign_ecdsa(&digest)?;
-            let pubkey = wallet.public_key_bytes()?;
-            self.inputs[input_idx].script_sig = Script::p2pkh_sig(sig, pubkey);
-            self.inputs[input_idx].witness = Vec::new();
-        }
-        Ok(())
+        let prevouts = vec![prev_output.clone(); self.inputs.len()];
+        self.sign_input_with_prevouts(input_idx, &prevouts, wallet)
     }
 
     /// Verify a single input via the Bitcoin Script VM (covering Legacy, P2SH, SegWit, Taproot, Multisig, HTLC, CLTV, CSV).
@@ -337,11 +395,10 @@ impl Transaction {
         self.verify_input_with_prevouts(input_idx, &prevouts)
     }
 
-    /// Verify a single input with the full slice of spent prevouts (`Prevouts::All` for BIP-341 Taproot).
-    ///
-    /// Bitcoin Core verifies the wire transaction with all spent outputs. COIN v2 wallets
-    /// can additionally use their historical digest for the three single-key templates.
-    pub fn verify_input_with_prevouts(
+    /// Verify a single input strictly via Bitcoin Core's `bitcoinconsensus::verify` with the full
+    /// slice of spent prevouts (`Prevouts::All` for BIP-341 Taproot) and **no** private-digest fallback.
+    /// Used by post-activation consensus validation (`utxo.rs` when `upgraded == true`).
+    pub fn verify_upgraded_input_with_prevouts(
         &self,
         input_idx: usize,
         prevouts: &[TxOutput],
@@ -358,8 +415,32 @@ impl Transaction {
                 script_pubkey_len: u32::try_from(script.len()).map_err(|_| fail())?,
                 value: i64::try_from(out.value).map_err(|_| fail())? })
         }).collect::<Result<_, TxError>>()?;
-        if bitcoinconsensus::verify(scripts[input_idx].as_bytes(), prevouts[input_idx].value,
-            &tx, Some(&coins), input_idx).is_ok() { return Ok(()); }
+        bitcoinconsensus::verify(
+            scripts[input_idx].as_bytes(),
+            prevouts[input_idx].value,
+            &tx,
+            Some(&coins),
+            input_idx,
+        )
+        .map_err(|_| fail())
+    }
+
+    /// Verify a single input with the full slice of spent prevouts (`Prevouts::All` for BIP-341 Taproot).
+    ///
+    /// Bitcoin Core verifies the wire transaction with all spent outputs. COIN v2 wallets
+    /// can additionally use their historical digest for the three single-key templates.
+    pub fn verify_input_with_prevouts(
+        &self,
+        input_idx: usize,
+        prevouts: &[TxOutput],
+    ) -> Result<(), TxError> {
+        if self.verify_upgraded_input_with_prevouts(input_idx, prevouts).is_ok() {
+            return Ok(());
+        }
+        let fail = || TxError::Script(ScriptError::EvalFalse);
+        if input_idx >= self.inputs.len() || prevouts.len() != self.inputs.len() || self.lock_time > u32::MAX as u64 {
+            return Err(fail());
+        }
 
         // Compatibility with the three private-digest templates actually emitted by sign_input.
         let spk = &prevouts[input_idx].script_pubkey;
@@ -588,12 +669,22 @@ impl Transaction {
                     return Err(TxError::Script(ScriptError::EvalFalse));
                 }
                 let leaf_hash = TapLeafHash::from_script(tap_script, cb.leaf_version);
+                let tapscript_sighash_ty = witness_items
+                    .first()
+                    .and_then(|sig| {
+                        if sig.len() == 65 {
+                            TapSighashType::from_consensus_u8(sig[64]).ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(TapSighashType::Default);
                 let sighash = cache
                     .taproot_script_spend_signature_hash(
                         input_idx,
                         &Prevouts::All(&btc_prevouts),
                         leaf_hash,
-                        TapSighashType::Default,
+                        tapscript_sighash_ty,
                     )
                     .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
                 let parsed = Script::parse_historical_bitcoin_script(tap_script)?;
@@ -659,8 +750,15 @@ impl Transaction {
             }
             let ws_btc = bitcoin::Script::from_bytes(ws_bytes);
             let parsed_ws = Script::parse_historical_bitcoin_script(ws_btc)?;
+            let p2wsh_sighash_ty = txin
+                .witness
+                .iter()
+                .take(txin.witness.len() - 1)
+                .filter_map(|item| item.last().copied())
+                .find_map(|b| EcdsaSighashType::from_standard(b as u32).ok())
+                .unwrap_or(EcdsaSighashType::All);
             let sighash = cache
-                .p2wsh_signature_hash(input_idx, ws_btc, value, EcdsaSighashType::All)
+                .p2wsh_signature_hash(input_idx, ws_btc, value, p2wsh_sighash_ty)
                 .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
             let mut stack: Vec<Vec<u8>> = txin
                 .witness
@@ -740,8 +838,15 @@ impl Transaction {
                 }
                 let ws_btc = bitcoin::Script::from_bytes(ws_bytes);
                 let parsed_ws = Script::parse_historical_bitcoin_script(ws_btc)?;
+                let wrapped_p2wsh_sighash_ty = txin
+                    .witness
+                    .iter()
+                    .take(txin.witness.len() - 1)
+                    .filter_map(|item| item.last().copied())
+                    .find_map(|b| EcdsaSighashType::from_standard(b as u32).ok())
+                    .unwrap_or(EcdsaSighashType::All);
                 let sighash = cache
-                    .p2wsh_signature_hash(input_idx, ws_btc, value, EcdsaSighashType::All)
+                    .p2wsh_signature_hash(input_idx, ws_btc, value, wrapped_p2wsh_sighash_ty)
                     .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
                 let mut stack: Vec<Vec<u8>> = txin
                     .witness
@@ -760,8 +865,13 @@ impl Transaction {
             }
 
             let parsed_redeem = Script::parse_historical_bitcoin_script(&redeem_btc)?;
+            let p2sh_sighash_ty = items
+                .iter()
+                .filter_map(|item| item.last().copied())
+                .find_map(|b| EcdsaSighashType::from_standard(b as u32).ok())
+                .unwrap_or(EcdsaSighashType::All);
             let sighash = cache
-                .legacy_signature_hash(input_idx, &redeem_btc, EcdsaSighashType::All.to_u32())
+                .legacy_signature_hash(input_idx, &redeem_btc, p2sh_sighash_ty.to_u32())
                 .map_err(|_| TxError::Script(ScriptError::EvalFalse))?;
             let ctx = ScriptContext {
                 sighash: sighash.to_byte_array(),

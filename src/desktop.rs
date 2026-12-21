@@ -2,14 +2,17 @@
 //! and `the-coin-miner` (The Coin Miner & Wallet):
 //! - Standalone Chromium/Edge/Chrome/Brave `--app=` native window launcher (Windows/macOS/Linux)
 //! - Constant-time per-session Bearer / query token verification
-//! - Bounded local HTTP/1.1 request parser with `100-continue` support
+//! - One-time `BootstrapTicket` nonce exchange so session tokens are never leaked in URLs
+//! - Bounded local HTTP/1.1 request parser with `100-continue` support and `Transfer-Encoding` rejection
 //! - Cross-platform file-manager opener & millisecond monotonic-like clock
 
+use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_DESKTOP_BODY_BYTES: usize = 1_048_576;
@@ -23,6 +26,44 @@ pub struct HttpRequest {
     pub query: Option<String>,
     pub headers: Vec<(String, String)>,
     pub body: String,
+}
+
+/// One-time 128-bit bootstrap ticket exchanged via `POST /api/auth/bootstrap` for the
+/// long-lived 256-bit session `auth_token`. Prevents the real session token from appearing
+/// in browser history, process argv (`--app=...`), or terminal scrollback.
+pub struct BootstrapTicket {
+    ticket: Mutex<Option<String>>,
+}
+
+impl BootstrapTicket {
+    /// Generate a fresh random 128-bit hex bootstrap nonce.
+    pub fn generate() -> (Self, String) {
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let hex_nonce = hex::encode(nonce);
+        (
+            Self {
+                ticket: Mutex::new(Some(hex_nonce.clone())),
+            },
+            hex_nonce,
+        )
+    }
+
+    /// Atomically consume the bootstrap ticket if `candidate` matches in constant time.
+    /// Returns `true` at most once for the lifetime of the server.
+    pub fn consume(&self, candidate: &str) -> bool {
+        if candidate.is_empty() {
+            return false;
+        }
+        let mut guard = self.ticket.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref expected) = *guard {
+            if constant_time_eq(candidate.as_bytes(), expected.as_bytes()) {
+                *guard = None;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Current Unix epoch time in milliseconds.
@@ -120,6 +161,14 @@ pub fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             let vt = v.trim().to_string();
+            if kl == "transfer-encoding" {
+                send_error_response(
+                    stream,
+                    "400 Bad Request",
+                    r#"{"error":"Transfer-Encoding is not supported"}"#,
+                );
+                return None;
+            }
             if kl == "content-length" {
                 if content_length.is_some() {
                     send_error_response(
@@ -275,6 +324,36 @@ mod tests {
         assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
         assert!(!constant_time_eq(b"short", b"much-longer-token"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn bootstrap_ticket_is_single_use() {
+        let (ticket, nonce) = BootstrapTicket::generate();
+        assert_eq!(nonce.len(), 32);
+        assert!(!ticket.consume("wrong-nonce"));
+        assert!(ticket.consume(&nonce));
+        assert!(!ticket.consume(&nonce));
+    }
+
+    #[test]
+    fn transfer_encoding_returns_400() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_http_request(&mut stream).is_none());
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(
+                b"POST /api/test HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            )
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"));
+        server.join().unwrap();
     }
 
     #[test]

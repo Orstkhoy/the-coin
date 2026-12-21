@@ -184,7 +184,7 @@ pub struct NetworkParams {
     pub default_seeds: &'static [&'static str],
 }
 
-/// Format base units (satoshis) as a decimal COIN string (e.g., 50.00000000 COIN).
+/// Format base units (satoshis) as a decimal COIN string (e.g., 0.10000000 COIN).
 pub fn format_coins(units: u64) -> String {
     let whole = units / UNITS_PER_COIN;
     let frac = units % UNITS_PER_COIN;

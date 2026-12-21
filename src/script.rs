@@ -972,7 +972,9 @@ fn execute_ops_with_mode(
     if stack.len() > MAX_STACK_SIZE {
         return Err(ScriptError::StackOverflow);
     }
+    const MAX_CONDITIONAL_DEPTH: usize = 100;
     let mut cond_stack: Vec<bool> = Vec::new();
+    let mut false_depth: usize = 0;
     let mut altstack: Vec<Vec<u8>> = Vec::new();
     let mut op_count: usize = 0;
     let bitcoin_prehash = mode == ScriptExecMode::Bitcoin;
@@ -989,36 +991,58 @@ fn execute_ops_with_mode(
                 return Err(ScriptError::OpCountExceeded);
             }
         }
-        let executing = cond_stack.iter().all(|&b| b);
+        let executing = false_depth == 0;
 
         match op {
             Opcode::OpIf => {
-                if executing {
-                    let top = stack.pop().ok_or(ScriptError::StackUnderflow("OP_IF"))?;
-                    cond_stack.push(is_truthy(&top));
-                } else {
-                    cond_stack.push(false);
+                if cond_stack.len() >= MAX_CONDITIONAL_DEPTH {
+                    return Err(ScriptError::OpCountExceeded);
                 }
+                let branch = if executing {
+                    let top = stack.pop().ok_or(ScriptError::StackUnderflow("OP_IF"))?;
+                    is_truthy(&top)
+                } else {
+                    false
+                };
+                if !branch {
+                    false_depth += 1;
+                }
+                cond_stack.push(branch);
                 continue;
             }
             Opcode::OpNotIf => {
-                if executing {
-                    let top = stack.pop().ok_or(ScriptError::StackUnderflow("OP_NOTIF"))?;
-                    cond_stack.push(!is_truthy(&top));
-                } else {
-                    cond_stack.push(false);
+                if cond_stack.len() >= MAX_CONDITIONAL_DEPTH {
+                    return Err(ScriptError::OpCountExceeded);
                 }
+                let branch = if executing {
+                    let top = stack.pop().ok_or(ScriptError::StackUnderflow("OP_NOTIF"))?;
+                    !is_truthy(&top)
+                } else {
+                    false
+                };
+                if !branch {
+                    false_depth += 1;
+                }
+                cond_stack.push(branch);
                 continue;
             }
             Opcode::OpElse => {
                 let last = cond_stack
                     .last_mut()
                     .ok_or(ScriptError::UnbalancedConditional)?;
+                if *last {
+                    false_depth += 1;
+                } else {
+                    false_depth = false_depth.saturating_sub(1);
+                }
                 *last = !*last;
                 continue;
             }
             Opcode::OpEndIf => {
-                cond_stack.pop().ok_or(ScriptError::UnbalancedConditional)?;
+                let popped = cond_stack.pop().ok_or(ScriptError::UnbalancedConditional)?;
+                if !popped {
+                    false_depth = false_depth.saturating_sub(1);
+                }
                 continue;
             }
             _ => {}

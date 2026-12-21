@@ -223,7 +223,7 @@ impl UtxoSet {
         }
 
         for idx in 0..tx.inputs.len() {
-            if upgraded { tx.verify_input_with_prevouts(idx, &prevouts)?; }
+            if upgraded { tx.verify_upgraded_input_with_prevouts(idx, &prevouts)?; }
             else { tx.verify_historical_input(idx, &prevouts)?; }
         }
 
@@ -332,8 +332,9 @@ impl UtxoSet {
             outputs,
             lock_time,
         };
-        for (idx, (_, prev_out)) in selected.iter().enumerate() {
-            tx.sign_input(idx, prev_out, sender)?;
+        let selected_prevouts: Vec<TxOutput> = selected.iter().map(|(_, o)| o.clone()).collect();
+        for idx in 0..selected_prevouts.len() {
+            tx.sign_input_with_prevouts(idx, &selected_prevouts, sender)?;
         }
         Ok(tx)
     }
@@ -460,8 +461,9 @@ impl UtxoSet {
                 outputs,
                 lock_time,
             };
-            for (idx, (_, entry)) in utxos.iter().enumerate() {
-                tx.sign_input(idx, &entry.output, sender)?;
+            let sweep_prevouts: Vec<TxOutput> = utxos.iter().map(|(_, e)| e.output.clone()).collect();
+            for idx in 0..sweep_prevouts.len() {
+                tx.sign_input_with_prevouts(idx, &sweep_prevouts, sender)?;
             }
             Ok(tx)
         })

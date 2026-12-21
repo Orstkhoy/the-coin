@@ -17,6 +17,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.KeyStore
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -50,6 +51,7 @@ data class VaultData(
 
 @Serializable
 private data class EncryptedEnvelope(
+    val version: Int = 1,
     val encrypted: Boolean,
     val keystoreEncrypted: Boolean = false,
     val kdfIterations: Int? = null,
@@ -57,6 +59,11 @@ private data class EncryptedEnvelope(
     val ivHex: String? = null,
     val ciphertextHex: String? = null,
     val plain: VaultData? = null,
+)
+
+private data class DecryptResult(
+    val data: VaultData,
+    val usedAad: Boolean,
 )
 
 /**
@@ -72,6 +79,7 @@ class WalletVault(
     companion object {
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEYSTORE_ALIAS = "the_coin_wallet_vault_aes256_gcm"
+        private const val CURRENT_ENVELOPE_VERSION = 1
         private const val MIN_PBKDF2_ITERATIONS = 100_000
         private const val MAX_PBKDF2_ITERATIONS = 5_000_000
         private const val CURRENT_PBKDF2_ITERATIONS = 600_000
@@ -108,7 +116,7 @@ class WalletVault(
         val data = when {
             env.encrypted -> {
                 val pass = cachedPassphrase ?: error("Vault is locked — enter your passphrase to unlock")
-                decrypt(env, pass)
+                decrypt(env, pass).data
             }
             env.keystoreEncrypted -> decryptWithKeystore(env)
             else -> env.plain ?: VaultData()
@@ -119,23 +127,34 @@ class WalletVault(
 
     @Synchronized
     fun save(data: VaultData) {
+        val pass = cachedPassphrase
+        if (pass != null) {
+            saveWithPassphrase(data, pass)
+            return
+        }
+        val ksKey = getOrCreateKeystoreKey()
+        val env = if (ksKey != null) {
+            encryptWithKeystore(data, ksKey)
+        } else if (allowPlaintextForTest) {
+            EncryptedEnvelope(encrypted = false, plain = data)
+        } else {
+            throw IllegalStateException(
+                "Android Keystore is unavailable; refusing to save wallet vault in plaintext.",
+            )
+        }
+        writeEnvelope(env)
+        cachedData = data
+    }
+
+    private fun saveWithPassphrase(data: VaultData, passphrase: String) {
+        val env = encrypt(data, passphrase)
+        writeEnvelope(env)
+        cachedData = data
+    }
+
+    private fun writeEnvelope(env: EncryptedEnvelope) {
         val parent = vaultFile.parentFile ?: File(".")
         parent.mkdirs()
-        val pass = cachedPassphrase
-        val env = if (pass != null) {
-            encrypt(data, pass)
-        } else {
-            val ksKey = getOrCreateKeystoreKey()
-            if (ksKey != null) {
-                encryptWithKeystore(data, ksKey)
-            } else if (allowPlaintextForTest) {
-                EncryptedEnvelope(encrypted = false, plain = data)
-            } else {
-                throw IllegalStateException(
-                    "Android Keystore is unavailable; refusing to save wallet vault in plaintext.",
-                )
-            }
-        }
         val tmp = File.createTempFile("wallet_vault_", ".tmp", parent)
         try {
             FileOutputStream(tmp).use { fos ->
@@ -161,15 +180,25 @@ class WalletVault(
             tmp.delete()
             throw e
         }
-        cachedData = data
     }
 
     @Synchronized
     fun encryptWithPassphrase(passphrase: String) {
         require(passphrase.length >= 8) { "Passphrase must be at least 8 characters" }
         val current = load()
+        saveWithPassphrase(current, passphrase)
         cachedPassphrase = passphrase
-        save(current)
+    }
+
+    @Synchronized
+    fun verifyPassphrase(passphrase: String): Boolean {
+        if (!isEncrypted()) return true
+        if (passphrase.isEmpty()) return false
+        return runCatching {
+            val env = json.decodeFromString<EncryptedEnvelope>(vaultFile.readText())
+            decrypt(env, passphrase)
+            true
+        }.getOrDefault(false)
     }
 
     @Synchronized
@@ -181,17 +210,18 @@ class WalletVault(
         require(iterations in MIN_PBKDF2_ITERATIONS..MAX_PBKDF2_ITERATIONS) {
             "Unsupported vault KDF iteration count: $iterations"
         }
-        val data = try {
+        val result = try {
             decrypt(env, passphrase)
         } catch (_: Exception) {
             error("Wrong passphrase — please check and try again")
         }
         cachedPassphrase = passphrase
-        cachedData = data
-        if (iterations < CURRENT_PBKDF2_ITERATIONS) {
-            save(data)
+        cachedData = result.data
+        // Upgrade legacy iteration counts or envelopes created without AAD authentication.
+        if (iterations < CURRENT_PBKDF2_ITERATIONS || !result.usedAad) {
+            saveWithPassphrase(result.data, passphrase)
         }
-        return data
+        return result.data
     }
 
     @Synchronized
@@ -248,14 +278,28 @@ class WalletVault(
         mnemonic: String,
         discovered: List<Pair<CoinAddress.AddressType, Int>> = emptyList(),
         bip39Passphrase: String = "",
+        replaceExisting: Boolean = false,
     ): VaultData {
         val normalized = Bip39.validate(mnemonic).getOrThrow()
         val seed = Bip39.mnemonicToSeed(normalized, bip39Passphrase)
         val master = ExtendedKey.fromSeed(seed)
 
         val current = load()
-        val existingByAddr = current.wallets.associateBy { it.address }.toMutableMap()
-        val ordered = current.wallets.toMutableList()
+        val replacingSeed = current.hdMnemonic != null && current.hdMnemonic != normalized
+        if (replacingSeed && !replaceExisting) {
+            throw IllegalStateException(
+                "An HD seed already exists in this vault. Confirm replace to overwrite it.",
+            )
+        }
+
+        // Preserve non-HD imported wallets when replacing an existing HD seed so two seeds never mix.
+        val baseWallets = if (replacingSeed && replaceExisting) {
+            current.wallets.filter { it.hdIndex == null }
+        } else {
+            current.wallets
+        }
+        val existingByAddr = baseWallets.associateBy { it.address }.toMutableMap()
+        val ordered = baseWallets.toMutableList()
 
         val targets = if (discovered.isEmpty()) {
             listOf(CoinAddress.AddressType.SEGWIT to 0)
@@ -263,7 +307,7 @@ class WalletVault(
             discovered
         }
 
-        var maxIdx = current.nextHdIndex
+        var maxIdx = if (replacingSeed && replaceExisting) 0 else current.nextHdIndex
         for ((type, idx) in targets) {
             val path = "${type.pathPrefix}/$idx"
             val child = master.derivePath(path)
@@ -300,7 +344,8 @@ class WalletVault(
         mnemonic: String,
         discovered: List<Pair<CoinAddress.AddressType, Int>> = emptyList(),
         bip39Passphrase: String = "",
-    ): VaultData = restoreFromMnemonic(mnemonic, discovered, bip39Passphrase)
+        replaceExisting: Boolean = false,
+    ): VaultData = restoreFromMnemonic(mnemonic, discovered, bip39Passphrase, replaceExisting)
 
     @Synchronized
     fun renameWallet(address: String, newLabel: String): LocalWallet {
@@ -396,6 +441,7 @@ class WalletVault(
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val ct = cipher.doFinal(json.encodeToString(data).toByteArray(Charsets.UTF_8))
         return EncryptedEnvelope(
+            version = CURRENT_ENVELOPE_VERSION,
             encrypted = false,
             keystoreEncrypted = true,
             ivHex = cipher.iv.toHex(),
@@ -424,36 +470,57 @@ class WalletVault(
         }
     }
 
+    private fun buildAad(version: Int, kdfIterations: Int, saltHex: String, ivHex: String): ByteArray =
+        "$version|$kdfIterations|$saltHex|$ivHex".toByteArray(Charsets.UTF_8)
+
     private fun encrypt(data: VaultData, passphrase: String): EncryptedEnvelope {
         val salt = CryptoUtils.randomBytes(16)
         val iv = CryptoUtils.randomBytes(12)
+        val saltHex = salt.toHex()
+        val ivHex = iv.toHex()
+        val aad = buildAad(CURRENT_ENVELOPE_VERSION, CURRENT_PBKDF2_ITERATIONS, saltHex, ivHex)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(
             Cipher.ENCRYPT_MODE,
             deriveAesKey(passphrase, salt, CURRENT_PBKDF2_ITERATIONS),
             GCMParameterSpec(128, iv),
         )
+        cipher.updateAAD(aad)
         val ct = cipher.doFinal(json.encodeToString(data).toByteArray(Charsets.UTF_8))
         return EncryptedEnvelope(
+            version = CURRENT_ENVELOPE_VERSION,
             encrypted = true,
             kdfIterations = CURRENT_PBKDF2_ITERATIONS,
-            saltHex = salt.toHex(),
-            ivHex = iv.toHex(),
+            saltHex = saltHex,
+            ivHex = ivHex,
             ciphertextHex = ct.toHex(),
         )
     }
 
-    private fun decrypt(env: EncryptedEnvelope, passphrase: String): VaultData {
-        val salt = requireNotNull(env.saltHex).hexToBytes()
-        val iv = requireNotNull(env.ivHex).hexToBytes()
+    private fun decrypt(env: EncryptedEnvelope, passphrase: String): DecryptResult {
+        val saltHex = requireNotNull(env.saltHex)
+        val ivHex = requireNotNull(env.ivHex)
+        val salt = saltHex.hexToBytes()
+        val iv = ivHex.hexToBytes()
         val ct = requireNotNull(env.ciphertextHex).hexToBytes()
         val iterations = env.kdfIterations ?: LEGACY_PBKDF2_ITERATIONS
         require(iterations in MIN_PBKDF2_ITERATIONS..MAX_PBKDF2_ITERATIONS) {
             "Unsupported vault KDF iteration count: $iterations"
         }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, deriveAesKey(passphrase, salt, iterations), GCMParameterSpec(128, iv))
-        val plain = cipher.doFinal(ct).toString(Charsets.UTF_8)
-        return json.decodeFromString(plain)
+        val key = deriveAesKey(passphrase, salt, iterations)
+        val aad = buildAad(env.version, iterations, saltHex, ivHex)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            cipher.updateAAD(aad)
+            val plain = cipher.doFinal(ct).toString(Charsets.UTF_8)
+            DecryptResult(json.decodeFromString(plain), usedAad = true)
+        } catch (_: AEADBadTagException) {
+            // Legacy envelopes saved before AAD binding unlock seamlessly once and auto-upgrade on save.
+            val fallbackCipher = Cipher.getInstance("AES/GCM/NoPadding")
+            fallbackCipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            val plain = fallbackCipher.doFinal(ct).toString(Charsets.UTF_8)
+            DecryptResult(json.decodeFromString(plain), usedAad = false)
+        }
     }
 }

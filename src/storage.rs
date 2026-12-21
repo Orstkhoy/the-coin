@@ -432,29 +432,34 @@ impl Storage {
                     .map_err(|e| StorageError::Db(e.to_string()))?;
             }
 
-            // Replace mempool table with current pending transactions.
+            // Incrementally sync mempool table: remove evicted/confirmed txids and insert only new ones.
             let mut mp_tbl = write_txn
                 .open_table(MEMPOOL_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
-            let old_keys: Vec<Vec<u8>> = mp_tbl
+            let existing_keys: std::collections::HashSet<Vec<u8>> = mp_tbl
                 .iter()
                 .map_err(|e| StorageError::Db(e.to_string()))?
                 .map(|res| {
                     res.map(|(k, _)| k.value().to_vec())
                         .map_err(|e| StorageError::Db(e.to_string()))
                 })
-                .collect::<Result<Vec<_>, _>>()?;
-            for k in old_keys {
+                .collect::<Result<std::collections::HashSet<_>, _>>()?;
+            let current_txs = chain.mempool.transactions();
+            let current_ids: std::collections::HashSet<Vec<u8>> =
+                current_txs.iter().map(|tx| tx.txid().to_vec()).collect();
+            for old_key in existing_keys.difference(&current_ids) {
                 mp_tbl
-                    .remove(k.as_slice())
+                    .remove(old_key.as_slice())
                     .map_err(|e| StorageError::Db(e.to_string()))?;
             }
-            for tx in chain.mempool.transactions() {
+            for tx in &current_txs {
                 let txid = tx.txid();
-                let encoded = serde_json::to_vec(&tx)?;
-                mp_tbl
-                    .insert(txid.as_slice(), encoded.as_slice())
-                    .map_err(|e| StorageError::Db(e.to_string()))?;
+                if !existing_keys.contains(txid.as_slice()) {
+                    let encoded = serde_json::to_vec(tx)?;
+                    mp_tbl
+                        .insert(txid.as_slice(), encoded.as_slice())
+                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                }
             }
         }
 

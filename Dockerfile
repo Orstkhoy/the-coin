@@ -6,6 +6,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY vendor ./vendor
 COPY mobile/core ./mobile/core
 COPY src ./src
+COPY web ./web
 RUN cargo build --release --locked --bin the-coin
 
 FROM debian:bookworm-slim

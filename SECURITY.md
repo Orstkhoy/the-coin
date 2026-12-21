@@ -6,8 +6,8 @@ Only the current **Mainnet v2** release line (`CON2` / Protocol `70017`) receive
 
 | Version | Network | Supported |
 | --- | --- | --- |
-| `0.7.x` | Mainnet v2 (`CON2`) | Yes |
-| `< 0.7.0` | Legacy Mainnet v1 | No |
+| `0.8.x` | Mainnet v2 (`CON2`) | Yes |
+| `< 0.8.0` | Legacy / Earlier Releases | No |
 
 ## Reporting a Vulnerability
 

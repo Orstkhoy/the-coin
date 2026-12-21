@@ -9,14 +9,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -285,6 +283,64 @@ fun SecretDialog(
 }
 
 @Composable
+fun VerifyPassphraseDialog(
+    title: String,
+    subtitle: String,
+    onSubmit: (passphrase: String, onError: (String) -> Unit) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val p = LocalCoinPalette.current
+    var pass by remember { mutableStateOf("") }
+    var showPass by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = p.card,
+        title = { Text(title, color = p.text, fontWeight = FontWeight.ExtraBold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = p.soft)
+                if (errorMsg != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(p.redDim)
+                            .padding(10.dp),
+                    ) {
+                        Text(errorMsg!!, color = p.red, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                    }
+                }
+                OutlinedTextField(
+                    value = pass,
+                    onValueChange = { pass = it; errorMsg = null },
+                    label = { Text("Vault Passphrase") },
+                    singleLine = true,
+                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                TextButton(onClick = { showPass = !showPass }) {
+                    Text(if (showPass) "Hide Passphrase" else "Show Passphrase", color = p.sky)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSubmit(pass) { err -> errorMsg = err } },
+                enabled = pass.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
+            ) {
+                Text("Verify & Reveal", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = p.soft) }
+        },
+    )
+}
+
+@Composable
 fun VaultPassphraseDialog(
     isEncryptMode: Boolean,
     onSubmit: (passphrase: String, confirm: String, onError: (String) -> Unit) -> Unit,
@@ -364,7 +420,7 @@ fun VaultPassphraseDialog(
 
 @Composable
 fun ImportRestoreDialog(
-    onRestoreSeed: (mnemonic: String, bip39Passphrase: String, onError: (String) -> Unit) -> Unit,
+    onRestoreSeed: (mnemonic: String, bip39Passphrase: String, replaceExisting: Boolean, onError: (String) -> Unit) -> Unit,
     onImportKey: (hexKey: String, label: String, typePref: String, onError: (String) -> Unit) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -377,6 +433,7 @@ fun ImportRestoreDialog(
     var label by remember { mutableStateOf("") }
     var typePref by remember { mutableStateOf("AUTO") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var confirmReplace by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -387,21 +444,21 @@ fun ImportRestoreDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (modeSeed) {
                         Button(
-                            onClick = { modeSeed = true; errorMsg = null },
+                            onClick = { modeSeed = true; errorMsg = null; confirmReplace = false },
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
                         ) { Text("12/24-Word Seed", fontSize = 12.sp) }
                         OutlinedButton(
-                            onClick = { modeSeed = false; errorMsg = null },
+                            onClick = { modeSeed = false; errorMsg = null; confirmReplace = false },
                             modifier = Modifier.weight(1f),
                         ) { Text("Private Key", fontSize = 12.sp) }
                     } else {
                         OutlinedButton(
-                            onClick = { modeSeed = true; errorMsg = null },
+                            onClick = { modeSeed = true; errorMsg = null; confirmReplace = false },
                             modifier = Modifier.weight(1f),
                         ) { Text("12/24-Word Seed", fontSize = 12.sp) }
                         Button(
-                            onClick = { modeSeed = false; errorMsg = null },
+                            onClick = { modeSeed = false; errorMsg = null; confirmReplace = false },
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
                         ) { Text("Private Key", fontSize = 12.sp) }
@@ -421,7 +478,7 @@ fun ImportRestoreDialog(
                 if (modeSeed) {
                     OutlinedTextField(
                         value = mnemonic,
-                        onValueChange = { mnemonic = it; errorMsg = null },
+                        onValueChange = { mnemonic = it; errorMsg = null; confirmReplace = false },
                         label = { Text("BIP39 Recovery Phrase") },
                         placeholder = { Text("word1 word2 word3 ...") },
                         minLines = 3,
@@ -429,7 +486,7 @@ fun ImportRestoreDialog(
                     )
                     OutlinedTextField(
                         value = bip39Passphrase,
-                        onValueChange = { bip39Passphrase = it; errorMsg = null },
+                        onValueChange = { bip39Passphrase = it; errorMsg = null; confirmReplace = false },
                         label = { Text("BIP-39 Passphrase (optional)") },
                         placeholder = { Text("Leave blank if none was used") },
                         singleLine = true,
@@ -440,7 +497,7 @@ fun ImportRestoreDialog(
                         Text(if (showPass) "Hide Passphrase" else "Show Passphrase", color = p.sky, fontSize = 12.sp)
                     }
                     Text(
-                        "Automatically scans BIP84 SegWit & BIP44 Legacy addresses on Mainnet.",
+                        "Automatically scans BIP84 SegWit & BIP44 Legacy addresses on Mainnet (gap limit 20).",
                         style = MaterialTheme.typography.bodySmall,
                         color = p.muted,
                     )
@@ -476,12 +533,29 @@ fun ImportRestoreDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (modeSeed) onRestoreSeed(mnemonic, bip39Passphrase) { errorMsg = it }
-                    else onImportKey(privHex, label, typePref) { errorMsg = it }
+                    if (modeSeed) {
+                        val shouldReplace = confirmReplace
+                        onRestoreSeed(mnemonic, bip39Passphrase, shouldReplace) { err ->
+                            errorMsg = err
+                            confirmReplace = err.contains("Confirm replace", ignoreCase = true)
+                        }
+                    } else {
+                        onImportKey(privHex, label, typePref) { errorMsg = it }
+                    }
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (modeSeed && confirmReplace) p.red else p.accent,
+                    contentColor = if (modeSeed && confirmReplace) Color.White else p.accentInk,
+                ),
             ) {
-                Text(if (modeSeed) "Log In & Recover" else "Import Key", fontWeight = FontWeight.Bold)
+                Text(
+                    when {
+                        modeSeed && confirmReplace -> "Replace Existing Seed"
+                        modeSeed -> "Log In & Recover"
+                        else -> "Import Key"
+                    },
+                    fontWeight = FontWeight.Bold,
+                )
             }
         },
         dismissButton = {

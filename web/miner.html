@@ -182,6 +182,14 @@
       color: #ffffff; border-color: transparent; font-weight: 800;
       padding: 12px 24px; min-height: 46px; font-size: 0.95rem;
     }
+    :root[data-theme="light"] .btn-start {
+      background: linear-gradient(135deg, #16a34a, #15803d);
+      color: #ffffff;
+    }
+    :root[data-theme="light"] .btn-stop {
+      background: linear-gradient(135deg, #dc2626, #b91c1c);
+      color: #ffffff;
+    }
     .btn-pill-active {
       background: var(--accent-dim); border-color: var(--accent); color: var(--accent-hi);
     }
@@ -724,9 +732,13 @@
               </div>
             </fieldset>
 
-            <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
               <button type="submit" class="btn btn-primary">Generate Address</button>
-              <button id="btn-init-hd" type="button" class="btn">Initialize 12-Word HD Seed</button>
+              <select id="hd-word-count" aria-label="BIP39 seed length" style="width: auto; min-width: 112px;">
+                <option value="12" selected>12-Word</option>
+                <option value="24">24-Word</option>
+              </select>
+              <button id="btn-init-hd" type="button" class="btn">Initialize HD Seed</button>
             </div>
           </form>
         </div>
@@ -937,6 +949,15 @@
           <textarea id="restore-mnemonic" name="mnemonic" required autocorrect="off" autocapitalize="none" spellcheck="false"
                     placeholder="word1 word2 word3 ... (automatically scans SegWit, Taproot & Legacy addresses on-chain)"></textarea>
         </div>
+        <div class="field">
+          <label for="restore-bip39-pass">Optional BIP-39 Passphrase (25th word)</label>
+          <input id="restore-bip39-pass" name="bip39_passphrase" type="password" autocomplete="off"
+                 placeholder="Leave blank if your seed does not use a passphrase" />
+        </div>
+        <label id="restore-overwrite-wrap" class="check-row" style="display:flex;align-items:flex-start;gap:8px;font-size:0.82rem;color:var(--soft);" hidden>
+          <input id="restore-overwrite-chk" type="checkbox" style="margin-top:2px;width:auto;" />
+          <span>Replace my existing HD seed (make sure you have backed it up first!)</span>
+        </label>
         <button id="btn-restore-submit" type="submit" class="btn btn-primary">Log In &amp; Recover Balances</button>
       </form>
 
@@ -981,6 +1002,11 @@
       <p id="dlg-vault-desc" class="card-sub" style="margin: 0;"></p>
       <div id="vault-error" class="inline-err" role="alert" hidden></div>
       <form id="vault-form" class="form-stack" method="POST">
+        <div id="vault-current-wrap" class="field" hidden>
+          <label for="vault-pass-current">Current Passphrase</label>
+          <input id="vault-pass-current" name="current_passphrase" type="password" autocomplete="current-password" />
+          <span class="hint">Required to re-encrypt or change your existing vault passphrase.</span>
+        </div>
         <div class="field">
           <label for="vault-pass">Vault Passphrase</label>
           <div class="password-wrap">
@@ -988,7 +1014,7 @@
                    autocomplete="current-password" autofocus />
             <button id="btn-toggle-pass" type="button" class="btn btn-sm" aria-pressed="false" aria-label="Show passphrase">Show</button>
           </div>
-          <span id="vault-pass-hint" class="hint">Encrypted locally with ChaCha20-Poly1305 + PBKDF2.</span>
+          <span id="vault-pass-hint" class="hint">Encrypted locally with ChaCha20-Poly1305 + PBKDF2 (600,000 rounds).</span>
         </div>
         <div id="vault-confirm-wrap" class="field" hidden>
           <label for="vault-pass-confirm">Confirm Passphrase</label>
@@ -1002,19 +1028,54 @@
     </div>
   </dialog>
 
+  <!-- MODAL 4: Re-Auth Passphrase Prompt (Export / Backup) -->
+  <dialog id="dlg-prompt-pass" aria-labelledby="dlg-prompt-pass-title" closedby="any">
+    <div class="dlg-body">
+      <div class="dlg-head">
+        <h1 id="dlg-prompt-pass-title">Confirm Vault Passphrase</h1>
+        <form method="dialog"><button type="submit" class="btn btn-sm">Cancel</button></form>
+      </div>
+      <p id="dlg-prompt-pass-desc" class="card-sub" style="margin: 0;">Enter your vault passphrase to continue.</p>
+      <form id="prompt-pass-form" class="form-stack">
+        <div class="field">
+          <label for="prompt-pass-input">Vault Passphrase</label>
+          <input id="prompt-pass-input" type="password" required autocomplete="current-password" />
+        </div>
+        <div class="dlg-actions">
+          <button type="submit" class="btn btn-primary">Continue</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
   <div id="toast-region" aria-live="polite" aria-atomic="true"></div>
 
   <script>
     (() => {
       const params = new URLSearchParams(window.location.search);
+      const bootCode = params.get("boot");
       const urlToken = params.get("token");
-      if (urlToken) {
-        try { sessionStorage.setItem("the_coin_session_token", urlToken); } catch {}
-        window.history.replaceState({}, document.title, window.location.pathname);
+      let token = urlToken || "";
+
+      if (bootCode || urlToken) {
+        window.history.replaceState(null, "", window.location.pathname);
       }
-      const token = urlToken || (() => {
-        try { return sessionStorage.getItem("the_coin_session_token") || ""; } catch { return ""; }
-      })();
+
+      async function bootstrapAuth() {
+        if (bootCode) {
+          try {
+            const res = await fetch("/api/auth/bootstrap", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ boot: bootCode }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.token) {
+              token = data.token;
+            }
+          } catch {}
+        }
+      }
 
       window.addEventListener("pagehide", () => {
         if (token && navigator.sendBeacon) {
@@ -1121,7 +1182,7 @@
         }
       }
 
-      // Tabs
+      // Tabs with keyboard navigation (roving tabindex)
       const tabs = [
         ["tab-miner", "panel-miner"],
         ["tab-wallet", "panel-wallet"],
@@ -1129,16 +1190,31 @@
         ["tab-send", "panel-send"],
         ["tab-blocks", "panel-blocks"],
       ];
-      function selectTab(tabId) {
+      function selectTab(tabId, focusTab = false) {
         for (const [t, p] of tabs) {
           const isSel = t === tabId;
-          document.getElementById(t).setAttribute("aria-selected", isSel ? "true" : "false");
+          const btn = document.getElementById(t);
+          btn.setAttribute("aria-selected", isSel ? "true" : "false");
+          btn.setAttribute("tabindex", isSel ? "0" : "-1");
           document.getElementById(p).hidden = !isSel;
+          if (isSel && focusTab) btn.focus();
         }
       }
-      for (const [t] of tabs) {
-        document.getElementById(t).addEventListener("click", () => selectTab(t));
-      }
+      tabs.forEach(([t], idx) => {
+        const btn = document.getElementById(t);
+        btn.setAttribute("tabindex", idx === 0 ? "0" : "-1");
+        btn.addEventListener("click", () => selectTab(t));
+        btn.addEventListener("keydown", (e) => {
+          let nextIdx = idx;
+          if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+          else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+          else if (e.key === "Home") nextIdx = 0;
+          else if (e.key === "End") nextIdx = tabs.length - 1;
+          else return;
+          e.preventDefault();
+          selectTab(tabs[nextIdx][0], true);
+        });
+      });
 
       function showSecretModal(title, value, metaText = "") {
         document.getElementById("dlg-secret-title").textContent = title;
@@ -1147,20 +1223,60 @@
         document.getElementById("dlg-secret").showModal();
       }
 
+      function promptVaultPassphrase(descText = "Enter your vault passphrase to continue.") {
+        return new Promise((resolve) => {
+          const dlg = document.getElementById("dlg-prompt-pass");
+          const form = document.getElementById("prompt-pass-form");
+          const input = document.getElementById("prompt-pass-input");
+          document.getElementById("dlg-prompt-pass-desc").textContent = descText;
+          input.value = "";
+          let settled = false;
+          const finish = (val) => {
+            if (settled) return;
+            settled = true;
+            form.removeEventListener("submit", onSubmit);
+            dlg.removeEventListener("close", onClose);
+            input.value = "";
+            resolve(val);
+          };
+          const onSubmit = (e) => {
+            e.preventDefault();
+            const val = input.value;
+            dlg.close();
+            finish(val);
+          };
+          const onClose = () => finish(null);
+          form.addEventListener("submit", onSubmit);
+          dlg.addEventListener("close", onClose);
+          dlg.showModal();
+          input.focus();
+        });
+      }
+
       function openImportModal() {
         document.getElementById("import-error").hidden = true;
+        const overwriteWrap = document.getElementById("restore-overwrite-wrap");
+        const overwriteChk = document.getElementById("restore-overwrite-chk");
+        const hasHd = Boolean(lastState && lastState.hd_enabled);
+        overwriteWrap.hidden = !hasHd;
+        overwriteChk.checked = false;
+        overwriteChk.required = hasHd;
         document.getElementById("dlg-import").showModal();
       }
 
       function openVaultModal(mode) {
         vaultMode = mode;
+        const currentWrap = document.getElementById("vault-current-wrap");
+        const currentInput = document.getElementById("vault-pass-current");
         const passInput = document.getElementById("vault-pass");
         const confirmWrap = document.getElementById("vault-confirm-wrap");
         const confirmInput = document.getElementById("vault-pass-confirm");
         const errBox = document.getElementById("vault-error");
         errBox.hidden = true;
+        currentInput.value = "";
         passInput.value = "";
         confirmInput.value = "";
+        currentInput.type = "password";
         passInput.type = "password";
         confirmInput.type = "password";
         const toggleBtn = document.getElementById("btn-toggle-pass");
@@ -1174,20 +1290,27 @@
           document.getElementById("vault-pass-hint").textContent = "Your passphrase is verified locally in memory and never leaves this PC.";
           passInput.removeAttribute("minlength");
           passInput.autocomplete = "current-password";
+          currentWrap.hidden = true;
+          currentInput.required = false;
           confirmWrap.hidden = true;
           confirmInput.required = false;
+          document.getElementById("dlg-vault").showModal();
+          passInput.focus();
         } else {
-          document.getElementById("dlg-vault-title").textContent = "Encrypt Wallet Vault";
-          document.getElementById("dlg-vault-desc").textContent = "Protect wallets.json on disk with ChaCha20-Poly1305 + PBKDF2 (100,000 rounds).";
-          document.getElementById("btn-vault-submit").textContent = "Encrypt Vault";
+          const alreadyEncrypted = Boolean(lastState && lastState.wallet_encrypted);
+          document.getElementById("dlg-vault-title").textContent = alreadyEncrypted ? "Change Vault Passphrase" : "Encrypt Wallet Vault";
+          document.getElementById("dlg-vault-desc").textContent = "Protect wallets.json on disk with ChaCha20-Poly1305 + PBKDF2 (600,000 rounds).";
+          document.getElementById("btn-vault-submit").textContent = alreadyEncrypted ? "Update Passphrase" : "Encrypt Vault";
           document.getElementById("vault-pass-hint").textContent = "Minimum 8 characters. Save this passphrase safely — it cannot be recovered.";
           passInput.minLength = 8;
           passInput.autocomplete = "new-password";
+          currentWrap.hidden = !alreadyEncrypted;
+          currentInput.required = alreadyEncrypted;
           confirmWrap.hidden = false;
           confirmInput.required = true;
+          document.getElementById("dlg-vault").showModal();
+          (alreadyEncrypted ? currentInput : passInput).focus();
         }
-        document.getElementById("dlg-vault").showModal();
-        passInput.focus();
       }
 
       function renderSparkline(history) {
@@ -1440,7 +1563,13 @@
           expBtn.textContent = "Export Key";
           expBtn.addEventListener("click", async () => {
             try {
-              const res = await api("/api/wallets/export", "POST", { address: w.address });
+              const payload = { address: w.address };
+              if (lastState && lastState.wallet_encrypted) {
+                const passphrase = await promptVaultPassphrase("Enter your vault passphrase to export this private key.");
+                if (!passphrase) return;
+                payload.passphrase = passphrase;
+              }
+              const res = await api("/api/wallets/export", "POST", payload);
               showSecretModal(
                 `Private Key — ${res.label || w.address.slice(0, 14)}`,
                 res.private_key_hex,
@@ -1956,10 +2085,12 @@
       });
 
       document.getElementById("btn-init-hd").addEventListener("click", async () => {
+        const wordSel = document.getElementById("hd-word-count");
+        const words = wordSel ? Number(wordSel.value) || 12 : 12;
         try {
-          const res = await api("/api/wallets/init-hd", "POST", { words: 12 });
+          const res = await api("/api/wallets/init-hd", "POST", { words });
           showSecretModal(
-            res.existing ? "Existing BIP39 HD Recovery Phrase" : "New 12-Word BIP39 Recovery Phrase",
+            res.existing ? "Existing BIP39 HD Recovery Phrase" : `New ${words}-Word BIP39 Recovery Phrase`,
             res.mnemonic,
             "All future addresses you create will derive deterministically from this seed."
           );
@@ -1971,7 +2102,13 @@
 
       document.getElementById("btn-backup-mnemonic").addEventListener("click", async () => {
         try {
-          const res = await api("/api/wallets/export", "POST", {});
+          const payload = {};
+          if (lastState && lastState.wallet_encrypted) {
+            const passphrase = await promptVaultPassphrase("Enter your vault passphrase to view your HD recovery phrase.");
+            if (!passphrase) return;
+            payload.passphrase = passphrase;
+          }
+          const res = await api("/api/wallets/export", "POST", payload);
           showSecretModal("BIP39 HD Recovery Phrase", res.mnemonic, "Write these 12/24 words down in order and keep them offline.");
         } catch (err) {
           toast(err.message, "err");
@@ -1985,7 +2122,7 @@
         const payload = {
           app: "the-coin-miner",
           version: "0.8.3",
-          network: (latestState && latestState.network) || "mainnet",
+          network: (lastState && lastState.network) || "mainnet",
           exported_at: new Date().toISOString(),
           kind: titleVal,
           secret: secretVal,
@@ -2023,10 +2160,22 @@
         const errBox = document.getElementById("import-error");
         const btn = document.getElementById("btn-restore-submit");
         errBox.hidden = true;
-        btn.disabled = true;
         const mnemonic = document.getElementById("restore-mnemonic").value.trim();
+        const bip39Pass = document.getElementById("restore-bip39-pass").value;
+        const hasHd = Boolean(lastState && lastState.hd_enabled);
+        const replaceExisting = document.getElementById("restore-overwrite-chk").checked;
+        if (hasHd && !replaceExisting) {
+          errBox.textContent = "Please confirm that you want to replace your existing HD seed.";
+          errBox.hidden = false;
+          return;
+        }
+        const payload = { mnemonic };
+        if (bip39Pass) payload.bip39_passphrase = bip39Pass;
+        if (hasHd && replaceExisting) payload.replace_existing = true;
+
+        btn.disabled = true;
         try {
-          const res = await api("/api/wallets/init-hd", "POST", { mnemonic });
+          const res = await api("/api/wallets/init-hd", "POST", payload);
           e.target.reset();
           document.getElementById("dlg-import").close();
           toast(
@@ -2082,9 +2231,11 @@
       });
 
       document.getElementById("btn-toggle-pass").addEventListener("click", (e) => {
+        const cur = document.getElementById("vault-pass-current");
         const inp = document.getElementById("vault-pass");
         const conf = document.getElementById("vault-pass-confirm");
         const showing = inp.type === "text";
+        cur.type = showing ? "password" : "text";
         inp.type = showing ? "password" : "text";
         conf.type = showing ? "password" : "text";
         e.currentTarget.setAttribute("aria-pressed", showing ? "false" : "true");
@@ -2095,12 +2246,20 @@
         e.preventDefault();
         const errBox = document.getElementById("vault-error");
         const btn = document.getElementById("btn-vault-submit");
+        const curInput = document.getElementById("vault-pass-current");
         const passInput = document.getElementById("vault-pass");
         const confInput = document.getElementById("vault-pass-confirm");
         errBox.hidden = true;
 
         const passphrase = passInput.value;
+        const alreadyEncrypted = Boolean(lastState && lastState.wallet_encrypted);
         if (vaultMode === "encrypt") {
+          if (alreadyEncrypted && !curInput.value) {
+            errBox.textContent = "Current passphrase is required to change your vault passphrase.";
+            errBox.hidden = false;
+            curInput.focus();
+            return;
+          }
           if (passphrase.length < 8) {
             errBox.textContent = "Passphrase must be at least 8 characters.";
             errBox.hidden = false;
@@ -2122,9 +2281,12 @@
             const res = await api("/api/wallets/unlock", "POST", { passphrase });
             toast(`Vault unlocked (${res.wallet_count ?? 0} wallet(s) ready)!`, "ok");
           } else {
-            await api("/api/wallets/encrypt", "POST", { passphrase });
-            toast("Vault encrypted with ChaCha20-Poly1305!", "ok");
+            const body = { passphrase };
+            if (alreadyEncrypted) body.current_passphrase = curInput.value;
+            await api("/api/wallets/encrypt", "POST", body);
+            toast(alreadyEncrypted ? "Vault passphrase updated!" : "Vault encrypted with ChaCha20-Poly1305!", "ok");
           }
+          curInput.value = "";
           passInput.value = "";
           confInput.value = "";
           document.getElementById("dlg-vault").close();
@@ -2229,8 +2391,10 @@
         }
       });
 
-      poll();
-      setInterval(() => { if (!document.hidden) poll(); }, 1000);
+      bootstrapAuth().then(() => {
+        poll();
+        setInterval(() => { if (!document.hidden) poll(); }, 1000);
+      });
     })();
   </script>
 </body>

@@ -34,7 +34,7 @@ use the_coin::constants::{block_subsidy, format_coins, parse_coins, Network};
 use the_coin::crypto::{is_valid_address, AddressType};
 use the_coin::desktop::{
     is_bearer_authorized, launch_native_window, now_ms, open_folder_in_file_manager,
-    query_token_matches, read_http_request,
+    query_token_matches, read_http_request, BootstrapTicket,
 };
 use the_coin::difficulty::{difficulty_ratio, hash_meets_target};
 use the_coin::ledger::coin_select::PickingStrategy;
@@ -1488,6 +1488,7 @@ struct AppContext {
     offline: bool,
     peer: Option<String>,
     auth_token: String,
+    bootstrap_ticket: BootstrapTicket,
     passphrase: Mutex<Option<String>>,
     bip39_passphrase: Mutex<String>,
     unlock_backoff: Mutex<(u32, Option<Instant>)>,
@@ -1599,6 +1600,17 @@ impl AppContext {
 }
 
 #[derive(Deserialize)]
+struct BootstrapReq {
+    boot: String,
+}
+
+#[derive(Deserialize)]
+struct ExportBackupReq {
+    #[serde(default)]
+    passphrase: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct NewWalletReq {
     name: Option<String>,
     #[serde(default = "default_segwit")]
@@ -1619,6 +1631,8 @@ struct ImportKeyReq {
 #[derive(Deserialize)]
 struct PassphraseReq {
     passphrase: String,
+    #[serde(default)]
+    current_passphrase: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1829,6 +1843,13 @@ fn main() {
     let mut token_bytes = [0u8; 32];
     OsRng.fill_bytes(&mut token_bytes);
     let auth_token = hex::encode(token_bytes);
+    let (bootstrap_ticket, boot_nonce) = BootstrapTicket::generate();
+
+    if cli.wallet_passphrase.is_some() {
+        eprintln!(
+            "Warning: --wallet-passphrase exposes your passphrase in process arguments; prefer THE_COIN_WALLET_PASSPHRASE instead."
+        );
+    }
 
     let ctx = Arc::new(AppContext {
         network,
@@ -1839,6 +1860,7 @@ fn main() {
         offline: cli.offline,
         peer: peer.clone(),
         auth_token: auth_token.clone(),
+        bootstrap_ticket,
         passphrase: Mutex::new(cli.wallet_passphrase.or_else(env_wallet_passphrase)),
         bip39_passphrase: Mutex::new(cli.bip39_passphrase),
         unlock_backoff: Mutex::new((0, None)),
@@ -1883,7 +1905,7 @@ fn main() {
         std::process::exit(1);
     });
     let actual_addr = listener.local_addr().expect("local_addr");
-    let launch_url = format!("http://{actual_addr}/?token={auth_token}");
+    let launch_url = format!("http://{actual_addr}/?boot={boot_nonce}");
 
     println!("================================================================");
     println!("  The Coin Studio — LedgerHQ Wallet, PSBT & Miner ({network:?})");
@@ -2006,6 +2028,25 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
         ctx.last_ui_activity_ms.store(now_ms(), Ordering::Relaxed);
         ctx.closing_since_ms.store(0, Ordering::Relaxed);
         send_http(stream, "200 OK", "text/html; charset=utf-8", APP_HTML);
+        return;
+    }
+
+    if method == "POST" && path == "/api/auth/bootstrap" {
+        let Ok(req) = serde_json::from_str::<BootstrapReq>(&body) else {
+            send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+            return;
+        };
+        if ctx.bootstrap_ticket.consume(req.boot.trim()) {
+            ctx.last_ui_activity_ms.store(now_ms(), Ordering::Relaxed);
+            ctx.closing_since_ms.store(0, Ordering::Relaxed);
+            send_json(stream, "200 OK", &json!({ "token": ctx.auth_token }));
+        } else {
+            send_json(
+                stream,
+                "401 Unauthorized",
+                &json!({ "error": "Invalid or already-used bootstrap ticket" }),
+            );
+        }
         return;
     }
 
@@ -2587,6 +2628,90 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             }
         }
         ("POST", "/api/standalone/export-backup") => {
+            let mut req = serde_json::from_str::<ExportBackupReq>(&body).unwrap_or(ExportBackupReq {
+                passphrase: None,
+            });
+            let encrypted =
+                ctx.storage.is_wallet_encrypted() || StandaloneVault::is_encrypted(&ctx.wallet_dir);
+            if encrypted {
+                {
+                    let backoff = ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(until) = backoff.1 {
+                        let now = Instant::now();
+                        if now < until {
+                            let wait_secs = until.duration_since(now).as_secs().max(1);
+                            if let Some(ref mut p) = req.passphrase {
+                                p.zeroize();
+                            }
+                            send_json(
+                                stream,
+                                "429 Too Many Requests",
+                                &json!({ "error": format!("Too many failed passphrase attempts — wait {wait_secs}s") }),
+                            );
+                            return;
+                        }
+                    }
+                }
+                let supplied = req.passphrase.as_deref().unwrap_or("");
+                if supplied.is_empty() {
+                    send_json(
+                        stream,
+                        "401 Unauthorized",
+                        &json!({ "error": "Passphrase required to export recovery backup" }),
+                    );
+                    return;
+                }
+                let _vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let verify_vault = StandaloneVault::load(&ctx.wallet_dir, Some(supplied));
+                let verify_wallets = ctx.storage.load_wallets(Some(supplied));
+                if let Some(ref mut p) = req.passphrase {
+                    p.zeroize();
+                }
+                match (verify_vault, verify_wallets) {
+                    (Ok(vault), Ok(_)) => {
+                        *ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner()) = (0, None);
+                        let accounts: Vec<serde_json::Value> = vault
+                            .accounts
+                            .values()
+                            .map(|a| {
+                                json!({
+                                    "name": a.name,
+                                    "scheme": format!("{:?}", a.scheme),
+                                    "keystore": format!("{:?}", a.keystore),
+                                    "descriptor": a.multipath_descriptor(),
+                                })
+                            })
+                            .collect();
+                        send_json(
+                            stream,
+                            "200 OK",
+                            &json!({
+                                "app": "the-coin-studio",
+                                "version": env!("CARGO_PKG_VERSION"),
+                                "network": format!("{:?}", ctx.network).to_lowercase(),
+                                "fingerprint": vault.master_fingerprint,
+                                "mnemonic": vault.master_mnemonic,
+                                "accounts": accounts,
+                            }),
+                        );
+                    }
+                    _ => {
+                        let mut backoff = ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner());
+                        backoff.0 = backoff.0.saturating_add(1);
+                        let delay_secs = 1u64 << backoff.0.min(6);
+                        backoff.1 = Some(Instant::now() + Duration::from_secs(delay_secs));
+                        send_json(
+                            stream,
+                            "401 Unauthorized",
+                            &json!({ "error": "Wrong passphrase — cannot export recovery backup" }),
+                        );
+                    }
+                }
+                return;
+            }
+            if let Some(ref mut p) = req.passphrase {
+                p.zeroize();
+            }
             let vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
             let vault = match ctx.load_vault_locked(&vlock) {
                 Ok(v) => v,
@@ -2741,18 +2866,43 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             };
             if req.passphrase.len() < 8 {
                 req.passphrase.zeroize();
+                if let Some(ref mut cp) = req.current_passphrase {
+                    cp.zeroize();
+                }
                 send_json(stream, "400 Bad Request", &json!({ "error": "Passphrase must be at least 8 characters" }));
                 return;
             }
             let _vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _wlock = ctx.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let cur_pass = ctx.passphrase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let already_encrypted =
+                ctx.storage.is_wallet_encrypted() || StandaloneVault::is_encrypted(&ctx.wallet_dir);
+            let mut cur_pass: Option<String> = if already_encrypted {
+                let Some(supplied) = req.current_passphrase.take().filter(|s| !s.is_empty()) else {
+                    req.passphrase.zeroize();
+                    send_json(
+                        stream,
+                        "401 Unauthorized",
+                        &json!({ "error": "Current passphrase is required to rotate encryption" }),
+                    );
+                    return;
+                };
+                Some(supplied)
+            } else {
+                if let Some(ref mut cp) = req.current_passphrase {
+                    cp.zeroize();
+                }
+                ctx.passphrase.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            };
             // Verify and decrypt BOTH files before writing either.
             let vault = match StandaloneVault::load(&ctx.wallet_dir, cur_pass.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     req.passphrase.zeroize();
-                    send_json(stream, "400 Bad Request", &json!({ "error": e }));
+                    if let Some(ref mut cp) = cur_pass {
+                        cp.zeroize();
+                    }
+                    let status = if already_encrypted { "401 Unauthorized" } else { "400 Bad Request" };
+                    send_json(stream, status, &json!({ "error": e }));
                     return;
                 }
             };
@@ -2760,10 +2910,17 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 Ok(s) => s,
                 Err(e) => {
                     req.passphrase.zeroize();
-                    send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() }));
+                    if let Some(ref mut cp) = cur_pass {
+                        cp.zeroize();
+                    }
+                    let status = if already_encrypted { "401 Unauthorized" } else { "400 Bad Request" };
+                    send_json(stream, status, &json!({ "error": e.to_string() }));
                     return;
                 }
             };
+            if let Some(ref mut cp) = cur_pass {
+                cp.zeroize();
+            }
             let vault_path = StandaloneVault::vault_path(&ctx.wallet_dir);
             let prior_vault_bytes: Option<Vec<u8>> = if vault_path.exists() {
                 match fs::read(&vault_path) {
@@ -2791,10 +2948,21 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 return;
             }
             if let Err(e) = ctx.storage.save_wallets(&store, Some(&req.passphrase)) {
-                // Roll back wallet_vault.json so both files remain under the prior passphrase.
+                // Roll back wallet_vault.json atomically so both files remain under the prior passphrase.
                 match prior_vault_bytes {
                     Some(bytes) => {
-                        let _ = fs::write(&vault_path, bytes);
+                        let tmp_path = vault_path.with_extension("json.rollback.tmp");
+                        let rollback_ok = fs::File::create(&tmp_path).and_then(|mut f| {
+                            use std::io::Write;
+                            f.write_all(&bytes)?;
+                            f.sync_all()?;
+                            drop(f);
+                            fs::rename(&tmp_path, &vault_path)
+                        });
+                        if let Err(re) = rollback_ok {
+                            let _ = fs::remove_file(&tmp_path);
+                            eprintln!("CRITICAL: failed to atomically roll back vault: {re}");
+                        }
                     }
                     None => {
                         let _ = fs::remove_file(&vault_path);
@@ -2950,9 +3118,18 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         let t = m.trim().to_string();
                         if t.is_empty() { None } else { Some(t.into_bytes()) }
                     });
+                    let prior_mempool = chain.mempool.clone();
                     match chain.create_and_queue_tx(sender, &recipient, amount_units, fee_units, req.rbf, 0, memo) {
                         Ok(tx) => {
-                            let _ = ctx.storage.save_chain(&chain);
+                            if let Err(e) = ctx.storage.save_chain(&chain) {
+                                chain.mempool = prior_mempool;
+                                send_json(
+                                    stream,
+                                    "500 Internal Server Error",
+                                    &json!({ "error": format!("Failed to persist transaction to disk: {e}") }),
+                                );
+                                return;
+                            }
                             ctx.invalidate_chain_cache();
                             let peer_ack = ctx.peer.as_deref().map(|p| {
                                 broadcast_tx(p, &tx, ctx.network).unwrap_or_else(|e| format!("peer err: {e}"))

@@ -382,12 +382,12 @@
         <div class="view" id="view-overview">
           <div class="kpi-grid">
             <div class="kpi">
-              <div class="kpi-k">Total Standalone Balance</div>
+              <div class="kpi-k">Confirmed Balance (Standalone)</div>
               <div class="kpi-v mono" id="kpi-standalone-bal">0.00000000</div>
               <div class="kpi-s" id="kpi-standalone-accts">0 LedgerHQ accounts</div>
             </div>
             <div class="kpi">
-              <div class="kpi-k">Local Wallet Balance</div>
+              <div class="kpi-k">Available to Spend (Local)</div>
               <div class="kpi-v mono" id="kpi-local-bal">0.00000000</div>
               <div class="kpi-s" id="kpi-local-cnt">0 local addresses</div>
             </div>
@@ -446,6 +446,10 @@
                 <span class="pill" id="ov-enc-pill">Unencrypted</span>
               </div>
               <div class="form-grid">
+                <div class="form-row" id="enc-current-wrap" hidden>
+                  <label>Current Passphrase</label>
+                  <input type="password" id="enc-current-pass" placeholder="Enter current passphrase..." autocomplete="current-password" spellcheck="false" />
+                </div>
                 <div class="form-row">
                   <label>New Passphrase (min 8 characters)</label>
                   <input type="password" id="enc-pass" placeholder="Enter strong passphrase..." autocomplete="off" spellcheck="false" />
@@ -796,14 +800,96 @@
 
   <div class="toast-wrap" id="toasts"></div>
 
+  <dialog id="dlg-studio-pass" style="border:1px solid var(--border);border-radius:14px;background:var(--bg-elevated, var(--surface));color:var(--text-primary);padding:20px;max-width:420px;width:calc(100% - 32px);">
+    <h3 style="margin:0 0 6px;font-size:15px;">Confirm Vault Passphrase</h3>
+    <p id="dlg-studio-pass-desc" style="margin:0 0 12px;font-size:12.5px;color:var(--text-secondary);">Enter your vault passphrase to continue.</p>
+    <form id="studio-pass-form" style="display:flex;flex-direction:column;gap:12px;">
+      <input type="password" id="studio-pass-input" placeholder="Vault passphrase..." autocomplete="current-password" required />
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button type="button" class="btn" id="btn-studio-pass-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary">Continue</button>
+      </div>
+    </form>
+  </dialog>
+
   <script>
     const params = new URLSearchParams(window.location.search);
-    const TOKEN = params.get('token') || sessionStorage.getItem('coin_studio_token') || '';
-    if (TOKEN) {
-      sessionStorage.setItem('coin_studio_token', TOKEN);
-      if (params.has('token')) {
-        history.replaceState({}, document.title, window.location.pathname);
+    const bootCode = params.get('boot');
+    const urlToken = params.get('token');
+    let TOKEN = urlToken || '';
+    if (bootCode || urlToken) {
+      history.replaceState(null, '', window.location.pathname);
+    }
+
+    async function bootstrapAuth() {
+      if (bootCode) {
+        try {
+          const res = await fetch('/api/auth/bootstrap', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ boot: bootCode })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.token) {
+            TOKEN = data.token;
+          }
+        } catch {}
       }
+    }
+
+    function formatSchemeLabel(s) {
+      const map = {
+        NativeSegwitBip84: 'Native SegWit (BIP-84)',
+        TaprootBip86: 'Taproot (BIP-86)',
+        NestedSegwitBip49: 'Nested SegWit (BIP-49)',
+        LegacyBip44: 'Legacy (BIP-44)',
+        MultisigBip48: 'Multisig (BIP-48)',
+      };
+      return map[s] || s || '';
+    }
+
+    function formatKeystoreLabel(k) {
+      const map = {
+        SoftwareHd: 'Software HD',
+        WatchOnly: 'Watch-Only',
+        HardwareLedger: 'Ledger Hardware',
+        ImportedWif: 'Imported WIF',
+      };
+      return map[k] || k || 'HD';
+    }
+
+    function promptStudioPassphrase(desc = 'Enter your vault passphrase to continue.') {
+      return new Promise((resolve) => {
+        const dlg = document.getElementById('dlg-studio-pass');
+        const form = document.getElementById('studio-pass-form');
+        const input = document.getElementById('studio-pass-input');
+        const cancelBtn = document.getElementById('btn-studio-pass-cancel');
+        document.getElementById('dlg-studio-pass-desc').textContent = desc;
+        input.value = '';
+        let settled = false;
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          form.removeEventListener('submit', onSubmit);
+          cancelBtn.removeEventListener('click', onCancel);
+          dlg.removeEventListener('close', onClose);
+          input.value = '';
+          resolve(val);
+        };
+        const onSubmit = (e) => {
+          e.preventDefault();
+          const val = input.value;
+          dlg.close();
+          finish(val);
+        };
+        const onCancel = () => { dlg.close(); finish(null); };
+        const onClose = () => finish(null);
+        form.addEventListener('submit', onSubmit);
+        cancelBtn.addEventListener('click', onCancel);
+        dlg.addEventListener('close', onClose);
+        dlg.showModal();
+        input.focus();
+      });
     }
 
     const VIEW_META = {
@@ -952,6 +1038,8 @@
         encBtn.textContent = state.wallet_encrypted ? 'Change Passphrase' : 'Encrypt Vault at Rest';
         encBtn.disabled = locked;
       }
+      const curWrap = document.getElementById('enc-current-wrap');
+      if (curWrap) curWrap.hidden = !state.wallet_encrypted;
       const bakBtn = document.getElementById('btn-studio-backup');
       if (bakBtn) bakBtn.disabled = locked;
       document.getElementById('sb-vault-state').textContent = state.wallet_encrypted ? (state.wallet_unlocked ? 'Unlocked' : 'Locked') : 'Plaintext';
@@ -990,7 +1078,7 @@
       logBox.innerHTML = (m.logs || []).map(l => '<div>' + esc(l) + '</div>').join('') || '<div style="color:var(--text-tertiary)">No miner activity yet.</div>';
 
       // Populate account selects
-      const acctOpts = (st.accounts || []).map(a => `<option value="${esc(a.name)}">${esc(a.name)} (${esc(a.scheme)} · ${esc(a.balance?.spendable_formatted || '0.00000000 COIN')})</option>`).join('');
+      const acctOpts = (st.accounts || []).map(a => `<option value="${esc(a.name)}">${esc(a.name)} (${esc(formatSchemeLabel(a.scheme))} · ${esc(a.balance?.spendable_formatted || '0.00000000 COIN')})</option>`).join('');
       for (const id of ['psbt-account', 'psbt-sign-account']) {
         const sel = document.getElementById(id);
         const prev = sel.value;
@@ -1019,8 +1107,8 @@
             <div class="row-top">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <strong>${esc(a.name)}</strong>
-                <span class="pill pill-brand">${esc(a.scheme)}</span>
-                <span class="pill">${esc(a.keystore || 'HD')}</span>
+                <span class="pill pill-brand">${esc(formatSchemeLabel(a.scheme))}</span>
+                <span class="pill">${esc(formatKeystoreLabel(a.keystore))}</span>
                 ${a.fingerprint ? `<span class="pill mono">${esc(a.fingerprint)}</span>` : ''}
               </div>
               <div style="text-align:right;">
@@ -1219,20 +1307,33 @@
     }
     async function encryptVault() {
       try {
+        const alreadyEncrypted = Boolean(state && state.wallet_encrypted);
+        const curEl = document.getElementById('enc-current-pass');
+        const currentPass = curEl ? curEl.value : '';
         const passphrase = document.getElementById('enc-pass').value;
         const confirmPass = document.getElementById('enc-pass-confirm').value;
+        if (alreadyEncrypted && !currentPass) return toast('Current passphrase is required to change your passphrase', 'err');
         if (passphrase.length < 8) return toast('Passphrase must be at least 8 characters', 'err');
         if (passphrase !== confirmPass) return toast('Passphrases do not match', 'err');
-        await api('/api/wallets/encrypt', 'POST', { passphrase });
+        const body = { passphrase };
+        if (alreadyEncrypted) body.current_passphrase = currentPass;
+        await api('/api/wallets/encrypt', 'POST', body);
+        if (curEl) curEl.value = '';
         document.getElementById('enc-pass').value = '';
         document.getElementById('enc-pass-confirm').value = '';
-        toast('Vault encrypted with ChaCha20-Poly1305', 'ok');
+        toast(alreadyEncrypted ? 'Vault passphrase updated' : 'Vault encrypted with ChaCha20-Poly1305', 'ok');
         refresh();
       } catch (e) { toast(e.message, 'err'); }
     }
     async function downloadStudioBackup() {
       try {
-        const res = await api('/api/standalone/export-backup', 'POST', {});
+        const body = {};
+        if (state && state.wallet_encrypted) {
+          const passphrase = await promptStudioPassphrase('Enter your vault passphrase to export the Studio backup JSON.');
+          if (!passphrase) return;
+          body.passphrase = passphrase;
+        }
+        const res = await api('/api/standalone/export-backup', 'POST', body);
         const blob = new Blob([JSON.stringify(res, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -1338,8 +1439,10 @@
     });
 
     initTheme();
-    refresh();
-    setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+    bootstrapAuth().then(() => {
+      refresh();
+      setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+    });
   </script>
 </body>
 </html>

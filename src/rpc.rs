@@ -500,7 +500,18 @@ fn handle_http_connection(
         }
     }
 
-    let body_slice = &raw[header_end..raw.len().min(header_end + content_length)];
+    if raw.len() - header_end < content_length {
+        send_rpc_http_error(
+            stream,
+            "400 Bad Request",
+            "",
+            -32700,
+            "Incomplete HTTP request body",
+        );
+        return;
+    }
+
+    let body_slice = &raw[header_end..header_end + content_length];
     let body = String::from_utf8_lossy(body_slice).trim().to_string();
 
     let response = match serde_json::from_str::<RpcRequest>(&body) {
@@ -901,6 +912,11 @@ fn dispatch_rpc_with_locks(
             }))
         }
         "getrawtransaction" => {
+            use std::collections::HashMap;
+            use std::sync::{Mutex, OnceLock};
+            type CachedTxIndex = (Option<[u8; 32]>, HashMap<String, (usize, usize)>);
+            static TX_INDEX: OnceLock<Mutex<CachedTxIndex>> = OnceLock::new();
+
             let chain = storage.load_chain().map_err(|e| e.to_string())?;
             let txid_hex = params
                 .first()
@@ -913,18 +929,35 @@ fn dispatch_rpc_with_locks(
                 .or_else(|| params.get(1).and_then(|v| v.as_u64()).map(|n| n != 0))
                 .unwrap_or(false);
 
-            let mut found: Option<(Transaction, Option<u64>, Option<String>)> = None;
-            for b in &chain.blocks {
-                if let Some(tx) = b.transactions.iter().find(|t| t.txid_hex() == txid_hex) {
-                    found = Some((tx.clone(), Some(b.height), Some(b.hash_hex())));
-                    break;
+            let tip_hash = chain.blocks.last().map(|b| b.hash());
+            let loc = {
+                let mut cache = TX_INDEX
+                    .get_or_init(|| Mutex::new((None, HashMap::new())))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.0 != tip_hash || (cache.1.is_empty() && !chain.blocks.is_empty()) {
+                    let mut map = HashMap::new();
+                    for (bi, b) in chain.blocks.iter().enumerate() {
+                        for (ti, tx) in b.transactions.iter().enumerate() {
+                            map.insert(tx.txid_hex(), (bi, ti));
+                        }
+                    }
+                    cache.0 = tip_hash;
+                    cache.1 = map;
                 }
-            }
+                cache.1.get(&txid_hex).copied()
+            };
+            let mut found: Option<(Transaction, Option<u64>, Option<String>)> = loc.and_then(|(bi, ti)| {
+                let b = chain.blocks.get(bi)?;
+                let tx = b.transactions.get(ti)?;
+                Some((tx.clone(), Some(b.height), Some(b.hash_hex())))
+            });
             if found.is_none() {
-                for entry in chain.mempool.entries.values() {
-                    if entry.tx.txid_hex() == txid_hex {
-                        found = Some((entry.tx.clone(), None, None));
-                        break;
+                if let Ok(raw) = hex::decode(&txid_hex) {
+                    if let Ok(id) = <[u8; 32]>::try_from(raw) {
+                        if let Some(entry) = chain.mempool.entries.get(&id) {
+                            found = Some((entry.tx.clone(), None, None));
+                        }
                     }
                 }
             }
@@ -1233,11 +1266,12 @@ fn dispatch_rpc_with_locks(
                 .and_then(|v| v.as_str())
                 .ok_or("missing base64 or hex PSBT")?;
             let sign = params.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
+            let bip39_passphrase = params.get(3).and_then(|v| v.as_str()).unwrap_or("");
             let mut psbt = parse_psbt_any(psbt_str)?;
             let mut sigs_added = 0usize;
             if sign {
                 if let Some(ref phrase) = wallets.hd_mnemonic {
-                    let seed = crate::hd_wallet::mnemonic_to_seed(phrase, "")
+                    let seed = crate::hd_wallet::mnemonic_to_seed(phrase, bip39_passphrase)
                         .map_err(|e| e.to_string())?;
                     let net = storage.load_chain().map(|c| c.network).unwrap_or_default();
                     let xprv = bitcoin::bip32::Xpriv::new_master(to_bitcoin_network(net), &seed)

@@ -1351,15 +1351,68 @@ fn http_agent() -> ureq::Agent {
         .build()
 }
 
+fn strip_url_auth_and_extract_creds(url: &str) -> (String, Option<String>) {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return (url.to_string(), None);
+    };
+    let authority_end = rest
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let suffix = &rest[authority_end..];
+    if let Some((userinfo, host)) = authority.rsplit_once('@') {
+        let clean_url = format!("{scheme}://{host}{suffix}");
+        let creds = if userinfo.is_empty() {
+            None
+        } else {
+            Some(userinfo.to_string())
+        };
+        return (clean_url, creds);
+    }
+    (url.to_string(), None)
+}
+
+fn resolve_rpc_auth(url: &str) -> (String, Option<String>) {
+    let (clean_url, url_creds) = strip_url_auth_and_extract_creds(url);
+    if let Some(c) = url_creds {
+        return (clean_url, Some(c));
+    }
+    if let Ok(auth) = std::env::var("THE_COIN_RPC_AUTH") {
+        let trimmed = auth.trim();
+        if !trimmed.is_empty() {
+            return (clean_url, Some(trimmed.to_string()));
+        }
+    }
+    if let Ok(cookie_path) = std::env::var("THE_COIN_RPC_COOKIE_FILE") {
+        let path = cookie_path.trim();
+        if !path.is_empty() {
+            if let Ok(contents) = fs::read_to_string(path) {
+                let trimmed = contents.trim();
+                if !trimmed.is_empty() {
+                    return (clean_url, Some(trimmed.to_string()));
+                }
+            }
+        }
+    }
+    (clean_url, None)
+}
+
 fn rpc_call(url: &str, method: &str, params: Value) -> Result<Value, String> {
+    use base64::Engine as _;
+    let (dial_url, auth_creds) = resolve_rpc_auth(url);
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": method,
         "params": params,
     });
-    let resp: Value = http_agent()
-        .post(url)
+    let mut req = http_agent().post(&dial_url);
+    if let Some(creds) = auth_creds {
+        let creds_z = Zeroizing::new(creds);
+        let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(creds_z.as_bytes()));
+        req = req.set("Authorization", &format!("Basic {}", *encoded));
+    }
+    let resp: Value = req
         .send_json(body)
         .map_err(|e| format!("RPC {method} failed: {e}"))?
         .into_json()
@@ -2193,6 +2246,8 @@ pub fn create_rbf_bump_psbt_mut(
     let input_format = account.scheme.script_format();
 
     let mut orig_in_total: u64 = 0;
+    let mut orig_inputs_vbytes: u64 = 0;
+    let mut any_witness_in = input_format != ScriptFormat::Legacy;
     let mut used_outpoints: HashSet<([u8; 32], u32)> = HashSet::new();
     let mut new_tx_ins: Vec<bitcoin::TxIn> = Vec::with_capacity(orig_tx.input.len());
     let mut new_psbt_ins: Vec<bitcoin::psbt::Input> = Vec::with_capacity(orig_tx.input.len());
@@ -2203,6 +2258,38 @@ pub fn create_rbf_bump_psbt_mut(
         used_outpoints.insert((txid_bytes, vout));
 
         let pin = &original_psbt.inputs[idx];
+        if let Some(ref nwtx) = pin.non_witness_utxo {
+            if nwtx.compute_txid() != txin.previous_output.txid {
+                return Err(format!(
+                    "original PSBT input {idx} non_witness_utxo txid mismatch"
+                ));
+            }
+        }
+        let spk_opt = pin
+            .witness_utxo
+            .as_ref()
+            .map(|u| &u.script_pubkey)
+            .or_else(|| {
+                pin.non_witness_utxo
+                    .as_ref()
+                    .and_then(|tx| tx.output.get(vout as usize))
+                    .map(|o| &o.script_pubkey)
+            });
+        let in_fmt = match spk_opt {
+            Some(spk) if spk.is_p2tr() => ScriptFormat::Taproot,
+            Some(spk) if spk.is_p2wsh() => ScriptFormat::P2wshMultisig,
+            Some(spk) if spk.is_p2wpkh() => ScriptFormat::NativeSegwit,
+            Some(spk) if spk.is_p2sh() => ScriptFormat::NestedSegwit,
+            Some(spk) if spk.is_p2pkh() => ScriptFormat::Legacy,
+            _ => input_format,
+        };
+        if in_fmt != ScriptFormat::Legacy {
+            any_witness_in = true;
+        }
+        orig_inputs_vbytes = orig_inputs_vbytes
+            .checked_add(in_fmt.input_vbytes())
+            .ok_or_else(|| "vbytes overflow".to_string())?;
+
         let val = pin
             .witness_utxo
             .as_ref()
@@ -2256,15 +2343,18 @@ pub fn create_rbf_bump_psbt_mut(
 
     // Identify at most ONE change output: prefer the last output whose PSBT derivation path
     // lies on the internal change branch (`.../1/*`). For `ImportedWif` (which has no BIP32
-    // derivation metadata), fall back to the last output paying the account's own scriptPubKey.
-    // Every other output (including self-transfers to receive addresses) is preserved intact.
+    // derivation metadata), fall back to the last output paying the account's own scriptPubKey
+    // ONLY when there is more than one output (never cannibalizing a single-output self-transfer).
     let mut change_idx: Option<usize> = None;
     for (idx, pout) in original_psbt.outputs.iter().enumerate() {
         if psbt_output_is_change(pout) {
             change_idx = Some(idx);
         }
     }
-    if change_idx.is_none() && account.keystore == KeystoreKind::ImportedWif {
+    if change_idx.is_none()
+        && account.keystore == KeystoreKind::ImportedWif
+        && orig_tx.output.len() > 1
+    {
         let wif_spk = account.derive_address(false, 0)?.script_pubkey;
         for (idx, txout) in orig_tx.output.iter().enumerate() {
             let pout = &original_psbt.outputs[idx];
@@ -2311,10 +2401,12 @@ pub fn create_rbf_bump_psbt_mut(
         .unwrap_or(fresh_change_derived.script_pubkey.len());
     let change_out_vbytes = output_vbytes_for_script_len(change_spk_len);
 
+    let fixed_overhead: u64 = if any_witness_in { 11 } else { 10 };
     let vbytes_no_change = |n_ins: usize| -> Result<u64, String> {
-        input_format
-            .fixed_overhead_vbytes()
-            .checked_add((n_ins as u64).saturating_mul(input_format.input_vbytes()))
+        let extra_ins = n_ins.saturating_sub(orig_tx.input.len()) as u64;
+        fixed_overhead
+            .checked_add(orig_inputs_vbytes)
+            .and_then(|v| v.checked_add(extra_ins.saturating_mul(input_format.input_vbytes())))
             .and_then(|v| v.checked_add(external_out_vbytes))
             .ok_or_else(|| "vbytes overflow".to_string())
     };

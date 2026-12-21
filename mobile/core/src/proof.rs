@@ -56,6 +56,7 @@ pub(super) fn run(v: &Value) -> Result<Value> {
         map.insert(id, verification);
         return Ok(json!(id));
     }
+
     let id: u32 = arg(v, "session")?;
     if op == "proofCancel" {
         map.remove(&id)
@@ -88,9 +89,11 @@ pub(super) fn run(v: &Value) -> Result<Value> {
         return Ok(json!(s.chain.count()));
     }
 
-    let s = map
-        .remove(&id)
-        .ok_or("Header verification session expired")?;
+    if op != "proof" {
+        return Err("Unknown proof operation".into());
+    }
+
+    // Validate proof payload schema before removing the session so malformed calls do not destroy it.
     let p = &v["proof"];
     let path = p["steps"].as_array().ok_or("Missing Merkle path")?;
     if path.len() > 64 {
@@ -108,10 +111,16 @@ pub(super) fn run(v: &Value) -> Result<Value> {
             sibling_hash: hash(string(step, "hash")?)?,
         });
     }
+    let txid = hash(string(v, "txid")?)?;
+    let merkle_root = hash(string(p, "merkle_root")?)?;
+
+    let s = map
+        .remove(&id)
+        .ok_or("Header verification session expired")?;
     let proof = MerkleProof {
-        txid: hash(string(v, "txid")?)?,
+        txid,
         block_hash: s.block_hash,
-        merkle_root: hash(string(p, "merkle_root")?)?,
+        merkle_root,
         steps,
     };
     Ok(json!(
@@ -188,6 +197,10 @@ mod tests {
             run(&json!({"op": "proofPage", "session": s2, "from": 1, "headers": [&h1_hex]})).unwrap(),
             json!(2)
         );
+
+        // Unknown op and malformed proof schema must fail without consuming the session.
+        assert!(run(&json!({"op": "bogusOp", "session": s1})).is_err());
+        assert!(run(&json!({"op": "proof", "session": s1, "proof": {}})).is_err());
 
         // Both sessions verify independently without clobbering each other.
         assert_eq!(

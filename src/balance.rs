@@ -455,7 +455,7 @@ pub fn discover_hd_wallets(
         .hd_mnemonic
         .as_deref()
         .ok_or_else(|| "no HD mnemonic initialized".to_string())?;
-    let seed = mnemonic_to_seed_zeroizing(phrase, "").map_err(|e| e.to_string())?;
+    let seed = mnemonic_to_seed_zeroizing(phrase, &store.hd_passphrase).map_err(|e| e.to_string())?;
     let master = ExtendedPrivateKey::from_seed(&*seed).map_err(|e| e.to_string())?;
 
     // Collect every script_pubkey that has ever appeared on chain or in mempool (encoded as bytes).
@@ -502,18 +502,42 @@ pub fn discover_hd_wallets(
                     Some(format!("Recovered {kind_label}{branch_label} #{idx}")),
                     addr_type,
                     network,
-                    Some(path),
+                    Some(path.clone()),
                 )
                 .map_err(|e| e.to_string())?;
                 let spk_bytes = w
                     .script_pubkey()
                     .map_err(|e| e.to_string())?
                     .to_bytes();
+                let mut matched_any = false;
                 if active_scripts.contains(&spk_bytes) {
                     if !store.wallets.contains_key(&w.address) {
                         store.wallets.insert(w.address.clone(), w);
                     }
                     discovered += 1;
+                    matched_any = true;
+                }
+                if addr_type == AddressType::Taproot {
+                    let legacy_tr = Wallet::from_private_key_untweaked_taproot(
+                        child.key,
+                        Some(format!("Recovered Legacy Taproot{branch_label} #{idx}")),
+                        network,
+                        Some(path),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let legacy_spk = legacy_tr
+                        .script_pubkey()
+                        .map_err(|e| e.to_string())?
+                        .to_bytes();
+                    if active_scripts.contains(&legacy_spk) {
+                        if !store.wallets.contains_key(&legacy_tr.address) {
+                            store.wallets.insert(legacy_tr.address.clone(), legacy_tr);
+                        }
+                        discovered += 1;
+                        matched_any = true;
+                    }
+                }
+                if matched_any {
                     if change == 0 {
                         highest_index = Some(highest_index.map_or(idx, |h| h.max(idx)));
                     }
