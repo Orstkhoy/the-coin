@@ -1,4 +1,4 @@
-# The Coin (`COIN`) v0.8.3
+# The Coin (`COIN`) v0.8.4
 
 A full-featured, ultra-scarce, fair-launch Bitcoin-architecture Layer-1 cryptocurrency built from scratch in Rust — with a **non-custodial iOS & Android LedgerHQ Mobile Wallet (`mobile/`)**, a **native Kotlin + Jetpack Compose Android Miner & Wallet App (`android/`)**, standalone **Desktop Miner & Wallet (`the-coin-miner`)**, **The Coin Studio (`the-coin-wallet`)**, and **Core Full Node & Zero-Knowledge Block Explorer (`the-coin`)**.
 
@@ -132,6 +132,8 @@ cd android
 ---
 
 ## Release History
+
+- **`v0.8.4`** — Full two-round deep security & parity audit remediation across 49 files: added `COPY web ./web` to `Dockerfile`, unified cross-app BIP-341 Taproot (`coin1p...`) derivation & canonical BIP-143/BIP-341/Legacy signing, closed post-activation `verify_private_digest` fallback (`verify_upgraded_input_with_prevouts`), shared SigOps/annex accounting & $O(1)$ Script conditional tracking, added incremental `redb` mempool persistence & P2P proxy/DoS protections, added JSON-RPC Basic Auth in Rust & Mobile, added mixed-script PSBT fee sizing & APDU OOM bounds, added one-time desktop `?boot=` auth bootstrap + vault passphrase re-authentication, hardened Android AES-GCM AAD & Send confirmation, and hardened Mobile BLE mutex, header caching, UTXO filtering, and onboarding recovery.
 
 - **`v0.8.3`** — Organized embedded web UIs into `web/`, fixed verified UI bugs & inconsistencies across Explorer, Desktop Miner, Desktop Studio, Native Android, and Expo Mobile, and simplified wallet backup/setup (one-click `.json` backup export in Miner & Studio + Confirm Passphrase guard + Studio `POST /api/standalone/export-backup`).
 
