@@ -2090,12 +2090,12 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             let b39 = ctx.bip39_passphrase.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match ctx.load_vault_locked(&vlock) {
                 Ok(mut vault) => {
-                    if let Some(ref existing) = vault.master_mnemonic {
+                    if vault.master_mnemonic.is_some() {
                         send_json(
                             stream,
                             "200 OK",
                             &json!({
-                                "mnemonic": existing,
+                                "mnemonic": serde_json::Value::Null,
                                 "fingerprint": vault.master_fingerprint,
                                 "existing": true,
                             }),
@@ -2876,6 +2876,25 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             let _wlock = ctx.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
             let already_encrypted =
                 ctx.storage.is_wallet_encrypted() || StandaloneVault::is_encrypted(&ctx.wallet_dir);
+            if already_encrypted {
+                let backoff = ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(until) = backoff.1 {
+                    let now = Instant::now();
+                    if now < until {
+                        let wait = until.duration_since(now).as_secs().max(1);
+                        req.passphrase.zeroize();
+                        if let Some(ref mut cp) = req.current_passphrase {
+                            cp.zeroize();
+                        }
+                        send_json(
+                            stream,
+                            "429 Too Many Requests",
+                            &json!({ "error": format!("Too many failed passphrase attempts; retry in {wait}s") }),
+                        );
+                        return;
+                    }
+                }
+            }
             let mut cur_pass: Option<String> = if already_encrypted {
                 let Some(supplied) = req.current_passphrase.take().filter(|s| !s.is_empty()) else {
                     req.passphrase.zeroize();
@@ -2901,6 +2920,12 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     if let Some(ref mut cp) = cur_pass {
                         cp.zeroize();
                     }
+                    if already_encrypted {
+                        let mut backoff = ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner());
+                        backoff.0 = backoff.0.saturating_add(1);
+                        let delay_secs = 1u64 << backoff.0.min(6);
+                        backoff.1 = Some(Instant::now() + Duration::from_secs(delay_secs));
+                    }
                     let status = if already_encrypted { "401 Unauthorized" } else { "400 Bad Request" };
                     send_json(stream, status, &json!({ "error": e }));
                     return;
@@ -2913,11 +2938,20 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     if let Some(ref mut cp) = cur_pass {
                         cp.zeroize();
                     }
+                    if already_encrypted {
+                        let mut backoff = ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner());
+                        backoff.0 = backoff.0.saturating_add(1);
+                        let delay_secs = 1u64 << backoff.0.min(6);
+                        backoff.1 = Some(Instant::now() + Duration::from_secs(delay_secs));
+                    }
                     let status = if already_encrypted { "401 Unauthorized" } else { "400 Bad Request" };
                     send_json(stream, status, &json!({ "error": e.to_string() }));
                     return;
                 }
             };
+            if already_encrypted {
+                *ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner()) = (0, None);
+            }
             if let Some(ref mut cp) = cur_pass {
                 cp.zeroize();
             }
@@ -2993,8 +3027,8 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             let wlock = ctx.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
             match ctx.load_wallets_locked(&wlock) {
                 Ok(mut store) => {
-                    if let Some(ref existing) = store.hd_mnemonic {
-                        send_json(stream, "200 OK", &json!({ "mnemonic": existing, "existing": true }));
+                    if store.hd_mnemonic.is_some() {
+                        send_json(stream, "200 OK", &json!({ "mnemonic": serde_json::Value::Null, "existing": true }));
                         return;
                     }
                     match store.init_hd_seed(None, 12) {

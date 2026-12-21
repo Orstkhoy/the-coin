@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -158,6 +158,28 @@ fn allow_ip(map: &mut HashMap<String, (Instant, u32)>, ip: &str) -> bool {
     }
 }
 
+#[derive(Default)]
+struct ExplorerResponseCache {
+    key: (String, u64, usize, String),
+    status_json: Option<Value>,
+    metrics_text: Option<String>,
+}
+
+static EXPLORER_CACHE: OnceLock<Mutex<ExplorerResponseCache>> = OnceLock::new();
+
+fn chain_cache_key(chain: &Blockchain) -> (String, u64, usize, String) {
+    let tip = chain.tip().ok().map(Block::hash_hex).unwrap_or_default();
+    let height = chain.height();
+    let mp_len = chain.mempool.len();
+    let mp_first = chain
+        .mempool
+        .transactions()
+        .first()
+        .map(|t| hex::encode(t.txid()))
+        .unwrap_or_default();
+    (tip, height, mp_len, mp_first)
+}
+
 fn with_chain<T, F>(
     storage: &Storage,
     shared_state: Option<&Arc<Mutex<Blockchain>>>,
@@ -250,6 +272,15 @@ fn handle_request_full(
     let mut expect_continue = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding") {
+                send_json_opts(
+                    stream,
+                    "400 Bad Request",
+                    &json!({ "error": "Transfer-Encoding is not supported; send Content-Length" }),
+                    is_head,
+                );
+                return;
+            }
             if k.trim().eq_ignore_ascii_case("content-length") {
                 if content_length.is_some() {
                     send_json_opts(
@@ -444,15 +475,31 @@ fn handle_request_full(
         "/" | "/index.html" => {
             send_http(stream, "200 OK", "text/html; charset=utf-8", EXPLORER_HTML);
         }
-        "/metrics" => match with_chain(storage, shared_state, build_prometheus_metrics) {
-            Ok(body) => send_http(
-                stream,
-                "200 OK",
-                "text/plain; version=0.0.4; charset=utf-8",
-                &body,
-            ),
-            Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
-        },
+        "/metrics" => {
+            let res = with_chain(storage, shared_state, |chain| {
+                let key = chain_cache_key(chain);
+                let cache = EXPLORER_CACHE.get_or_init(|| Mutex::new(ExplorerResponseCache::default()));
+                let mut c = lock_unpoisoned(cache);
+                if c.key != key {
+                    *c = ExplorerResponseCache { key, ..Default::default() };
+                }
+                if let Some(ref hit) = c.metrics_text {
+                    return hit.clone();
+                }
+                let built = build_prometheus_metrics(chain);
+                c.metrics_text = Some(built.clone());
+                built
+            });
+            match res {
+                Ok(body) => send_http(
+                    stream,
+                    "200 OK",
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    &body,
+                ),
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
+            }
+        }
         "/api/headers" => {
             let query = raw_path.split_once('?').map_or("", |(_, query)| query);
             let mut start = 0usize;
@@ -485,10 +532,26 @@ fn handle_request_full(
                 Err(e) => send_json(stream, "500 Internal Server Error", &json!({"error": e})),
             }
         }
-        "/api/status" => match with_chain(storage, shared_state, build_status) {
-            Ok(v) => send_json(stream, "200 OK", &v),
-            Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
-        },
+        "/api/status" => {
+            let res = with_chain(storage, shared_state, |chain| {
+                let key = chain_cache_key(chain);
+                let cache = EXPLORER_CACHE.get_or_init(|| Mutex::new(ExplorerResponseCache::default()));
+                let mut c = lock_unpoisoned(cache);
+                if c.key != key {
+                    *c = ExplorerResponseCache { key, ..Default::default() };
+                }
+                if let Some(ref hit) = c.status_json {
+                    return hit.clone();
+                }
+                let built = build_status(chain);
+                c.status_json = Some(built.clone());
+                built
+            });
+            match res {
+                Ok(v) => send_json(stream, "200 OK", &v),
+                Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
+            }
+        }
         "/api/network-params" => {
             match with_chain(storage, shared_state, |chain| currency_spec_json(chain.network)) {
                 Ok(v) => send_json(stream, "200 OK", &v),

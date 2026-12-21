@@ -1772,7 +1772,8 @@
           const tdLink = document.createElement("td");
           const a = document.createElement("a");
           a.className = "link";
-          a.href = state.explorer_url.replace(/\/+$/, "") + "/?q=" + encodeURIComponent(String(b.height));
+          const safeBase = /^https?:\/\//i.test(state.explorer_url || "") ? state.explorer_url.replace(/\/+$/, "") : "";
+          a.href = safeBase ? safeBase + "/?q=" + encodeURIComponent(String(b.height)) : "#";
           a.target = "_blank";
           a.rel = "noopener";
           a.textContent = "Explorer";
@@ -1808,7 +1809,7 @@
 
         document.getElementById("badge-network").textContent = (s.network || "MAINNET").toUpperCase();
         document.getElementById("badge-height").textContent = `Height #${formatInt(s.height)}`;
-        document.getElementById("link-explorer").href = s.explorer_url;
+        document.getElementById("link-explorer").href = /^https?:\/\//i.test(s.explorer_url || "") ? s.explorer_url : "#";
         document.getElementById("footer-data-dir").textContent = `Data: ${s.data_dir}`;
 
         const dot = document.getElementById("peer-dot");
@@ -2121,7 +2122,7 @@
         if (!secretVal) return;
         const payload = {
           app: "the-coin-miner",
-          version: "0.8.4",
+          version: "0.8.5",
           network: (lastState && lastState.network) || "mainnet",
           exported_at: new Date().toISOString(),
           kind: titleVal,
@@ -2136,7 +2137,7 @@
         document.body.appendChild(a);
         a.click();
         a.remove();
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
         toast("Saved wallet backup JSON file", "ok");
       });
 
@@ -2150,8 +2151,16 @@
         });
       }
 
+      let secretClipClearTimer = null;
       document.getElementById("btn-copy-secret").addEventListener("click", () => {
-        copyText(document.getElementById("dlg-secret-value").textContent, "Secret copied to clipboard");
+        const val = document.getElementById("dlg-secret-value").textContent;
+        copyText(val, "Secret copied to clipboard (clears in 45s)");
+        if (secretClipClearTimer) clearTimeout(secretClipClearTimer);
+        secretClipClearTimer = setTimeout(() => {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText("").catch(() => {});
+          }
+        }, 45000);
       });
 
       // Log In / Restore & Import
@@ -2367,6 +2376,10 @@
 
       document.getElementById("send-form").addEventListener("submit", async (e) => {
         e.preventDefault();
+        const payload = buildSendPayload();
+        if (!confirm(`Sign and broadcast transaction?\n\nTo: ${payload.to}\nAmount: ${payload.amount} COIN\nFee: ${payload.fee} COIN`)) {
+          return;
+        }
         const btn = document.getElementById("btn-send-submit");
         const errBox = document.getElementById("send-error");
         const outBox = document.getElementById("send-result");
@@ -2374,7 +2387,7 @@
         errBox.hidden = true;
         outBox.hidden = true;
         try {
-          const res = await api("/api/send", "POST", buildSendPayload());
+          const res = await api("/api/send", "POST", payload);
           const ackLine = res.peer_ack
             ? `${res.peer_accepted ? "Accepted by peer" : "Peer warning"}: ${res.peer_ack}`
             : "Queued in local mempool";

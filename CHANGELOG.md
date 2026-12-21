@@ -2,6 +2,20 @@
 
 All notable changes to **The Coin (`COIN`)** are documented in this file.
 
+## [0.8.5] - 2026-12-21
+
+### Security & Hardening
+- **Desktop Vault Export Gating**: Stopped returning plaintext existing mnemonics from `POST /api/standalone/init`, `POST /api/wallets/init-hd`, and `POST /api/wallets/quick-setup`; all secret reads now require the passphrase-verified export endpoints.
+- **Passphrase Rotation Backoff**: Enforced exponential `unlock_backoff` on `current_passphrase` verification in `POST /api/wallets/encrypt` across both `the-coin-wallet` and `the-coin-miner`.
+- **Mobile RPC Credential Storage**: Moved `rpcAuth` Basic Auth credentials out of plaintext `AsyncStorage` into hardware-backed `react-native-keychain` (`org.thecoin.wallet.rpc.<network>`) with automatic one-time migration.
+- **Android Vault & Transport Hardening**: Added AAD binding (`ks|<version>|<iv>`) to Android Keystore AES-GCM envelopes, restricted non-AAD passphrase fallback strictly to `version == null` legacy envelopes, made `WalletVault.isEncrypted()` fail closed on parse/IO error, disabled `OkHttpClient` redirects in `ExplorerClient`, and stopped background CPU mining in `MainActivity.onStop()`.
+- **CI/CD Supply Chain**: Pinned all GitHub Actions in `ci.yml` and `release.yml` to immutable 40-character commit SHAs and pinned `cargo-ndk` to `3.5.4`.
+
+### Reliability & Protocol
+- **Core P2P & RPC**: Routed fork-recovery `GetAddr` polling through `connect_with_timeout_for_network` (fixing DNS seed resolution and SSRF checks), paginated `GetHeaders`/`GetBlocks` before cloning under lock, removed dead single-shot proxy counter, rejected `Transfer-Encoding` in RPC & Explorer HTTP parsers, enforced `MAX_SUBMITBLOCK_TXS` on JSON `submitblock`, and propagated `load_chain()` errors in `walletprocesspsbt`.
+- **Explorer Caching**: Added `(tip_hash, height, mempool)` response caching for `/api/status` and `/metrics` to mitigate uncached polling DoS.
+- **Wallets, Ledger & Web UIs**: Made `Wallet::sign_schnorr` fail closed on Taproot key parity mismatch, fixed `cost_of_change` script format in `coin_select.rs`, bounded varint allocations in software Ledger APDU handlers, hardened `.lock().unwrap()` sites in `the-coin-miner`, added send confirmation prompts and clipboard auto-clear in desktop web UIs, validated `explorer_url` scheme, deferred `URL.revokeObjectURL`, added `healthcheckPath` to `railway.json`/`render.yaml`, and synced `CoinEngine.podspec` to `0.8.5`.
+
 ## [0.8.4] - 2026-12-21
 
 ### Full Two-Round Security, Consensus & Cross-App Parity Remediation

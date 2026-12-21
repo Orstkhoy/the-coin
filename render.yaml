@@ -1,8 +1,12 @@
+# Note: Render's free plan uses ephemeral storage and wipes /data on restart or redeploy.
+# For a stateful public seed node, upgrade to a paid plan with a persistent disk mounted at /data
+# (or deploy on Railway with a mounted /data volume).
 services:
   - type: web
     name: the-coin-mainnet
     runtime: docker
     plan: free
+    healthCheckPath: /api/status
     envVars:
       - key: PORT
         value: "8080"

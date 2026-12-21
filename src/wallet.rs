@@ -198,7 +198,7 @@ impl Wallet {
                     }
                 }
             }
-            return sign_schnorr(&tweaked_sk, msg_hash);
+            return Err(CryptoError::InvalidPublicKey);
         }
         sign_schnorr(&privkey, msg_hash)
     }

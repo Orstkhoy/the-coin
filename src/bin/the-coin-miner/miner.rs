@@ -74,7 +74,7 @@ impl MinerState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut logs = self.logs.lock().unwrap();
+        let mut logs = self.logs.lock().unwrap_or_else(|e| e.into_inner());
         if logs.len() >= 140 {
             logs.pop_front();
         }
@@ -91,7 +91,7 @@ impl MinerState {
         if hps > prev_peak {
             self.peak_hashrate_hps.store(hps, Ordering::Relaxed);
         }
-        let mut hist = self.hashrate_history.lock().unwrap();
+        let mut hist = self.hashrate_history.lock().unwrap_or_else(|e| e.into_inner());
         if hist.len() >= 60 {
             hist.pop_front();
         }
@@ -101,7 +101,7 @@ impl MinerState {
     /// Atomically start a new mining session with a monotonic `session_id` and dedicated `stop_flag`.
     /// Returns `None` if a session is already marked running.
     pub fn start_session(&self) -> Option<(u64, Arc<AtomicBool>)> {
-        let mut guard = self.current_stop_flag.lock().unwrap();
+        let mut guard = self.current_stop_flag.lock().unwrap_or_else(|e| e.into_inner());
         if self.running.load(Ordering::SeqCst) {
             return None;
         }
@@ -114,7 +114,7 @@ impl MinerState {
 
     /// Cancel only the currently active mining session (if any).
     pub fn stop_session(&self) {
-        let mut guard = self.current_stop_flag.lock().unwrap();
+        let mut guard = self.current_stop_flag.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(flag) = guard.take() {
             flag.store(true, Ordering::SeqCst);
         }
@@ -124,7 +124,7 @@ impl MinerState {
 
     /// Called when a mining loop exits. Clears `running` ONLY if no newer session has started.
     pub fn finish_session(&self, session_id: u64) {
-        let mut guard = self.current_stop_flag.lock().unwrap();
+        let mut guard = self.current_stop_flag.lock().unwrap_or_else(|e| e.into_inner());
         if self.active_session.load(Ordering::SeqCst) == session_id {
             *guard = None;
             self.running.store(false, Ordering::SeqCst);
@@ -254,17 +254,17 @@ pub fn run_miner_loop(
             .threads
             .load(Ordering::Relaxed)
             .clamp(1, miner.max_threads as u64) as usize;
-        let payout = miner.payout_address.lock().unwrap().clone();
+        let payout = miner.payout_address.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         // 1. Sync with seed peer WITHOUT holding the chain mutex across network I/O.
         if let Some(ref p) = peer {
-            let mut working_copy = chain.lock().unwrap().clone();
+            let mut working_copy = chain.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match sync_from_peer(p, &mut working_copy) {
                 Ok(true) => {
                     peer_connected.store(true, Ordering::Relaxed);
                     let new_h = working_copy.height();
                     {
-                        let mut guard = chain.lock().unwrap();
+                        let mut guard = chain.lock().unwrap_or_else(|e| e.into_inner());
                         if working_copy.total_chainwork() > guard.total_chainwork() {
                             *guard = working_copy;
                             let _ = storage.save_chain(&guard);
@@ -284,7 +284,7 @@ pub fn run_miner_loop(
             if let Ok(txs) = fetch_peer_mempool(p, network) {
                 if !txs.is_empty() {
                     let added = {
-                        let mut guard = chain.lock().unwrap();
+                        let mut guard = chain.lock().unwrap_or_else(|e| e.into_inner());
                         let n = absorb_transactions(&mut guard, txs);
                         if n > 0 {
                             let _ = storage.save_chain(&guard);
@@ -302,7 +302,7 @@ pub fn run_miner_loop(
         }
 
         let (template, coinbase_reward, local_work) = {
-            let guard = chain.lock().unwrap();
+            let guard = chain.lock().unwrap_or_else(|e| e.into_inner());
 
             let Ok(tip) = guard.tip() else {
                 miner.log("err", "Blockchain has no tip — stopping miner.");
@@ -435,7 +435,7 @@ pub fn run_miner_loop(
                             hdr.nonce = nonce;
                             // Double-check against canonical header hash before declaring victory.
                             if hdr.has_valid_pow() && !round_done.swap(true, Ordering::SeqCst) {
-                                *winner.lock().unwrap() = Some(hdr);
+                                *winner.lock().unwrap_or_else(|e| e.into_inner()) = Some(hdr);
                             }
                             round_hashes.fetch_add(done_in_batch, Ordering::Relaxed);
                             total_hashes.fetch_add(done_in_batch, Ordering::Relaxed);
@@ -491,7 +491,7 @@ pub fn run_miner_loop(
             continue;
         }
 
-        let Some(winning_hdr) = winner.lock().unwrap().take() else {
+        let Some(winning_hdr) = winner.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             break; // Stopped cleanly by user
         };
 
@@ -502,7 +502,7 @@ pub fn run_miner_loop(
 
         // 4. Append locally, save to redb, and broadcast to public Mainnet seed.
         let append_ok = {
-            let mut guard = chain.lock().unwrap();
+            let mut guard = chain.lock().unwrap_or_else(|e| e.into_inner());
             match guard.append_block(mined_block.clone()) {
                 Ok(()) => {
                     let _ = storage.save_chain(&guard);

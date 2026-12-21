@@ -1342,7 +1342,7 @@
         document.body.appendChild(a);
         a.click();
         a.remove();
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
         toast('Saved Studio wallet backup JSON', 'ok');
       } catch (e) { toast(e.message, 'err'); }
     }
@@ -1400,6 +1400,9 @@
         const fee = document.getElementById('send-fee').value.trim() || '0.001';
         const rbf = document.getElementById('send-rbf').checked;
         const memo = document.getElementById('send-memo').value.trim() || null;
+        if (!confirm(`Broadcast transaction?\n\nTo: ${to}\nAmount: ${amount} COIN\nFee: ${fee} COIN`)) {
+          return;
+        }
         const res = await api('/api/send', 'POST', { from, to, amount, fee, rbf, memo });
         toast('Sent! TXID: ' + (res.txid || '').slice(0, 14) + '…', 'ok');
         refresh();

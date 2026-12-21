@@ -346,6 +346,16 @@ fn handle_http_connection(
         };
         let key = name.trim();
         let val = val.trim();
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            send_rpc_http_error(
+                stream,
+                "400 Bad Request",
+                "",
+                -32600,
+                "Transfer-Encoding is not supported; send Content-Length",
+            );
+            return;
+        }
         if key.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 send_rpc_http_error(
@@ -1273,7 +1283,10 @@ fn dispatch_rpc_with_locks(
                 if let Some(ref phrase) = wallets.hd_mnemonic {
                     let seed = crate::hd_wallet::mnemonic_to_seed(phrase, bip39_passphrase)
                         .map_err(|e| e.to_string())?;
-                    let net = storage.load_chain().map(|c| c.network).unwrap_or_default();
+                    let net = storage
+                        .load_chain()
+                        .map_err(|e| format!("failed to load chain to determine network: {e}"))?
+                        .network;
                     let xprv = bitcoin::bip32::Xpriv::new_master(to_bitcoin_network(net), &seed)
                         .map_err(|e| e.to_string())?;
                     sigs_added += crate::ledger::psbt_signer::sign_psbt_with_xpriv(&mut psbt, &xprv)?;
@@ -1357,6 +1370,9 @@ fn decode_submitted_block(hex_data: &str, default_height: u64) -> Result<Block, 
 
     let raw = hex::decode(hex_data.trim()).map_err(|e| format!("invalid block hex: {e}"))?;
     if let Ok(block) = serde_json::from_slice::<Block>(&raw) {
+        if block.transactions.is_empty() || block.transactions.len() as u64 > MAX_SUBMITBLOCK_TXS {
+            return Err(format!("invalid block tx count: {}", block.transactions.len()));
+        }
         return Ok(block);
     }
     // Fallback: 88-byte BlockHeader + Bitcoin CompactSize tx count + consensus-encoded Bitcoin txs

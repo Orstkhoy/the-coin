@@ -100,6 +100,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         viewModel.setForeground(false)
+        viewModel.stopMining()
         if (viewModel.ui.value.vaultEncrypted && viewModel.ui.value.vaultUnlocked) {
             viewModel.lockVault()
         }

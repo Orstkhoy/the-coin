@@ -540,7 +540,11 @@ impl SoftwareLedgerDevice {
 
         if cmd.ins == BitcoinCommandCode::SignPSBT as u8 {
             let mut s = cmd.data.as_slice();
-            let global_n = decode_varint(&mut s)? as usize;
+            let global_n = usize::try_from(decode_varint(&mut s)?)
+                .map_err(|_| "global_n overflow".to_string())?;
+            if global_n > 4096 {
+                return Err(format!("global_n {global_n} exceeds maximum 4096"));
+            }
             if s.len() < 64 {
                 return Ok((StatusWord::WrongDataLength, Vec::new()));
             }
@@ -550,7 +554,11 @@ impl SoftwareLedgerDevice {
             global_vals_root.copy_from_slice(&s[32..64]);
             s = &s[64..];
 
-            let n_inputs = decode_varint(&mut s)? as usize;
+            let n_inputs = usize::try_from(decode_varint(&mut s)?)
+                .map_err(|_| "n_inputs overflow".to_string())?;
+            if n_inputs > 4096 {
+                return Err(format!("n_inputs {n_inputs} exceeds maximum 4096"));
+            }
             if s.len() < 32 {
                 return Ok((StatusWord::WrongDataLength, Vec::new()));
             }
@@ -558,7 +566,11 @@ impl SoftwareLedgerDevice {
             inputs_root.copy_from_slice(&s[..32]);
             s = &s[32..];
 
-            let n_outputs = decode_varint(&mut s)? as usize;
+            let n_outputs = usize::try_from(decode_varint(&mut s)?)
+                .map_err(|_| "n_outputs overflow".to_string())?;
+            if n_outputs > 4096 {
+                return Err(format!("n_outputs {n_outputs} exceeds maximum 4096"));
+            }
             if s.len() < 32 + 32 + 32 {
                 return Ok((StatusWord::WrongDataLength, Vec::new()));
             }
@@ -817,9 +829,10 @@ impl SoftwareLedgerDevice {
                     desc_hash.copy_from_slice(&rest[..32]);
                     rest = &rest[32..];
                     let _ = desc_len;
-                    let n_keys = decode_varint(&mut rest)? as usize;
-                    if n_keys == 0 {
-                        return Err("wallet policy has 0 keys".into());
+                    let n_keys = usize::try_from(decode_varint(&mut rest)?)
+                        .map_err(|_| "n_keys overflow".to_string())?;
+                    if n_keys == 0 || n_keys > 64 {
+                        return Err(format!("wallet policy key count {n_keys} out of range 1..=64"));
                     }
                     if rest.len() != 32 {
                         return Err("missing keys root".into());
@@ -853,7 +866,11 @@ impl SoftwareLedgerDevice {
                     let desc = String::from_utf8(rest[..desc_len].to_vec())
                         .map_err(|e| e.to_string())?;
                     rest = &rest[desc_len..];
-                    let n_keys = decode_varint(&mut rest)? as usize;
+                    let n_keys = usize::try_from(decode_varint(&mut rest)?)
+                        .map_err(|_| "n_keys overflow".to_string())?;
+                    if n_keys == 0 || n_keys > 64 {
+                        return Err(format!("wallet policy key count {n_keys} out of range 1..=64"));
+                    }
                     if rest.len() != 32 {
                         return Err("missing V1 keys root".into());
                     }
@@ -861,9 +878,6 @@ impl SoftwareLedgerDevice {
                     keys_root.copy_from_slice(rest);
                     let change = sess.target_count != 0;
                     let addr_idx = sess.global_n as u32;
-                    if n_keys == 0 {
-                        return Err("wallet policy has 0 keys".into());
-                    }
                     sess.phase = SessionPhase::GetWalletKeys {
                         version,
                         name,
@@ -891,9 +905,10 @@ impl SoftwareLedgerDevice {
                     return Err("truncated V2 descriptor hash".into());
                 }
                 rest = &rest[32..];
-                let n_keys = decode_varint(&mut rest)? as usize;
-                if n_keys == 0 {
-                    return Err("wallet policy has 0 keys".into());
+                let n_keys = usize::try_from(decode_varint(&mut rest)?)
+                    .map_err(|_| "n_keys overflow".to_string())?;
+                if n_keys == 0 || n_keys > 64 {
+                    return Err(format!("wallet policy key count {n_keys} out of range 1..=64"));
                 }
                 if rest.len() != 32 {
                     return Err("missing keys root".into());

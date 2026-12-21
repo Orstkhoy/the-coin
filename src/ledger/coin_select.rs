@@ -202,9 +202,8 @@ fn select_coins_bnb(
     let fixed_size = input_format.fixed_overhead_vbytes();
     let one_output_size = change_format.output_vbytes();
     let signed_utxo_size = input_format.input_vbytes();
-
     let change_size = one_output_size;
-    let signed_change_size = signed_utxo_size;
+    let signed_change_size = change_format.input_vbytes();
     let effective_fees = fee_per_vb as i128;
     let change_vbytes = signed_change_size
         .checked_add(change_size)

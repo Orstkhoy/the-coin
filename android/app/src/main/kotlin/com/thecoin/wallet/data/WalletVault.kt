@@ -98,7 +98,7 @@ class WalletVault(
         if (!vaultFile.exists()) return false
         return runCatching {
             json.decodeFromString<EncryptedEnvelope>(vaultFile.readText()).encrypted
-        }.getOrDefault(false)
+        }.getOrDefault(true)
     }
 
     @Synchronized
@@ -436,15 +436,20 @@ class WalletVault(
         keyGenerator.generateKey()
     }.getOrNull()
 
+    private fun buildKeystoreAad(version: Int, ivHex: String): ByteArray =
+        "ks|$version|$ivHex".toByteArray(Charsets.UTF_8)
+
     private fun encryptWithKeystore(data: VaultData, key: SecretKey): EncryptedEnvelope {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key)
+        val ivHex = cipher.iv.toHex()
+        cipher.updateAAD(buildKeystoreAad(CURRENT_ENVELOPE_VERSION, ivHex))
         val ct = cipher.doFinal(json.encodeToString(data).toByteArray(Charsets.UTF_8))
         return EncryptedEnvelope(
             version = CURRENT_ENVELOPE_VERSION,
             encrypted = false,
             keystoreEncrypted = true,
-            ivHex = cipher.iv.toHex(),
+            ivHex = ivHex,
             ciphertextHex = ct.toHex(),
         )
     }
@@ -452,12 +457,22 @@ class WalletVault(
     private fun decryptWithKeystore(env: EncryptedEnvelope): VaultData {
         val key = getOrCreateKeystoreKey()
             ?: error("Android Keystore key unavailable to decrypt vault")
-        val iv = requireNotNull(env.ivHex).hexToBytes()
+        val ivHex = requireNotNull(env.ivHex)
+        val iv = ivHex.hexToBytes()
         val ct = requireNotNull(env.ciphertextHex).hexToBytes()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-        val plain = cipher.doFinal(ct).toString(Charsets.UTF_8)
-        return json.decodeFromString(plain)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            cipher.updateAAD(buildKeystoreAad(env.version ?: CURRENT_ENVELOPE_VERSION, ivHex))
+            val plain = cipher.doFinal(ct).toString(Charsets.UTF_8)
+            json.decodeFromString(plain)
+        } catch (_: AEADBadTagException) {
+            // Allow one-time legacy Keystore decrypt for envelopes created before Keystore AAD binding.
+            val fallback = Cipher.getInstance("AES/GCM/NoPadding")
+            fallback.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            val plain = fallback.doFinal(ct).toString(Charsets.UTF_8)
+            json.decodeFromString(plain)
+        }
     }
 
     private fun deriveAesKey(passphrase: String, salt: ByteArray, iterations: Int): SecretKeySpec {
@@ -515,8 +530,9 @@ class WalletVault(
             cipher.updateAAD(aad)
             val plain = cipher.doFinal(ct).toString(Charsets.UTF_8)
             DecryptResult(json.decodeFromString(plain), usedAad = true)
-        } catch (_: AEADBadTagException) {
-            // Legacy envelopes saved before AAD binding unlock seamlessly once and auto-upgrade on save.
+        } catch (e: AEADBadTagException) {
+            if (env.version != null) throw e
+            // Legacy envelopes saved before AAD binding (version == null) unlock once and auto-upgrade on save.
             val fallbackCipher = Cipher.getInstance("AES/GCM/NoPadding")
             fallbackCipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
             val plain = fallbackCipher.doFinal(ct).toString(Charsets.UTF_8)

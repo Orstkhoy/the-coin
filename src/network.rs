@@ -1054,13 +1054,12 @@ pub fn run_node_with_state_and_relay(
                             "[P2P] Fork-recovery sync adopted heavier chain from {peer} (height={h})"
                         );
                     }
-                    if let Ok(mut s) = TcpStream::connect_timeout(
-                        &peer.parse().unwrap_or_else(|_| ([0, 0, 0, 0], 0).into()),
-                        Duration::from_secs(3),
-                    ) {
+                    let net = lock_unpoisoned(&sync_state).network;
+                    if let Ok(mut s) =
+                        connect_with_timeout_for_network(&peer, Duration::from_secs(3), net)
+                    {
                         let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
                         let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
-                        let net = lock_unpoisoned(&sync_state).network;
                         if send_message(&mut s, &P2pMessage::GetAddr, net).is_ok() {
                             if let Ok(P2pMessage::Addr(addrs)) = read_message(&mut s, net) {
                                 let mut kp = lock_unpoisoned(&sync_peers);
@@ -1166,10 +1165,6 @@ pub fn run_node_with_state_and_relay(
         thread::spawn(move || {
             let _conn_guard = guard;
             let local_score = std::cell::Cell::new(0u32);
-            let conn_rate_start = Instant::now();
-            let conn_msg_count = std::cell::Cell::new(0u32);
-            const MAX_PROXY_MSGS_PER_CONN_WINDOW: u32 = 30;
-            const PROXY_WINDOW_SECS: u64 = 10;
 
             let record_misbehavior = |points: u32| -> bool {
                 let next_local = local_score.get().saturating_add(points);
@@ -1214,16 +1209,6 @@ pub fn run_node_with_state_and_relay(
                 }
                 false
             };
-
-            // Per-connection rate limit for proxied connections.
-            if is_proxy && conn_rate_start.elapsed().as_secs() < PROXY_WINDOW_SECS {
-                let c = conn_msg_count.get().saturating_add(1);
-                conn_msg_count.set(c);
-                if c > MAX_PROXY_MSGS_PER_CONN_WINDOW {
-                    eprintln!("[P2P] Proxy connection rate limit exceeded for {peer_ip}; closing");
-                    return;
-                }
-            }
 
             let msg = match read_message_with_header_timeout(
                 &mut stream,
@@ -1271,19 +1256,14 @@ pub fn run_node_with_state_and_relay(
                 }
                 P2pMessage::Pong(_) => {}
                 P2pMessage::GetHeaders { from_height } => {
-                    let headers: Vec<BlockHeader> = {
+                    let (page, total) = {
                         let guard = lock_unpoisoned(&state);
                         let start = usize::try_from(from_height).unwrap_or(usize::MAX);
-                        guard
-                            .blocks
-                            .get(start..)
-                            .unwrap_or_default()
-                            .iter()
-                            .map(|b| b.header.clone())
-                            .collect()
+                        let slice = guard.blocks.get(start..).unwrap_or_default();
+                        let page = bounded_page(slice.iter().map(|b| &b.header), MAX_MESSAGE_BYTES);
+                        (page, slice.len())
                     };
-                    let page = bounded_page(headers.iter(), MAX_MESSAGE_BYTES);
-                    let response = if page.len() == headers.len() {
+                    let response = if page.len() == total {
                         P2pMessage::Headers(page)
                     } else {
                         P2pMessage::Ack("use GetBlocksRange".into())
@@ -1292,12 +1272,12 @@ pub fn run_node_with_state_and_relay(
                 }
                 P2pMessage::Headers(_) => {}
                 P2pMessage::GetBlocks => {
-                    let blocks: Vec<Block> = {
+                    let (page, total) = {
                         let guard = lock_unpoisoned(&state);
-                        guard.blocks.clone()
+                        let page = bounded_page(guard.blocks.iter(), MAX_MESSAGE_BYTES);
+                        (page, guard.blocks.len())
                     };
-                    let page = bounded_page(blocks.iter(), MAX_MESSAGE_BYTES);
-                    let response = if page.len() == blocks.len() {
+                    let response = if page.len() == total {
                         P2pMessage::Blocks(page)
                     } else {
                         P2pMessage::Ack("use GetBlocksRange".into())

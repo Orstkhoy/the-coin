@@ -13,9 +13,11 @@ import {
   exists,
   MAINNET,
   read,
+  readRpcAuth,
   store,
   unlock,
   write,
+  writeRpcAuth,
 } from './src/vault';
 import {
   Busy,
@@ -77,12 +79,23 @@ function Shell() {
   }, []);
 
   const openNetwork = async (n: Network) => {
-    const settings =
-      (await read<Config>('config:' + n)) || {
-        ...defaults,
-        network: n,
-        explorer: n === 'mainnet' ? MAINNET : '',
-      };
+    const storedCfg = await read<Config>('config:' + n);
+    let rpcAuth = await readRpcAuth(n);
+    if (storedCfg && storedCfg.rpcAuth) {
+      if (!rpcAuth) {
+        rpcAuth = storedCfg.rpcAuth;
+        await writeRpcAuth(n, rpcAuth);
+      }
+      const { rpcAuth: _legacy, ...sanitized } = storedCfg;
+      await write('config:' + n, sanitized);
+    }
+    const settings: Config = {
+      ...defaults,
+      ...(storedCfg || {}),
+      network: n,
+      explorer: storedCfg?.explorer ?? (n === 'mainnet' ? MAINNET : ''),
+      rpcAuth,
+    };
     const has = await exists(n);
     await write('activeNetwork', n);
     current.current = settings;
@@ -127,7 +140,9 @@ function Shell() {
     (await authenticate(() => unlock(cfg.network))).secret;
 
   const configure = async (next: Config) => {
-    await write('config:' + next.network, next);
+    const { rpcAuth = '', ...publicCfg } = next;
+    await writeRpcAuth(next.network, rpcAuth);
+    await write('config:' + next.network, publicCfg);
     setCfg(next);
     current.current = next;
   };

@@ -1749,7 +1749,7 @@ docker compose up -d --build</div>
       a.href = url;
       a.download = `the-coin-wallet-${lastGeneratedWallet.segwit_address.slice(0, 12)}.json`;
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       showToast('Wallet backup JSON downloaded');
     });
 

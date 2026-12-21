@@ -771,11 +771,11 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
         },
         ("POST", "/api/wallets/quick-setup") => match ctx.get_unlocked_wallets() {
             Ok(mut store) => {
-                let (mnemonic, created_hd) = if let Some(ref existing) = store.hd_mnemonic {
-                    (existing.clone(), false)
+                let (mnemonic, created_hd) = if store.hd_mnemonic.is_some() {
+                    (None, false)
                 } else {
                     match store.init_hd_seed(None, 12) {
-                        Ok(phrase) => (phrase, true),
+                        Ok(phrase) => (Some(phrase), true),
                         Err(e) => {
                             send_json(
                                 stream,
@@ -837,11 +837,11 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             match ctx.get_unlocked_wallets() {
                 Ok(mut store) => {
                     if custom_mnemonic.is_none() {
-                        if let Some(ref existing) = store.hd_mnemonic {
+                        if store.hd_mnemonic.is_some() {
                             send_json(
                                 stream,
                                 "200 OK",
-                                &json!({ "mnemonic": existing, "existing": true }),
+                                &json!({ "mnemonic": serde_json::Value::Null, "existing": true }),
                             );
                             return;
                         }
@@ -1007,7 +1007,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                                 return;
                             }
                         };
-                        let chain = ctx.chain.lock().unwrap();
+                        let chain = ctx.chain.lock().unwrap_or_else(|e| e.into_inner());
                         let mut matched: Vec<Wallet> = Vec::new();
                         for kind in [AddressType::Segwit, AddressType::Taproot, AddressType::Legacy]
                         {
@@ -1207,7 +1207,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 return;
             }
             {
-                let backoff = ctx.unlock_backoff.lock().unwrap();
+                let backoff = ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(until) = backoff.1 {
                     let now = Instant::now();
                     if now < until {
@@ -1224,18 +1224,18 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             }
             match ctx.storage.load_wallets(Some(&req.passphrase)) {
                 Ok(store) => {
-                    *ctx.unlock_backoff.lock().unwrap() = (0, None);
+                    *ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner()) = (0, None);
                     let count = store.wallets.len();
                     {
-                        let mut guard = ctx.passphrase.lock().unwrap();
+                        let mut guard = ctx.passphrase.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(ref mut old) = *guard {
                             old.zeroize();
                         }
                         *guard = Some(req.passphrase);
                     }
-                    *ctx.cached_wallets.lock().unwrap() = Some(store);
+                    *ctx.cached_wallets.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
                     ctx.wallet_store_revision.fetch_add(1, Ordering::AcqRel);
-                    *ctx.wallet_cache.lock().unwrap() = None;
+                    *ctx.wallet_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     ctx.miner
                         .log("info", format!("Vault unlocked ({count} wallet(s) loaded)."));
                     send_json(
@@ -1246,7 +1246,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 }
                 Err(_) => {
                     req.passphrase.zeroize();
-                    let mut backoff = ctx.unlock_backoff.lock().unwrap();
+                    let mut backoff = ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner());
                     backoff.0 = backoff.0.saturating_add(1);
                     let delay_secs = 1u64 << backoff.0.min(6);
                     backoff.1 = Some(Instant::now() + Duration::from_secs(delay_secs));
@@ -1268,15 +1268,15 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 return;
             }
             {
-                let mut guard = ctx.passphrase.lock().unwrap();
+                let mut guard = ctx.passphrase.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ref mut pass) = *guard {
                     pass.zeroize();
                 }
                 *guard = None;
             }
-            *ctx.cached_wallets.lock().unwrap() = None;
+            *ctx.cached_wallets.lock().unwrap_or_else(|e| e.into_inner()) = None;
             ctx.wallet_store_revision.fetch_add(1, Ordering::AcqRel);
-            *ctx.wallet_cache.lock().unwrap() = None;
+            *ctx.wallet_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             ctx.miner.log("info", "Wallet vault locked.");
             send_json(stream, "200 OK", &json!({ "locked": true }));
         }
@@ -1298,6 +1298,25 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 return;
             }
             if ctx.storage.is_wallet_encrypted() {
+                {
+                    let backoff = lock_unpoisoned(&ctx.unlock_backoff);
+                    if let Some(until) = backoff.1 {
+                        let now = Instant::now();
+                        if now < until {
+                            let wait = until.duration_since(now).as_secs().max(1);
+                            req.passphrase.zeroize();
+                            if let Some(ref mut cp) = req.current_passphrase {
+                                cp.zeroize();
+                            }
+                            send_json(
+                                stream,
+                                "429 Too Many Requests",
+                                &json!({ "error": format!("Too many failed passphrase attempts; retry in {wait}s") }),
+                            );
+                            return;
+                        }
+                    }
+                }
                 let mut cur = req.current_passphrase.take().unwrap_or_default();
                 if cur.is_empty() {
                     req.passphrase.zeroize();
@@ -1311,6 +1330,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 if ctx.storage.load_wallets(Some(&cur)).is_err() {
                     cur.zeroize();
                     req.passphrase.zeroize();
+                    let mut backoff = lock_unpoisoned(&ctx.unlock_backoff);
+                    backoff.0 = backoff.0.saturating_add(1);
+                    let delay_secs = 1u64 << backoff.0.min(6);
+                    backoff.1 = Some(Instant::now() + Duration::from_secs(delay_secs));
                     send_json(
                         stream,
                         "401 Unauthorized",
@@ -1318,6 +1341,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     );
                     return;
                 }
+                *lock_unpoisoned(&ctx.unlock_backoff) = (0, None);
                 cur.zeroize();
             }
             let res = match ctx.get_unlocked_wallets() {
@@ -1375,7 +1399,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 );
                 return;
             };
-            let guard = ctx.chain.lock().unwrap();
+            let guard = ctx.chain.lock().unwrap_or_else(|e| e.into_inner());
             match build_tx_for_request(&guard, sender, &recipient, &req, memo) {
                 Ok((tx, sent_units, fee_units, change_units)) => {
                     let vsize = tx.vsize();
@@ -1535,7 +1559,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             };
             let threads = req.threads.clamp(1, ctx.miner.max_threads);
             ctx.miner.threads.store(threads as u64, Ordering::Relaxed);
-            *ctx.miner.payout_address.lock().unwrap() = to.to_string();
+            *ctx.miner.payout_address.lock().unwrap_or_else(|e| e.into_inner()) = to.to_string();
             ctx.miner.log(
                 "info",
                 format!("Started {threads}-thread midstate SHA-256d CPU miner -> {to}"),
@@ -1644,7 +1668,7 @@ fn format_signed_coins(net: i64) -> String {
 
 fn build_state(ctx: &AppContext) -> Value {
     let encrypted = ctx.storage.is_wallet_encrypted();
-    let unlocked = !encrypted || ctx.passphrase.lock().unwrap().is_some();
+    let unlocked = !encrypted || ctx.passphrase.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     let store_opt = if unlocked {
         ctx.get_unlocked_wallets().ok()
     } else {
@@ -1667,7 +1691,7 @@ fn build_state(ctx: &AppContext) -> Value {
         activity_json,
         hd_enabled,
     ) = {
-        let guard = ctx.chain.lock().unwrap();
+        let guard = ctx.chain.lock().unwrap_or_else(|e| e.into_inner());
         let params = guard.network.params();
         let tip = guard.tip().ok();
         let h = guard.height();
@@ -1736,7 +1760,7 @@ fn build_state(ctx: &AppContext) -> Value {
                     ctx.wallet_store_revision.load(Ordering::Acquire),
                 );
                 let cached_hit = {
-                    let cache_guard = ctx.wallet_cache.lock().unwrap();
+                    let cache_guard = ctx.wallet_cache.lock().unwrap_or_else(|e| e.into_inner());
                     cache_guard.as_ref().and_then(|c| {
                         if c.key == cache_key {
                             Some((
@@ -1824,7 +1848,7 @@ fn build_state(ctx: &AppContext) -> Value {
                             .collect()
                     };
 
-                    *ctx.wallet_cache.lock().unwrap() = Some(WalletStateCache {
+                    *ctx.wallet_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(WalletStateCache {
                         key: cache_key,
                         wallets_json: list.clone(),
                         portfolio: portfolio.clone(),
@@ -1903,7 +1927,7 @@ fn build_state(ctx: &AppContext) -> Value {
             "blocks_found": ctx.miner.blocks_found.load(Ordering::Relaxed),
             "reward_earned_formatted": format_coins(ctx.miner.reward_earned_units.load(Ordering::Relaxed)),
             "target_height": ctx.miner.current_target_height.load(Ordering::Relaxed),
-            "payout_address": ctx.miner.payout_address.lock().unwrap().clone(),
+            "payout_address": ctx.miner.payout_address.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             "hashrate_history": history,
             "logs": logs,
         }

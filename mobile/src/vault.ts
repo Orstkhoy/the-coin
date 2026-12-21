@@ -26,6 +26,29 @@ export type Receipt = Signed & {
 };
 
 const service = (net: Network) => 'org.thecoin.wallet.' + net;
+const rpcAuthService = (net: Network) => 'org.thecoin.wallet.rpc.' + net;
+
+export async function readRpcAuth(net: Network): Promise<string> {
+  try {
+    const res = await Keychain.getGenericPassword({ service: rpcAuthService(net) });
+    return res ? res.password : '';
+  } catch {
+    return '';
+  }
+}
+
+export async function writeRpcAuth(net: Network, auth: string): Promise<void> {
+  const trimmed = auth.trim();
+  if (!trimmed) {
+    await Keychain.resetGenericPassword({ service: rpcAuthService(net) });
+    return;
+  }
+  await Keychain.setGenericPassword('rpc', trimmed, {
+    service: rpcAuthService(net),
+    accessible: Keychain.ACCESSIBLE.WHEN_PASSCODE_SET_THIS_DEVICE_ONLY,
+    storage: Keychain.STORAGE_TYPE.AES_GCM,
+  });
+}
 
 export async function read<T>(key: string): Promise<T | null> {
   const value = await AsyncStorage.getItem(key);
@@ -41,6 +64,7 @@ export const exists = (n: Network) =>
 
 export async function clearVault(n: Network): Promise<void> {
   await Keychain.resetGenericPassword({ service: service(n) });
+  await Keychain.resetGenericPassword({ service: rpcAuthService(n) });
   const keys = await AsyncStorage.getAllKeys();
   const prefix = 'wallet:' + n + ':';
   const toRemove = keys.filter((k) => k.startsWith(prefix));

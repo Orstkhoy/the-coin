@@ -79,8 +79,14 @@ function parseCoinUri(raw: string): { address: string; amount?: string } {
   for (const part of query.split('&')) {
     const eq = part.indexOf('=');
     if (eq === -1) continue;
-    const key = decodeURIComponent(part.slice(0, eq)).toLowerCase();
-    const val = decodeURIComponent(part.slice(eq + 1)).trim();
+    let key = '';
+    let val = '';
+    try {
+      key = decodeURIComponent(part.slice(0, eq)).toLowerCase();
+      val = decodeURIComponent(part.slice(eq + 1)).trim();
+    } catch {
+      continue;
+    }
     if (key === 'amount' && VALID_AMOUNT_RE.test(val)) {
       amount = val;
     }
