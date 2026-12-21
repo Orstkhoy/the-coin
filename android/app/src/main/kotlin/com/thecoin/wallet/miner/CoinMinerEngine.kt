@@ -182,7 +182,7 @@ class CoinMinerEngine(
                         }
                     }
 
-                    val coinbase = buildCoinbase(addr, subsidy, nextHeight)
+                    val coinbase = buildCoinbase(addr, subsidy, nextHeight, tagText = "the-coin-android-v0.8.4")
                     val merkleRoot = coinbase.txid32
                     val prevHash32 = prevHashHex.hexToBytes()
 
@@ -401,8 +401,13 @@ class CoinMinerEngine(
         )
 
         /** Construct a canonical The Coin coinbase transaction whose `txid` matches `src/transaction.rs` bit-for-bit. */
-        internal fun buildCoinbase(payoutAddress: String, subsidy: Long, height: Long): CoinbaseBuilt {
-            val tag = "the-coin-android-v0.8.4".toByteArray(Charsets.UTF_8)
+        internal fun buildCoinbase(
+            payoutAddress: String,
+            subsidy: Long,
+            height: Long,
+            tagText: String = "the-coin-android-v0.7.1",
+        ): CoinbaseBuilt {
+            val tag = tagText.toByteArray(Charsets.UTF_8)
             val pushData = ByteBuffer.allocate(8 + tag.size)
                 .order(ByteOrder.LITTLE_ENDIAN)
                 .putLong(height)

@@ -51,7 +51,7 @@ data class VaultData(
 
 @Serializable
 private data class EncryptedEnvelope(
-    val version: Int = 1,
+    val version: Int? = null,
     val encrypted: Boolean,
     val keystoreEncrypted: Boolean = false,
     val kdfIterations: Int? = null,
@@ -508,7 +508,7 @@ class WalletVault(
             "Unsupported vault KDF iteration count: $iterations"
         }
         val key = deriveAesKey(passphrase, salt, iterations)
-        val aad = buildAad(env.version, iterations, saltHex, ivHex)
+        val aad = buildAad(env.version ?: CURRENT_ENVELOPE_VERSION, iterations, saltHex, ivHex)
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
