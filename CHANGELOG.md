@@ -9,7 +9,7 @@ All notable changes to **The Coin (`COIN`)** are documented in this file.
 - **Passphrase Rotation Backoff**: Enforced exponential `unlock_backoff` on `current_passphrase` verification in `POST /api/wallets/encrypt` across both `the-coin-wallet` and `the-coin-miner`.
 - **Mobile RPC Credential Storage**: Moved `rpcAuth` Basic Auth credentials out of plaintext `AsyncStorage` into hardware-backed `react-native-keychain` (`org.thecoin.wallet.rpc.<network>`) with automatic one-time migration.
 - **Android Vault & Transport Hardening**: Added AAD binding (`ks|<version>|<iv>`) to Android Keystore AES-GCM envelopes, restricted non-AAD passphrase fallback strictly to `version == null` legacy envelopes, made `WalletVault.isEncrypted()` fail closed on parse/IO error, disabled `OkHttpClient` redirects in `ExplorerClient`, and stopped background CPU mining in `MainActivity.onStop()`.
-- **CI/CD Supply Chain**: Pinned all GitHub Actions in `ci.yml` and `release.yml` to immutable 40-character commit SHAs and pinned `cargo-ndk` to `3.5.4`.
+- **CI/CD Supply Chain**: Pinned all GitHub Actions in `ci.yml` and `release.yml` to immutable 40-character commit SHAs and pinned `cargo-ndk` to `4.1.2`.
 
 ### Reliability & Protocol
 - **Core P2P & RPC**: Routed fork-recovery `GetAddr` polling through `connect_with_timeout_for_network` (fixing DNS seed resolution and SSRF checks), paginated `GetHeaders`/`GetBlocks` before cloning under lock, removed dead single-shot proxy counter, rejected `Transfer-Encoding` in RPC & Explorer HTTP parsers, enforced `MAX_SUBMITBLOCK_TXS` on JSON `submitblock`, and propagated `load_chain()` errors in `walletprocesspsbt`.

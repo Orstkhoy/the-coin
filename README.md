@@ -53,7 +53,7 @@ Prebuilt binaries and APKs for every release are published automatically on [**G
 - **Desktop Vault Export Gating & Passphrase Backoff:** Stopped returning plaintext existing mnemonics from `POST /api/standalone/init`, `POST /api/wallets/init-hd`, and `POST /api/wallets/quick-setup` (all secret reads now require passphrase-verified export endpoints), and enforced exponential `unlock_backoff` on `current_passphrase` checks in `POST /api/wallets/encrypt` across both `the-coin-wallet` and `the-coin-miner`.
 - **Android & Mobile Hardening:** Moved Mobile `rpcAuth` Basic Auth credentials from plaintext `AsyncStorage` into hardware-backed `react-native-keychain` (`org.thecoin.wallet.rpc.<network>`) with automatic one-time migration; added AAD binding (`ks|<version>|<iv>`) to Android Keystore AES-GCM envelopes, restricted non-AAD fallback strictly to `version == null` legacy envelopes, made `WalletVault.isEncrypted()` fail closed, disabled `OkHttpClient` redirects, and stopped background CPU mining in `MainActivity.onStop()`.
 - **Core P2P, RPC, Explorer & Ledger Reliability:** Routed fork-recovery `GetAddr` polling through `connect_with_timeout_for_network`, paginated `GetHeaders`/`GetBlocks` before cloning under lock, rejected `Transfer-Encoding` in RPC & Explorer HTTP parsers, enforced `MAX_SUBMITBLOCK_TXS` on JSON `submitblock`, added `(tip_hash, height, mempool)` response caching for `/api/status` and `/metrics`, bounded Ledger APDU varint allocations, made `Wallet::sign_schnorr` fail closed on Taproot key parity mismatch, and hardened desktop send confirmation prompts + clipboard auto-clear.
-- **CI/CD Supply Chain:** Pinned all GitHub Actions in `ci.yml` and `release.yml` to immutable 40-character commit SHAs, pinned `cargo-ndk` to `3.5.4`, and added `healthcheckPath` to `railway.json` and `render.yaml`.
+- **CI/CD Supply Chain:** Pinned all GitHub Actions in `ci.yml` and `release.yml` to immutable 40-character commit SHAs, pinned `cargo-ndk` to `4.1.2`, and added `healthcheckPath` to `railway.json` and `render.yaml`.
 
 <details>
 <summary><strong>Previous Releases (v0.3.0 – v0.8.4)</strong> — click to expand</summary>
@@ -227,7 +227,7 @@ cd android
 ```
 
 ### LedgerHQ Mobile Wallet (`mobile/`)
-Requires **Node 22**, **Rust**, `cargo-ndk` `3.5.4` (Android), and Xcode (iOS):
+Requires **Node 22**, **Rust**, `cargo-ndk` `4.1.2` (Android), and Xcode (iOS):
 ```bash
 cd mobile
 npm ci

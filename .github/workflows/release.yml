@@ -163,7 +163,7 @@ jobs:
         with:
           workspaces: mobile/core
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --version 3.5.4 --locked
+        run: cargo install cargo-ndk --version 4.1.2 --locked
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
