@@ -5,6 +5,7 @@ A full-featured, ultra-scarce, fair-launch Bitcoin-architecture Layer-1 cryptocu
 - **Live Public Mainnet v2 Explorer:** https://the-coin-mainnet-production.up.railway.app
 - **Public Mainnet v2 P2P Seed Node:** `iriguchi.proxy.rlwy.net:57364` (Protocol `70017`, Magic `CON2`)
 - **Latest Downloads (Android APK + Windows / macOS / Linux):** https://github.com/Orstkhoy/the-coin/releases/latest
+- **Community Discord:** https://discord.gg/3jSa6EQeUm
 
 ---
 
