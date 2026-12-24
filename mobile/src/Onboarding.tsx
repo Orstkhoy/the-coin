@@ -17,6 +17,7 @@ export function Onboarding({ network, run, finish, switchNetwork }: Props) {
   const [scheme, schemeSet] = useState<Scheme>('segwit');
   const [input, setInput] = useState('');
   const [pass, setPass] = useState('');
+  const [confirmPass, setConfirmPass] = useState('');
   const [words, setWords] = useState('12');
   const [phrase, setPhrase] = useState('');
   const [confirmation, confirm] = useState('');
@@ -64,6 +65,9 @@ export function Onboarding({ network, run, finish, switchNetwork }: Props) {
     ) {
       throw new Error('Re-enter the recovery words in order.');
     }
+    if (mode === 'Create' && pass.length > 0 && pass !== confirmPass) {
+      throw new Error('Re-enter the exact BIP39 passphrase or leave both fields empty.');
+    }
 
     const secret: Secret =
       kind === 'seed'
@@ -107,6 +111,7 @@ export function Onboarding({ network, run, finish, switchNetwork }: Props) {
             setMode(m);
             setInput('');
             setPass('');
+            setConfirmPass('');
             setPhrase('');
             setBackupStep(false);
             confirm('');
@@ -189,12 +194,13 @@ export function Onboarding({ network, run, finish, switchNetwork }: Props) {
           <Field label="Recovery words" value={input} set={setInput} secret />
         )}
         {(mode === 'Create' || mode === 'Restore') && (
-          <Field
-            label="BIP39 passphrase (optional)"
-            secret
-            value={pass}
-            set={setPass}
-          />
+          <>
+            <Field label="BIP39 passphrase (optional)" secret value={pass} set={setPass} />
+            <Txt tone="muted">This is not your wallet PIN. Restore requires the exact same BIP39 passphrase, recovery words, address format, account index and network. A different passphrase creates a different wallet. Keep backups securely; the passphrase cannot be reset.</Txt>
+            {mode === 'Create' && pass.length > 0 && (
+              <Field label="Confirm BIP39 passphrase" secret value={confirmPass} set={setConfirmPass} />
+            )}
+          </>
         )}
         {mode === 'Watch-only' && (
           <>

@@ -22,6 +22,7 @@ pub mod storage;
 pub mod transaction;
 pub mod utxo;
 pub mod wallet;
+pub mod wallet_lock;
 
 #[cfg(test)]
 mod tests {
@@ -968,37 +969,20 @@ mod tests {
     }
 
     #[test]
-    fn canonical_genesis_reset_replaces_incompatible_chain_cleanly() {
+    fn canonical_genesis_initialization_preserves_incompatible_chain() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "the-coin-genesis-reset-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let storage = Storage::new(&tmp_dir);
-
-        // Save a Regtest chain into the directory, then request Mainnet canonical reset.
-        let reg = Blockchain::init_canonical_genesis(Network::Regtest);
-        storage.save_chain(&reg).unwrap();
-
-        let (main_chain, was_reset) = storage
-            .load_or_reset_canonical_chain(Network::Mainnet)
-            .unwrap();
-        assert!(was_reset);
-        assert_eq!(main_chain.network, Network::Mainnet);
-        assert_eq!(main_chain.height(), 0);
-        assert_eq!(main_chain.utxo_set.len(), 0);
-        assert_eq!(
-            main_chain.blocks[0].hash(),
-            crate::genesis::canonical_genesis_block(Network::Mainnet).hash()
-        );
-
-        // Subsequent load must NOT reset.
-        let (reloaded, was_reset_again) = storage
-            .load_or_reset_canonical_chain(Network::Mainnet)
-            .unwrap();
-        assert!(!was_reset_again);
-        assert_eq!(reloaded.blocks[0].hash(), main_chain.blocks[0].hash());
-
+        let (reg, initialized) = storage.load_or_reset_canonical_chain(Network::Regtest).unwrap();
+        assert!(initialized);
+        assert_eq!(reg.height(), 0);
+        assert!(storage.load_or_reset_canonical_chain(Network::Mainnet).is_err());
+        let (reloaded, initialized_again) = storage.load_or_reset_canonical_chain(Network::Regtest).unwrap();
+        assert!(!initialized_again);
+        assert_eq!(reloaded.blocks[0].hash(), reg.blocks[0].hash());
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

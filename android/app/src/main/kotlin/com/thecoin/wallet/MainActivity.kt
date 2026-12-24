@@ -101,9 +101,6 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         viewModel.setForeground(false)
         viewModel.stopMining()
-        if (viewModel.ui.value.vaultEncrypted && viewModel.ui.value.vaultUnlocked) {
-            viewModel.lockVault()
-        }
     }
 }
 
@@ -131,7 +128,7 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
 
     DisposableEffect(Unit) {
         onDispose {
-            pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingClearRunnable?.let { task -> mainHandler.removeCallbacks(task); task.run() }
             pendingClearRunnable = null
         }
     }
@@ -147,6 +144,7 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
     }
 
     fun requestSecretReveal(title: String, subtitle: String, action: () -> Unit) {
+        if (!state.isForeground || !state.vaultUnlocked) return
         if (state.vaultEncrypted) {
             pendingSecretReveal = PendingSecretReveal(
                 title = title,
@@ -170,18 +168,28 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
         if (sensitive) {
             pendingClearRunnable?.let { mainHandler.removeCallbacks(it) }
             val clearRunnable = Runnable {
-                val currentText = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
-                if (currentText == text) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        cm.clearPrimaryClip()
-                    } else {
-                        cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                // Android may deny clipboard reads when this app is no longer focused.
+                // Clear only our exact clip when permitted; never erase unrelated clipboard data.
+                runCatching {
+                    val currentText = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+                    if (currentText == text) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) cm.clearPrimaryClip()
+                        else cm.setPrimaryClip(ClipData.newPlainText("", ""))
                     }
                 }
                 pendingClearRunnable = null
             }
             pendingClearRunnable = clearRunnable
             mainHandler.postDelayed(clearRunnable, 45_000L)
+        }
+    }
+
+    LaunchedEffect(state.isForeground, state.vaultUnlocked) {
+        if (!state.isForeground || !state.vaultUnlocked) {
+            pendingSecretReveal = null
+            showImportDialog = false
+            if (!state.isForeground) vaultDialogMode = null
+            pendingClearRunnable?.let { task -> mainHandler.removeCallbacks(task); task.run() }
         }
     }
 
@@ -194,7 +202,7 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
     TheCoinTheme(darkTheme = state.darkTheme) {
         val p = LocalCoinPalette.current
 
-        state.secretModal?.let { modal ->
+        state.secretModal?.takeIf { state.isForeground && state.vaultUnlocked }?.let { modal ->
             SecretDialog(
                 state = modal,
                 onCopy = { copyToClipboard(it, "Secret", sensitive = true) },
@@ -202,7 +210,7 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
             )
         }
 
-        pendingSecretReveal?.let { req ->
+        pendingSecretReveal?.takeIf { state.isForeground && state.vaultUnlocked }?.let { req ->
             VerifyPassphraseDialog(
                 title = req.title,
                 subtitle = req.subtitle,
@@ -211,24 +219,28 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
                         passphrase = passphrase,
                         onError = onErr,
                         onSuccess = {
-                            pendingSecretReveal = null
-                            req.onAuthorized()
+                            if (pendingSecretReveal === req && state.isForeground && state.vaultUnlocked) {
+                                pendingSecretReveal = null
+                                req.onAuthorized()
+                            }
                         },
                     )
                 },
-                onDismiss = { pendingSecretReveal = null },
+                onDismiss = { pendingSecretReveal = null; vm.dismissSecretModal() },
             )
         }
 
-        if (showImportDialog) {
+        if (showImportDialog && state.isForeground && state.vaultUnlocked) {
             ImportRestoreDialog(
-                onRestoreSeed = { mnemonic, passphrase, replaceExisting, onErr ->
+                explorerUrl = state.explorerUrl,
+                onRestoreSeed = { mnemonic, passphrase, replaceExisting, minScanIndices, onErr ->
                     vm.restoreFromSeed(
                         mnemonic = mnemonic,
                         onError = onErr,
                         onSuccess = { showImportDialog = false },
                         bip39Passphrase = passphrase,
                         replaceExisting = replaceExisting,
+                        minScanIndices = minScanIndices,
                     )
                 },
                 onImportKey = { hex, lbl, pref, onErr ->
@@ -238,7 +250,7 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
             )
         }
 
-        vaultDialogMode?.let { mode ->
+        vaultDialogMode?.takeIf { state.isForeground }?.let { mode ->
             VaultPassphraseDialog(
                 isEncryptMode = mode == "encrypt",
                 onSubmit = { pass, confirm, onErr ->
@@ -282,7 +294,7 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     StatusPill(
-                                        text = "v2 #${state.status.height}",
+                                        text = if (state.networkOnline) "v2 #${state.status.height}" else "Sync unverified",
                                         fg = if (state.networkOnline) p.green else p.amber,
                                         bg = if (state.networkOnline) p.greenDim else p.amberDim,
                                         dotColor = if (state.networkOnline) p.green else p.amber,
@@ -358,6 +370,13 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
                                 action = vm::backupMnemonic,
                             )
                         },
+                        onBackupBip39Passphrase = {
+                            requestSecretReveal(
+                                title = "Confirm Vault Passphrase",
+                                subtitle = "Enter your vault passphrase to reveal the separate BIP39 recovery passphrase.",
+                                action = vm::backupBip39Passphrase,
+                            )
+                        },
                         onOpenImport = { showImportDialog = true },
                         onOpenEncrypt = { vaultDialogMode = "encrypt" },
                         onOpenUnlock = { vaultDialogMode = "unlock" },
@@ -368,10 +387,11 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
                             selectedTab = 0
                         },
                         onExportKey = { wallet ->
+                            val address = wallet.address
                             requestSecretReveal(
                                 title = "Confirm Vault Passphrase",
                                 subtitle = "Enter your vault passphrase to reveal the private key for '${wallet.label}'.",
-                                action = { vm.showPrivateKey(wallet) },
+                                action = { vm.showPrivateKey(address) },
                             )
                         },
                         onRenameWallet = vm::renameWallet,
@@ -379,13 +399,14 @@ fun TheCoinApp(vm: AppViewModel = viewModel()) {
                         onUpdateEndpoints = vm::updateEndpoints,
                         onResetEndpoints = vm::resetEndpointsToDefaults,
                         onQuickCreateWithPassphrase = { pass -> vm.quickCreateWallet(bip39Passphrase = pass) },
-                        onRestoreSeedWithPassphrase = { mnemonic, pass, replaceExisting, onErr, onOk ->
+                        onRestoreSeedWithPassphrase = { mnemonic, pass, replaceExisting, minScanIndices, onErr, onOk ->
                             vm.restoreFromSeed(
                                 mnemonic = mnemonic,
                                 onError = onErr,
                                 onSuccess = onOk,
                                 bip39Passphrase = pass,
                                 replaceExisting = replaceExisting,
+                                minScanIndices = minScanIndices,
                             )
                         },
                     )

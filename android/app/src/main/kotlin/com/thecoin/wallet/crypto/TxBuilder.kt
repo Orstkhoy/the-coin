@@ -9,6 +9,7 @@ data class SpendableUtxo(
     val vout: Int,
     val valueUnits: Long,
     val mature: Boolean,
+    val isCoinbase: Boolean? = null,
 )
 
 data class BuiltTransaction(
@@ -21,7 +22,14 @@ data class BuiltTransaction(
     val vsize: Int,
     val inputsCount: Int,
     val effectiveFeeRate: Double,
-)
+    val selectedInputs: List<SpendableUtxo>,
+) {
+    fun inputsStillAvailable(available: List<SpendableUtxo>): Boolean = selectedInputs.all { old ->
+        available.any { it.mature && it.txidHex.equals(old.txidHex, ignoreCase = true) &&
+            it.vout == old.vout && it.valueUnits == old.valueUnits &&
+            (old.isCoinbase == null || old.isCoinbase == it.isCoinbase) }
+    }
+}
 
 /**
  * Native on-device transaction builder & signer producing standard Bitcoin consensus wire hex
@@ -151,6 +159,7 @@ object TxBuilder {
                 vsize = signed.vsize,
                 inputsCount = inputs.size,
                 effectiveFeeRate = actualFee.toDouble() / signed.vsize.coerceAtLeast(1),
+                selectedInputs = selected.toList(),
             )
 
             if (actualFee >= requiredFee) {

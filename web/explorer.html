@@ -959,7 +959,7 @@
       <div class="nav-right">
         <span class="pill pill-net" id="net-pill">SYNCING</span>
         <span class="pill"><span class="pulse-dot" aria-hidden="true"></span><span id="sync-status">Live Node</span></span>
-        <span class="pill" style="border-color:rgba(34,197,94,0.35);color:#86efac;">🔒 Zero-Knowledge</span>
+        <span class="pill" style="border-color:rgba(34,197,94,0.35);color:#86efac;">Local Key Generation</span>
         <a class="btn" href="https://github.com/Orstkhoy/the-coin" target="_blank" rel="noopener">GitHub</a>
       </div>
     </div>
@@ -1012,7 +1012,7 @@
         <div class="kpi-sub" id="kpi-target-sub">Target block time</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Circulating Supply <span class="tag tag-green">42K Cap</span></div>
+        <div class="kpi-label">UTXO Value <span class="tag tag-green">42K Max</span></div>
         <div class="kpi-val tabular" id="kpi-supply">—</div>
         <div class="kpi-sub">
           <div class="weight-track" style="margin:6px 0 4px;"><div class="weight-fill" id="supply-bar" style="width:0%"></div></div>
@@ -1035,11 +1035,11 @@
         <div class="kpi-sub" id="kpi-maturity">Coinbase maturity</div>
       </div>
       <div class="card" id="kpi-emission-card">
-        <div class="kpi-label">24h Emission Ceiling <span class="tag tag-green" id="kpi-emission-badge">1× NORMAL</span></div>
+        <div class="kpi-label">24h Scheduled Subsidy <span class="tag tag-green" id="kpi-emission-badge">1× NORMAL</span></div>
         <div class="kpi-val tabular" id="kpi-emission">—</div>
         <div class="kpi-sub">
           <div class="weight-track" style="margin:6px 0 4px;"><div class="weight-fill" id="emission-bar" style="width:0%"></div></div>
-          <span id="kpi-emission-sub">Ceiling: — / 24h</span>
+          <span id="kpi-emission-sub">Difficulty threshold: — / 24h</span>
         </div>
       </div>
     </section>
@@ -1077,17 +1077,17 @@
         </div>
       </div>
 
-      <!-- Tab 2: 100% Client-Side Zero-Server-Knowledge Wallet Generator -->
+      <!-- Tab 2: Client-side wallet generator -->
       <div role="tabpanel" id="panel-wallet" aria-labelledby="tab-wallet" hidden="until-found">
         <div class="panel-inner">
           <div class="wallet-grid">
             <div class="wallet-panel">
               <h3>
                 <span>100% Client-Side Wallet Generator</span>
-                <span class="tag tag-green">🔒 Never Touches Server</span>
+                <span class="tag tag-green">🔒 Local Generation</span>
               </h3>
               <p style="margin:0;font-size:0.86rem;color:var(--text-soft);">
-                Keys are generated <strong>exclusively inside your browser</strong> using <code>window.crypto.getRandomValues</code> and pure-JS <code>secp256k1</code> elliptic-curve math. <strong>Zero network requests</strong> are sent — not even the server operator can ever see your private key.
+                This version generates keys in your browser using <code>window.crypto.getRandomValues</code> and local <code>secp256k1</code> code; generation and download do not send the key to the server. The explorer still polls the server, and address/transaction lookups are visible to it. This is not a formal zero-knowledge system. Trust the page code you loaded; disconnect before generating, or use an independently verified offline wallet.
               </p>
               <div style="display:flex;gap:10px;flex-wrap:wrap;">
                 <button type="button" class="btn btn-primary" id="btn-gen-client-wallet">⚡ Generate New Wallet Offline</button>
@@ -1099,7 +1099,7 @@
             <div class="wallet-panel">
               <h3><span>Mine &amp; Send with Desktop App</span> <span class="tag tag-amber">Non-Custodial</span></h3>
               <p style="margin:0;font-size:0.86rem;color:var(--text-soft);">
-                To keep your private keys 100% under your control (encrypted with ChaCha20-Poly1305), use the dedicated <strong>The Coin Wallet &amp; Miner Desktop App</strong> to import any key, manage BIP39 HD wallets, mine Mainnet blocks, and send transactions:
+                Use the <strong>The Coin Wallet &amp; Miner Desktop App</strong> to import raw keys, manage BIP39 HD wallets, mine Mainnet blocks, and send transactions. Enable vault encryption to protect local keys at rest:
               </p>
               <div class="code-box" style="margin:0;"># Run the standalone Wallet &amp; Miner Desktop App (recommended):
 the-coin-miner
@@ -1107,10 +1107,12 @@ the-coin-miner
 # Or launch The Coin Studio (LedgerHQ / PSBT / Multisig):
 the-coin-wallet --network mainnet
 
-# Or import a browser-generated key into the CLI:
-the-coin --network mainnet wallet init-hd</div>
+# To import a browser-generated raw key:
+# Open the-coin-miner, Wallets → Log In / Import.
+# Select the matching network and paste private_key_hex in Import Private Key.
+# Verify the displayed address against your saved backup; do NOT initialize a new HD seed.</div>
               <p style="margin:0;font-size:0.8rem;color:var(--muted);">
-                Verify zero server traffic: open DevTools → Network tab, click <em>Generate New Wallet Offline</em>, and confirm 0 requests leave your browser.
+                To verify generation offline, load this page then disconnect from the network and generate/download your key. Reconnect for explorer queries only. The downloaded JSON contains your private key in plaintext; protect it like cash.
               </p>
             </div>
           </div>
@@ -1166,16 +1168,16 @@ the-coin --network mainnet wallet init-hd</div>
 cd the-coin
 cargo build --release
 
-# 1. Create a 12-word HD wallet &amp; SegWit address
-./target/release/the-coin --network mainnet wallet init-hd
-./target/release/the-coin --network mainnet wallet new --name miner --type segwit
+# 1. Create a 12-word HD wallet &amp; SegWit address in the miner's own directory
+./target/release/the-coin --network mainnet --data-dir ./coin-miner-data wallet init-hd
+./target/release/the-coin --network mainnet --data-dir ./coin-miner-data wallet new --name miner --type segwit
 
-# 2. Initialize the canonical fair-launch Mainnet Genesis Block
-./target/release/the-coin --network mainnet init
+# 2. Initialize and start the node in its separate directory (terminal 1)
+./target/release/the-coin --network mainnet --data-dir ./coin-node-data init
+./target/release/the-coin --network mainnet --data-dir ./coin-node-data node --listen 0.0.0.0:8333
 
-# 3. Start your P2P node &amp; multi-threaded CPU miner
-./target/release/the-coin --network mainnet node --listen 0.0.0.0:8333
-./target/release/the-coin --network mainnet miner --to miner --threads 4 --peer 127.0.0.1:8333</div>
+# 3. Start the miner using its own directory (terminal 2)
+./target/release/the-coin --network mainnet --data-dir ./coin-miner-data miner --to miner --threads 4 --peer 127.0.0.1:8333</div>
 
           <h3>Deploy a Public Seed Node + Explorer with Docker</h3>
           <div class="code-box" id="code-docker">
@@ -1478,6 +1480,7 @@ docker compose up -d --build</div>
               <div>
                 <button type="button" class="chip mono" data-inspect-tx="${esc(u.txid)}">${esc(shortHash(u.txid, 18))}:${u.vout}</button>
                 <span style="font-size:0.78rem;color:var(--muted);margin-left:6px;">Block #${u.height} ${u.is_coinbase ? '(coinbase)' : ''}</span>
+                <span class="tag ${u.spendable === true ? 'tag-green' : 'tag-amber'}">${u.spendable === true ? 'Available' : u.mature === false ? 'Maturing' : u.spendable === false ? 'Reserved by pending spend' : 'Availability not provided'}</span>
               </div>
               <strong class="mono">${esc(u.value_formatted)}</strong>
             </div>
@@ -1488,11 +1491,11 @@ docker compose up -d --build</div>
         <div class="kv-grid">
           <div class="kv"><div class="k">Address <button type="button" class="chip" data-copy-val="${esc(a.address)}" style="margin-left:6px;padding:1px 7px;font-size:0.7rem;">Copy</button></div><div class="v mono">${esc(a.address)}</div></div>
           <div class="kv"><div class="k">Script Format</div><div class="v"><span class="tag tag-violet">${esc(a.type)}</span></div></div>
-          <div class="kv"><div class="k">Available to Send</div><div class="v" style="color:var(--green);"><strong>${esc(a.available_formatted || a.spendable_formatted)}</strong></div></div>
+          <div class="kv"><div class="k">Available to Send</div><div class="v" style="color:var(--green);"><strong>${esc(a.available_formatted || 'Unavailable')}</strong></div></div>
           <div class="kv"><div class="k">Confirmed / Maturing</div><div class="v"><strong>${esc(a.total_formatted)}</strong>${a.immature_formatted && a.immature_formatted !== '0.00000000 COIN' ? ` <span style="font-size:0.78rem;color:var(--accent-bright);">(${esc(a.immature_formatted)} maturing)</span>` : ''}</div></div>
           ${(a.pending_in_formatted && a.pending_in_formatted !== '0.00000000 COIN') || (a.pending_out_formatted && a.pending_out_formatted !== '0.00000000 COIN') ? `<div class="kv"><div class="k">Pending Mempool</div><div class="v mono" style="font-size:0.82rem;">In: ${esc(a.pending_in_formatted || '0')} · Out: ${esc(a.pending_out_formatted || '0')}</div></div>` : ''}
         </div>
-        <div class="section-title">Unspent Outputs / UTXOs (${a.utxo_count})</div>
+        <div class="section-title">Confirmed UTXOs (including pending reservations) (${a.utxo_count})</div>
         <div style="display:flex;flex-direction:column;gap:8px;">${utxosHtml}</div>
       `);
     }
@@ -1523,7 +1526,7 @@ docker compose up -d --build</div>
       runSearch(document.getElementById('search-input').value);
     });
 
-    // --- 100% Client-Side Zero-Server-Knowledge secp256k1 + Bech32/Bech32m + Base58Check ---
+    // --- Client-side secp256k1 + Bech32/Bech32m + Base58Check ---
     let currentNetMeta = { network: 'Mainnet', p2pkh_version: 0x1C, bech32_hrp: 'coin' };
     let lastGeneratedWallet = null;
 
@@ -1705,7 +1708,7 @@ docker compose up -d --build</div>
         taproot_address: taprootAddr,
         legacy_address: legacyAddr,
         generated_at: new Date().toISOString(),
-        note: 'Generated 100% offline in-browser. Never share private_key_hex!',
+        note: 'Generated locally in-browser. This file is plaintext; never share private_key_hex!',
       };
     }
 
@@ -1721,7 +1724,7 @@ docker compose up -d --build</div>
         out.innerHTML = `
           <div class="seed-box">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-              <strong style="font-size:0.84rem;color:var(--accent-bright);">Private Key (Keep Secret — Never Leaves Browser)</strong>
+              <strong style="font-size:0.84rem;color:var(--accent-bright);">Private Key (Keep Secret — Plaintext Export)</strong>
               <button type="button" class="chip" id="btn-copy-priv">Copy Key</button>
             </div>
             <div class="seed-words" style="word-break:break-all;">${esc(w.private_key_hex)}</div>
@@ -1732,7 +1735,7 @@ docker compose up -d --build</div>
         `;
         document.getElementById('btn-copy-priv').addEventListener('click', () => copyText(w.private_key_hex));
         document.getElementById('btn-download-wallet').hidden = false;
-        showToast('Generated offline in browser (0 network requests)');
+        showToast('Key generated locally; no key submitted to explorer');
       } catch (e) {
         showToast('Key generation failed: ' + e.message);
       } finally {
@@ -1750,7 +1753,7 @@ docker compose up -d --build</div>
       a.download = `the-coin-wallet-${lastGeneratedWallet.segwit_address.slice(0, 12)}.json`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showToast('Wallet backup JSON downloaded');
+      showToast('Plaintext key backup JSON downloaded; keep offline');
     });
 
     // --- Live Refresh Loop ---
@@ -1790,7 +1793,7 @@ docker compose up -d --build</div>
           badge.textContent = isThrottled ? `${factor}× THROTTLE` : `${factor}× NORMAL`;
           badge.className = 'tag ' + (isThrottled ? 'tag-red' : 'tag-green');
           document.getElementById('kpi-emission').textContent = em.mined_24h_formatted || '—';
-          document.getElementById('kpi-emission-sub').textContent = `Ceiling: ${em.ceiling_24h_formatted || '—'} / 24h`;
+          document.getElementById('kpi-emission-sub').textContent = `Difficulty threshold: ${em.ceiling_24h_formatted || '—'} / 24h (not a hard issuance cap)`;
           const minedNum = parseFloat(String(em.mined_24h_formatted || '0').replace(/,/g, '')) || 0;
           const ceilNum = parseFloat(String(em.ceiling_24h_formatted || '0').replace(/,/g, '')) || 0;
           const pct = ceilNum > 0 ? Math.min(100, Math.max(0, (minedNum / ceilNum) * 100)) : 0;

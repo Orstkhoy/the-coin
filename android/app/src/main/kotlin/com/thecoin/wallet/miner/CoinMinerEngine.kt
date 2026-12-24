@@ -261,7 +261,7 @@ class CoinMinerEngine(
                             }
                             log(
                                 "mined",
-                                "MINED Block #$nextHeight (${blockHashHex.take(14)}...) | +${formatCoins(subsidy)} | $ack",
+                                "Seed accepted block #$nextHeight (${blockHashHex.take(14)}...) | candidate subsidy ${formatCoins(subsidy)} | $ack",
                             )
                             onBlockAccepted()
                         } else {
@@ -415,7 +415,11 @@ class CoinMinerEngine(
                 .array()
 
             val decoded = CoinAddress.decode(payoutAddress)
-            val (opsJson, wireScript) = when (decoded) {
+            val (opsJson, wireScript) = if (subsidy == 0L) {
+                // Fee-free blocks after the subsidy reaches zero need an unspendable
+                // output; zero-valued payment outputs are not valid.
+                """["OpReturn"]""" to byteArrayOf(0x6a)
+            } else when (decoded) {
                 is CoinAddress.DecodedAddress.P2wpkh -> {
                     val arr = decoded.hash20.joinToString(",") { (it.toInt() and 0xFF).toString() }
                     """["OpFalse",{"PushBytes":[$arr]}]""" to CoinAddress.scriptPubKeyForAddress(payoutAddress)

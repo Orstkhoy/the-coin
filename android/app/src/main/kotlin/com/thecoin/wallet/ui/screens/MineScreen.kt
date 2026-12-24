@@ -133,9 +133,9 @@ fun MineScreen(
                         modifier = Modifier.weight(1f),
                     )
                     KpiTile(
-                        label = "BLOCKS MINED",
+                        label = "SEED-ACKED BLOCKS",
                         value = "${m.blocksFound}",
-                        sub = "+${formatCoins(m.earnedUnits)}",
+                        sub = "Candidate subsidy: ${formatCoins(m.earnedUnits)}",
                         valueColor = p.text,
                         modifier = Modifier.weight(1f),
                     )
@@ -159,7 +159,7 @@ fun MineScreen(
             }
         }
 
-        // 24-Hour Dynamic Emission Ceiling & 10x Throttle Meter
+        // Rolling scheduled-subsidy threshold and difficulty multiplier
         item {
             val pct = em.ceilingPct.coerceIn(0.0, 100.0).toFloat() / 100f
             val barColor = when {
@@ -175,7 +175,7 @@ fun MineScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Icon(Icons.Rounded.Bolt, contentDescription = null, tint = barColor)
-                        Text("24h Global Emission Ceiling", style = MaterialTheme.typography.titleSmall, color = p.text)
+                        Text("24h Subsidy Threshold", style = MaterialTheme.typography.titleSmall, color = p.text)
                     }
                     StatusPill(
                         text = if (em.throttled) "${em.throttleFactor}x THROTTLE" else "1x NORMAL",
@@ -198,14 +198,15 @@ fun MineScreen(
                             .background(barColor),
                     )
                 }
+                if (!state.networkOnline) Text("Network stats are unverified or stale.", style = MaterialTheme.typography.bodySmall, color = p.amber)
                 Text(
-                    "Mined 24h: ${em.mined24hFormatted} / ${em.ceiling24hFormatted} (${String.format("%.1f%%", em.ceilingPct)})",
+                    "Scheduled subsidy, 24h: ${em.mined24hFormatted} / ${em.ceiling24hFormatted} (${String.format("%.1f%%", em.ceilingPct)})",
                     fontFamily = MonoFont,
                     fontSize = 11.sp,
                     color = p.soft,
                 )
                 Text(
-                    "All-time mined: ${em.totalMinedFormatted} · Ceiling tightens smoothly toward 1 COIN/24h floor.",
+                    "All-time scheduled subsidy: ${em.totalMinedFormatted}. The rolling threshold changes next-block difficulty; it is not a hard issuance cap or wall-clock lockout.",
                     style = MaterialTheme.typography.bodySmall,
                     color = p.muted,
                 )

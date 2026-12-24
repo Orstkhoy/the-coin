@@ -8,7 +8,9 @@ Welcome to the **`the-coin`** technical documentation hub. Every specification, 
 | :--- | :--- |
 | [**`../README.md`**](../README.md) | Storefront overview, live Mainnet v2 endpoints, downloads, latest release summary, application highlights, and build quickstart |
 | [**`ARCHITECTURE.md`**](ARCHITECTURE.md) | System diagram, Rust UTXO consensus core (`CON2` / Protocol `70017`), embedded `redb` MVCC storage, desktop binaries, native Android, and Expo/Rust FFI mobile layout |
-| [**`MONETARY_POLICY.md`**](MONETARY_POLICY.md) | Exact Mainnet v2 consensus parameters, integer halving schedule across all 24 epochs (`42,000 COIN` cap), and 180-year simulated emission under the dynamic 24h ceiling |
+| [**`RELAY_BENCHMARK.md`**](RELAY_BENCHMARK.md) | Reproducible private loopback before/after transport and valid-transaction relay benchmarks, queue accounting and memory limits |
+| [**`RELEASE_READINESS.md`**](RELEASE_READINESS.md) | Explicit reviewed-tag staging, prior-upgrade verification, protected exact-byte publication and QA gates |
+| [**`MONETARY_POLICY.md`**](MONETARY_POLICY.md) | Exact Mainnet v2 consensus parameters, integer subsidy schedule (42,000 COIN nominal cap; smaller rounded scheduled sum) and illustrative emission under the dynamic 24-hour difficulty threshold |
 | [**`../CHANGELOG.md`**](../CHANGELOG.md) | Complete release-by-release changelog from `v0.3.0` through the latest shipped tag |
 
 ## 2. Contributor, Community & Security

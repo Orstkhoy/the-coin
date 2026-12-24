@@ -2,6 +2,33 @@
 
 All notable changes to **The Coin (`COIN`)** are documented in this file.
 
+## [Unreleased]
+
+## [0.8.6]
+
+### Wallet and recovery correctness
+- Protect an existing HD recovery root, including its BIP-39 passphrase, and retain independent keys when changing recovery configuration. Native Android scans must complete successfully before modifying the vault; failed balance/history synchronization retains a clearly labeled last verified snapshot.
+- Studio offers a complete encrypted two-store backup and a fresh-directory offline restore. Seed-only exports are explicitly partial. Exact debit/fee previews, explicit local submission/peer acknowledgement states, and desktop lifecycle improvements prevent misleading confirmations and accidental exit while minimized.
+- Expo keeps abandoned local drafts from consuming change reservations, persists externally exposed reservations before transfer, fails closed on incomplete pending-transaction lookups, requires endpoint-specific address-sync approval, and renders a locked state after interrupted authentication.
+
+### Node, relay and persistence
+- Shared `serve` state hosts optional authenticated JSON-RPC alongside P2P and Explorer. Refuse concurrent ownership of the same chain data directory, fail startup if a requested listener cannot bind, and expose lightweight relay health and queue telemetry.
+- Serialize outbound relay payloads once, enforce both job-count and allocated-byte budgets, reuse bounded fan-out workers, and distinguish peer rejection from transport success. Backpressure and local admission are reported separately from confirmation.
+- Use reversible block/transaction admission and targeted persistence so normal relay does not duplicate the entire UTXO set or mempool. A failed durable write restores prior state. Explicit verification compares cached UTXOs to replay; a network mismatch never silently resets the directory.
+- Align block-template sigops accounting with validation and use an unspendable zero-value coinbase output when there is no reward. Existing validation/monetary rules and network wire format are unchanged.
+- Extend exclusive local-chain ownership to desktop writer lifetimes and protect local wallet stores with stable, cooperative process locks, including wallet-using CLI/RPC commands. A new process cannot overwrite a newer independently generated key using a stale wallet snapshot. Explicit remote/air-gapped Studio does not write an unrelated local chain. Keep concurrent older versions closed because older binaries do not honor the new wallet lock. Atomic new-chain creation no longer overwrites a chain initialized by a concurrent process. Desktop Miner sync re-admits the current compatible pending pool after off-lock peer calls, commits before replacing live state, and rolls back failed local block/transaction persistence; Studio sync and mining no longer silently report unsaved work.
+
+### Follow-up audit hardening
+- Native password vault and Expo invalidate pending secret reveals/authentication on lock or lifecycle changes. Malformed wallet envelopes fail closed. Expo endpoint credentials and address sync approval bind to their intended scope and fail closed on interrupted writes or uncertain/pending funding data.
+- Desktop wallet recovery/legacy Explorer compatibility preserves verified funding, marks unknown availability conservatively, and refuses spend signing based on stale or uncertain funding. Studio dual-file encryption/rotation stages and restores both stores on failure; interrupted staging is not ignored.
+- Durable pending transaction rows match the actual accepted witness across upgrade/restart; legacy JSON archival cannot overwrite an existing backup. The RPC body envelope supports large native block payloads after authorization and under aggregate backpressure; one outbound block slot/frame is reserved from transaction-only queue saturation.
+- Stage a complete exact-run release manifest only. A separate protected, manually approved promotion must verify reviewed asset bytes, source/tag and prior published package identity; Android signer and monotonic package version gates prevent a wrong-key or stale-code release. Source and APK identities must agree with the intended new tag and matching changelog.
+
+### Documentation and release readiness
+- Distinguish the maximum scheduled subsidy, actual issued/circulating supply, dynamic difficulty threshold, private-key-local browser generation versus network lookup, and Bitcoin-shaped RPC versus The Coin wire formats. Document platform/hardware qualification limits.
+- Require all staged platform artifacts and their checksums before publishing a verified draft release. Regression tests cover recovery, UI contracts, storage, relay and release completeness.
+- Require the reviewed tag and current `main` commit to agree before staging/signing, and pin the source checked out in every release job. Non-secret PR CI now runs native Windows/macOS builds, exact optimized desktop headless smoke on all desktop targets, and isolated non-root container startup. Pin the Docker Rust builder to the matching Debian bookworm runtime. Document signed/unsigned artifact and host-runtime prerequisites accurately. Require actual same-production-signer native Android in-place upgrade on two disposable offline AOSP vault fixtures and bind its exact non-secret evidence to the reviewed staging manifest before publication.
+
 ## [0.8.5] - 2026-12-21
 
 ### Security & Hardening

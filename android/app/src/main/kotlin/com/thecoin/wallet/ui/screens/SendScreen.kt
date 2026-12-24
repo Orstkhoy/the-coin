@@ -2,6 +2,8 @@ package com.thecoin.wallet.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,6 +45,8 @@ import com.thecoin.wallet.crypto.CoinAddress
 import com.thecoin.wallet.crypto.CoinParams
 import com.thecoin.wallet.crypto.formatCoins
 import com.thecoin.wallet.ui.AppUiState
+import com.thecoin.wallet.ui.PreparedPayment
+import com.thecoin.wallet.ui.SendDraft
 import com.thecoin.wallet.ui.components.CoinCard
 import com.thecoin.wallet.ui.theme.LocalCoinPalette
 import com.thecoin.wallet.ui.theme.MonoFont
@@ -51,7 +55,7 @@ import com.thecoin.wallet.ui.theme.MonoFont
 fun SendScreen(
     state: AppUiState,
     onPreview: (from: String, to: String, amount: String, feeRate: Long, sweep: Boolean, rbf: Boolean, memo: String) -> Unit,
-    onBroadcast: (from: String, to: String, amount: String, feeRate: Long, sweep: Boolean, rbf: Boolean, memo: String) -> Unit,
+    onBroadcast: (PreparedPayment) -> Unit,
     onClearFeedback: () -> Unit,
     onCopyTxid: (String) -> Unit,
 ) {
@@ -64,11 +68,12 @@ fun SendScreen(
     var feeRate by remember { mutableLongStateOf(20L) }
     var rbf by remember { mutableStateOf(true) }
     var memo by remember { mutableStateOf("") }
-    var showConfirmDialog by remember { mutableStateOf(false) }
+    var confirmPayment by remember { mutableStateOf<PreparedPayment?>(null) }
 
     LaunchedEffect(state.wallets) {
         if (fromAddr.isBlank() || state.wallets.none { it.wallet.address == fromAddr }) {
-            fromAddr = state.wallets.firstOrNull()?.wallet?.address.orEmpty()
+            val next = state.wallets.firstOrNull()?.wallet?.address.orEmpty()
+            if (fromAddr != next) { fromAddr = next; onClearFeedback() }
         }
     }
 
@@ -81,7 +86,9 @@ fun SendScreen(
     val isAddressError = addressValidation != null && addressValidation.isFailure
     val memoBytes = remember(memo) { memo.toByteArray(Charsets.UTF_8).size }
     val isMemoTooLong = memoBytes > CoinParams.MAX_MEMO_BYTES
-    val canSubmit = !state.isSending &&
+    val draft = SendDraft(fromAddr, trimmedTo, amountText.trim(), feeRate, sweep, rbf, memo.trim())
+    val prepared = state.preparedPayment?.takeIf { it.draft == draft }
+    val canSubmit = !state.isSending && !state.isPreparingSend &&
         fromAddr.isNotBlank() &&
         isAddressValid &&
         !isMemoTooLong &&
@@ -100,42 +107,43 @@ fun SendScreen(
         else -> "Invalid address: ${addressValidation.exceptionOrNull()?.message ?: "unrecognized format"}"
     }
 
-    if (showConfirmDialog) {
+    confirmPayment?.let { approved ->
+        val tx = approved.transaction
         AlertDialog(
-            onDismissRequest = { showConfirmDialog = false },
+            onDismissRequest = { confirmPayment = null },
             containerColor = p.card,
             title = { Text("Confirm Transaction", color = p.text, fontWeight = FontWeight.ExtraBold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Review the details below before signing and broadcasting to Mainnet.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = p.soft,
-                    )
-                    PreviewRow("Recipient", trimmedTo)
-                    PreviewRow("Amount", if (sweep) "MAX (Sweep)" else "${amountText.trim()} COIN")
-                    PreviewRow("Fee Rate", "$feeRate sat/vB")
-                    if (memo.isNotBlank()) {
-                        PreviewRow("Memo", memo.trim())
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Review the exact signed payment before broadcasting. The amount and fee will not be recalculated.",
+                        style = MaterialTheme.typography.bodySmall, color = p.soft)
+                    Text("From", style = MaterialTheme.typography.bodySmall, color = p.soft)
+                    Text(approved.draft.fromAddress, fontFamily = MonoFont, fontSize = 12.sp, color = p.text)
+                    Text("Recipient", style = MaterialTheme.typography.bodySmall, color = p.soft)
+                    Text(approved.draft.toAddress, fontFamily = MonoFont, fontSize = 12.sp, color = p.text)
+                    PreviewRow("Recipient Receives", formatCoins(tx.sentUnits))
+                    PreviewRow("Miner Fee", formatCoins(tx.feeUnits))
+                    PreviewRow("Change Returned", formatCoins(tx.changeUnits))
+                    PreviewRow("Total Debit", formatCoins(tx.totalSpendUnits))
+                    PreviewRow("Effective Fee Rate", String.format("%.2f sat/vB", tx.effectiveFeeRate))
+                    if (approved.draft.memo.isNotBlank()) {
+                        Text("Memo: ${approved.draft.memo}", style = MaterialTheme.typography.bodySmall, color = p.text)
                     }
-                    PreviewRow("RBF", if (rbf) "Enabled" else "Disabled")
+                    PreviewRow("RBF", if (approved.draft.rbf) "Enabled" else "Disabled")
+                    if (prepared != approved) Text("Preview expired. Cancel and preview again.", color = p.red)
                 }
             },
             confirmButton = {
                 Button(
-                    onClick = {
-                        showConfirmDialog = false
-                        onBroadcast(fromAddr, toAddr, amountText, feeRate, sweep, rbf, memo)
-                    },
+                    onClick = { confirmPayment = null; onBroadcast(approved) },
+                    enabled = prepared == approved && !state.isSending,
                     colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
                 ) {
                     Text("Confirm & Send", fontWeight = FontWeight.Black)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showConfirmDialog = false }) {
-                    Text("Cancel", color = p.soft)
-                }
+                TextButton(onClick = { confirmPayment = null }) { Text("Cancel", color = p.soft) }
             },
         )
     }
@@ -149,7 +157,7 @@ fun SendScreen(
             CoinCard {
                 Text("Send COIN Transaction", style = MaterialTheme.typography.titleMedium, color = p.text)
                 Text(
-                    "Signed locally on your phone (BIP-143 SegWit / Legacy ECDSA) and broadcast directly to Mainnet.",
+                    "Signed locally on your phone and submitted to the selected Mainnet explorer. Peer relay and confirmation are separate.",
                     style = MaterialTheme.typography.bodySmall,
                     color = p.soft,
                 )
@@ -158,6 +166,7 @@ fun SendScreen(
                 Box {
                     OutlinedButton(
                         onClick = { if (state.wallets.isNotEmpty()) fromMenuOpen = true },
+                        enabled = !state.isSending,
                         modifier = Modifier.fillMaxWidth(),
                         border = BorderStroke(1.dp, p.borderStrong),
                     ) {
@@ -165,7 +174,7 @@ fun SendScreen(
                             Text("FROM WALLET", style = MaterialTheme.typography.labelMedium, color = p.muted)
                             Text(
                                 text = selectedWallet?.let {
-                                    "${it.wallet.label} — Avail: ${formatCoins(it.balance.availableUnits)}"
+                                    "${it.wallet.label} — Avail: ${if (it.balanceVerified) formatCoins(it.balance.availableUnits) else "unknown"}"
                                 } ?: "No unlocked wallet available",
                                 fontFamily = MonoFont,
                                 fontSize = 12.sp,
@@ -180,7 +189,7 @@ fun SendScreen(
                             DropdownMenuItem(
                                 text = {
                                     Text(
-                                        "${w.wallet.label} — ${formatCoins(w.balance.availableUnits)}",
+                                        "${w.wallet.label} — ${if (w.balanceVerified) formatCoins(w.balance.availableUnits) else "unknown"}",
                                         fontFamily = MonoFont,
                                         fontSize = 12.sp,
                                     )
@@ -197,6 +206,7 @@ fun SendScreen(
 
                 OutlinedTextField(
                     value = toAddr,
+                    enabled = !state.isSending,
                     onValueChange = { toAddr = it; onClearFeedback() },
                     label = { Text("Recipient Address") },
                     placeholder = { Text("coin1q..., coin1p..., or C...") },
@@ -217,8 +227,8 @@ fun SendScreen(
                 OutlinedTextField(
                     value = if (sweep) "" else amountText,
                     onValueChange = { amountText = it; onClearFeedback() },
-                    enabled = !sweep,
-                    label = { Text(if (sweep) "Sweeping 100% of mature UTXOs" else "Amount (COIN)") },
+                    enabled = !sweep && !state.isSending,
+                    label = { Text(if (sweep) "Sweeping available UTXOs" else "Amount (COIN)") },
                     placeholder = { Text("0.10") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -231,9 +241,9 @@ fun SendScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Send Max (Sweep)", style = MaterialTheme.typography.titleSmall, color = p.text)
-                        Text("Sweeps 100% of mature UTXOs with zero leftover dust", style = MaterialTheme.typography.bodySmall, color = p.muted)
+                        Text("Sweep only currently available unreserved outputs", style = MaterialTheme.typography.bodySmall, color = p.muted)
                     }
-                    Switch(checked = sweep, onCheckedChange = { sweep = it; onClearFeedback() })
+                    Switch(checked = sweep, enabled = !state.isSending, onCheckedChange = { sweep = it; onClearFeedback() })
                 }
 
                 // Fee Speed Presets
@@ -248,6 +258,7 @@ fun SendScreen(
                                     onClearFeedback()
                                 }
                             },
+                            enabled = !state.isSending,
                             modifier = Modifier.weight(1f),
                             contentPadding = PaddingValues(vertical = 8.dp),
                             border = BorderStroke(1.dp, if (active) p.accent else p.borderStrong),
@@ -259,6 +270,7 @@ fun SendScreen(
 
                 OutlinedTextField(
                     value = memo,
+                    enabled = !state.isSending,
                     onValueChange = {
                         memo = it
                         onClearFeedback()
@@ -288,6 +300,7 @@ fun SendScreen(
                     Text("Enable BIP125 Replace-By-Fee (RBF)", style = MaterialTheme.typography.bodySmall, color = p.soft)
                     Switch(
                         checked = rbf,
+                        enabled = !state.isSending,
                         onCheckedChange = {
                             rbf = it
                             onClearFeedback()
@@ -313,15 +326,15 @@ fun SendScreen(
                         enabled = canSubmit,
                         modifier = Modifier.weight(1f).height(46.dp),
                         border = BorderStroke(1.dp, p.borderStrong),
-                    ) { Text("Preview Fee", color = p.text, fontWeight = FontWeight.Bold) }
+                    ) { Text(if (state.isPreparingSend) "Preparing…" else "Preview Fee", color = p.text, fontWeight = FontWeight.Bold) }
 
                     Button(
-                        onClick = { showConfirmDialog = true },
-                        enabled = canSubmit,
+                        onClick = { confirmPayment = prepared },
+                        enabled = canSubmit && prepared != null,
                         modifier = Modifier.weight(1f).height(46.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
                     ) {
-                        Text(if (state.isSending) "Signing..." else "Sign & Send", fontWeight = FontWeight.Black)
+                        Text(if (state.isSending) "Sending…" else "Review & Send", fontWeight = FontWeight.Black)
                     }
                 }
 
@@ -335,7 +348,7 @@ fun SendScreen(
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text("Broadcasted to Mainnet!", color = p.green, fontWeight = FontWeight.ExtraBold)
+                        Text(state.sendBroadcastStatus ?: "Accepted by explorer", color = p.green, fontWeight = FontWeight.ExtraBold)
                         Text("TXID: ${state.sendBroadcastTxid}", fontFamily = MonoFont, fontSize = 11.sp, color = p.text)
                         OutlinedButton(onClick = { onCopyTxid(state.sendBroadcastTxid) }) {
                             Text("Copy TXID", fontSize = 12.sp, color = p.text)

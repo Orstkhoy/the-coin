@@ -55,11 +55,22 @@ pub fn dispatch(v: &Value) -> Result<Value> {
         }
         "network" => {
             let net:Network=arg(v,"network")?;
-            Ok(the_coin::ledger::networks::currency_spec_json(net))
+            let mut spec = the_coin::ledger::networks::currency_spec_json(net);
+            spec["coinbase_maturity"] = json!(net.params().coinbase_maturity);
+            spec["max_supply"] = json!(the_coin::constants::MAX_SUPPLY);
+            Ok(spec)
         }
         "transaction" => {
             let tx=the_coin::transaction::Transaction::from_bitcoin_hex(string(v,"hex")?).map_err(|e|e.to_string())?;
-            Ok(json!({"txid":tx.txid_hex(),"spent":tx.inputs.iter().map(|i|format!("{}:{}",hex::encode(i.prev_txid),i.prev_vout)).collect::<Vec<_>>()}))
+            Ok(json!({
+                "txid": tx.txid_hex(),
+                "spent": tx.inputs.iter().map(|i|format!("{}:{}",hex::encode(i.prev_txid),i.prev_vout)).collect::<Vec<_>>(),
+                "outputs": tx.outputs.iter().map(|o| json!({
+                    "value": o.value,
+                    "script": hex::encode(o.script_pubkey.to_bitcoin_script().as_bytes()),
+                })).collect::<Vec<_>>(),
+                "is_coinbase": tx.is_coinbase(),
+            }))
         }
         "proof" | "proofStart" | "proofPage" | "proofCancel" => proof::run(v),
         "build"|"inspect"|"sign"|"combine"|"finalize"|"bump" => spend::run(v),

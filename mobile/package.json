@@ -1,6 +1,6 @@
 {
   "name": "the-coin-wallet",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "main": "index.js",
   "scripts": {
     "test": "cargo test --locked --manifest-path core/Cargo.toml",
@@ -8,6 +8,7 @@
     "ios": "bash scripts/ios-core.sh && expo run:ios",
     "start": "expo start",
     "typecheck": "tsc --noEmit",
+    "test:ui": "node --test tests/*.test.cjs",
     "bundle": "expo export --platform all"
   },
   "dependencies": {

@@ -1,8 +1,8 @@
-//! Hardened, Zero-Server-Knowledge Public Web Portal & Block Explorer for The Coin.
+//! Public Web Portal & Block Explorer for The Coin; signing remains on the client.
 //!
 //! Security guarantees:
-//! - 100% read-only blockchain explorer: NEVER generates, holds, receives, or signs any private keys.
-//! - Wallet generation in the UI runs 100% client-side in the visitor's browser (zero network traffic).
+//! - The explorer server never generates, holds, receives, or signs private keys; combined serve accepts signed transactions.
+//! - Wallet generation runs client-side in the browser; public chain lookups and signed broadcasts use the network.
 //! - Per-IP sliding-window HTTP rate limiting + bounded request size + strict CSP & security headers.
 
 use serde_json::{json, Value};
@@ -87,8 +87,18 @@ pub fn run_explorer_with_relay(
 ) -> Result<(), String> {
     let listener = TcpListener::bind(listen_addr)
         .map_err(|e| format!("failed to bind Block Explorer on {listen_addr}: {e}"))?;
+    run_explorer_on_listener(listener, storage, shared_state, p2p_relay_addr, relay_handle)
+}
+pub fn run_explorer_on_listener(
+    listener: TcpListener,
+    storage: Storage,
+    shared_state: Option<Arc<Mutex<Blockchain>>>,
+    p2p_relay_addr: Option<String>,
+    relay_handle: Option<RelayHandle>,
+) -> Result<(), String> {
+    let listen_addr = listener.local_addr().map_err(|e| e.to_string())?;
     println!(
-        "[Explorer] Hardened Zero-Knowledge Web Portal & Block Explorer live at http://{listen_addr}"
+        "[Explorer] Local-signing web portal and block explorer listening at http://{listen_addr}"
     );
 
     let rate_map: Arc<Mutex<HashMap<String, (Instant, u32)>>> =
@@ -160,24 +170,19 @@ fn allow_ip(map: &mut HashMap<String, (Instant, u32)>, ip: &str) -> bool {
 
 #[derive(Default)]
 struct ExplorerResponseCache {
-    key: (String, u64, usize, String),
+    key: (String, u64, Vec<(crate::crypto::Hash256, u64, usize, usize)>),
     status_json: Option<Value>,
     metrics_text: Option<String>,
 }
 
 static EXPLORER_CACHE: OnceLock<Mutex<ExplorerResponseCache>> = OnceLock::new();
 
-fn chain_cache_key(chain: &Blockchain) -> (String, u64, usize, String) {
+fn chain_cache_key(chain: &Blockchain) -> (String, u64, Vec<(crate::crypto::Hash256, u64, usize, usize)>) {
     let tip = chain.tip().ok().map(Block::hash_hex).unwrap_or_default();
-    let height = chain.height();
-    let mp_len = chain.mempool.len();
-    let mp_first = chain
-        .mempool
-        .transactions()
-        .first()
-        .map(|t| hex::encode(t.txid()))
-        .unwrap_or_default();
-    (tip, height, mp_len, mp_first)
+    let mut ids: Vec<_> = chain.mempool.entries.iter()
+        .map(|(id, entry)| (*id, entry.fee, entry.vsize, entry.weight)).collect();
+    ids.sort_unstable();
+    (tip, chain.height(), ids)
 }
 
 fn with_chain<T, F>(
@@ -231,9 +236,9 @@ fn handle_request_full(
     storage: &Storage,
     rate_map: &Mutex<HashMap<String, (Instant, u32)>>,
     shared_state: Option<&Arc<Mutex<Blockchain>>>,
-    p2p_relay_addr: Option<&str>,
+    _p2p_relay_addr: Option<&str>,
     relay_handle: Option<&RelayHandle>,
-    tx_write_lock: &Mutex<()>,
+    _tx_write_lock: &Mutex<()>,
 ) {
     let deadline = Instant::now() + EXPLORER_READ_DEADLINE;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -396,59 +401,38 @@ fn handle_request_full(
             }
         };
         let txid = tx.txid_hex();
-        let relay_info: Result<(Network, String, bool), (&'static str, String)> =
-            if let Some(state) = shared_state {
-                let mut guard = lock_unpoisoned(state);
-                let prev_mempool = guard.mempool.clone();
-                if let Err(e) = guard.add_to_mempool(tx.clone()) {
-                    Err(("400 Bad Request", e.to_string()))
-                } else if let Err(e) = storage.save_chain(&guard) {
-                    guard.mempool = prev_mempool;
-                    Err(("500 Internal Server Error", e.to_string()))
-                } else {
-                    let net = guard.network;
-                    let local_p2p = p2p_relay_addr
-                        .map(String::from)
-                        .unwrap_or_else(|| format!("127.0.0.1:{}", net.params().default_p2p_port));
-                    Ok((net, local_p2p, true))
+        let Some(state) = shared_state.filter(|_| relay_handle.is_some()) else {
+            send_json(stream, "503 Service Unavailable", &json!({
+                "error": "This explorer is read-only. Submit through a node started with the-coin serve."
+            }));
+            return;
+        };
+        let persisted = {
+            let mut guard = lock_unpoisoned(state);
+            if let Some(entry) = guard.mempool.entries.get(&tx.txid()) {
+                // A caller can retry an uncertain/lost relay without replacing a valid tx.
+                let relay_queued = relay_handle.unwrap().relay_tx(&entry.tx);
+                drop(guard);
+                send_json(stream, "200 OK", &json!({
+                    "txid": txid, "status": "queued", "relay_queued": relay_queued
+                }));
+                return;
+            }
+            match guard.queue_transaction_persisted_with_id(tx.clone(), |c, id| storage.save_mempool_admission(c, id)) {
+                Ok(_) => Ok(()),
+                Err(crate::storage::StorageError::Chain(e)) => Err(("400 Bad Request", e.to_string())),
+                Err(e) => {
+                    eprintln!("[Explorer] Failed to commit transaction: {e}");
+                    Err(("500 Internal Server Error", "Local storage unavailable".into()))
                 }
-            } else {
-                let _write_guard = lock_unpoisoned(tx_write_lock);
-                match storage.load_chain() {
-                    Ok(mut chain) => {
-                        if let Err(e) = chain.add_to_mempool(tx.clone()) {
-                            Err(("400 Bad Request", e.to_string()))
-                        } else if let Err(e) = storage.save_chain(&chain) {
-                            Err(("500 Internal Server Error", e.to_string()))
-                        } else {
-                            let net = chain.network;
-                            let local_p2p = p2p_relay_addr.map(String::from).unwrap_or_else(|| {
-                                format!("127.0.0.1:{}", net.params().default_p2p_port)
-                            });
-                            Ok((net, local_p2p, false))
-                        }
-                    }
-                    Err(e) => Err(("500 Internal Server Error", e.to_string())),
-                }
-            };
-        match relay_info {
-            Ok((net, local_p2p, used_shared_state)) => {
-                // Lock is already dropped before relaying to peers.
-                // When co-located with P2P (`shared_state` + `relay_handle`), enqueue directly
-                // into the P2P relay worker instead of looping back via TCP `NewTx` (which would
-                // drop relay as "tx already known").
-                if used_shared_state {
-                    if let Some(handle) = relay_handle {
-                        let _ = handle.relay_tx(tx);
-                    } else {
-                        let _ = crate::network::broadcast_tx(&local_p2p, &tx, net);
-                    }
-                } else if let Some(handle) = relay_handle {
-                    let _ = handle.relay_tx(tx);
-                } else {
-                    let _ = crate::network::broadcast_tx(&local_p2p, &tx, net);
-                }
-                send_json(stream, "200 OK", &json!({ "txid": txid, "status": "queued" }));
+            }
+        };
+        match persisted {
+            Ok(()) => {
+                let relay_queued = relay_handle.unwrap().relay_tx(&tx);
+                send_json(stream, "200 OK", &json!({
+                    "txid": txid, "status": "queued", "relay_queued": relay_queued
+                }));
             }
             Err((status, msg)) => send_json(stream, status, &json!({ "error": msg })),
         }
@@ -475,6 +459,16 @@ fn handle_request_full(
         "/" | "/index.html" => {
             send_http(stream, "200 OK", "text/html; charset=utf-8", EXPLORER_HTML);
         }
+        "/api/health" => {
+            let ready = relay_handle.is_none_or(RelayHandle::worker_alive);
+            let (bytes, jobs, drops) = relay_handle.map(RelayHandle::queue_usage).unwrap_or_default();
+            send_json(stream, if ready { "200 OK" } else { "503 Service Unavailable" }, &json!({
+                "ready": ready,
+                "mode": if relay_handle.is_some() { "node" } else { "read_only" },
+                "relay_queue_bytes": bytes, "relay_queue_jobs": jobs,
+                "relay_enqueue_rejections": drops,
+            }));
+        }
         "/metrics" => {
             let res = with_chain(storage, shared_state, |chain| {
                 let key = chain_cache_key(chain);
@@ -491,12 +485,13 @@ fn handle_request_full(
                 built
             });
             match res {
-                Ok(body) => send_http(
-                    stream,
-                    "200 OK",
-                    "text/plain; version=0.0.4; charset=utf-8",
-                    &body,
-                ),
+                Ok(mut body) => {
+                    if let Some(relay) = relay_handle {
+                        let (bytes, jobs, drops) = relay.queue_usage();
+                        body.push_str(&format!("thecoin_relay_queue_bytes {bytes}\nthecoin_relay_queue_jobs {jobs}\nthecoin_relay_enqueue_rejections_total {drops}\n"));
+                    }
+                    send_http(stream, "200 OK", "text/plain; version=0.0.4; charset=utf-8", &body)
+                },
                 Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e })),
             }
         }
@@ -703,16 +698,16 @@ fn build_prometheus_metrics(chain: &Blockchain) -> String {
             "# HELP thecoin_difficulty_bits Compact nBits target for the next block.\n",
             "# TYPE thecoin_difficulty_bits gauge\n",
             "thecoin_difficulty_bits {difficulty_bits}\n",
-            "# HELP thecoin_emission_24h_units Units mined in the rolling 24-hour window.\n",
+            "# HELP thecoin_emission_24h_units Scheduled subsidy units over the rolling 24-hour block-time window.\n",
             "# TYPE thecoin_emission_24h_units gauge\n",
             "thecoin_emission_24h_units {mined_24h}\n",
-            "# HELP thecoin_emission_ceiling_units Dynamic 24-hour emission ceiling in base units.\n",
+            "# HELP thecoin_emission_ceiling_units Dynamic emission difficulty threshold in base units; not a hard issuance cap.\n",
             "# TYPE thecoin_emission_ceiling_units gauge\n",
             "thecoin_emission_ceiling_units {ceiling_24h}\n",
             "# HELP thecoin_throttle_active Whether the 24-hour emission difficulty throttle is active (1) or inactive (0).\n",
             "# TYPE thecoin_throttle_active gauge\n",
             "thecoin_throttle_active {throttle_active}\n",
-            "# HELP thecoin_total_supply_units Total circulating supply in base units across the UTXO set.\n",
+            "# HELP thecoin_total_supply_units Current unspent output value in base units.\n",
             "# TYPE thecoin_total_supply_units gauge\n",
             "thecoin_total_supply_units {total_supply_units}\n",
         ),
@@ -756,12 +751,13 @@ fn build_status(chain: &Blockchain) -> Value {
 
     let mempool_txs: Vec<Value> = chain
         .mempool
-        .transactions()
-        .iter()
-        .map(|tx| {
-            let entry = &chain.mempool.entries[&tx.txid()];
+        .relay_order_ids()
+        .into_iter()
+        .map(|id| {
+            let entry = &chain.mempool.entries[&id];
+            let tx = &entry.tx;
             json!({
-                "txid": tx.txid_hex(),
+                "txid": hash_to_hex(&id),
                 "fee_formatted": format_coins(entry.fee),
                 "fee_rate": (entry.fee_rate() * 100.0).round() / 100.0,
                 "vsize": entry.vsize,
@@ -1036,6 +1032,8 @@ fn address_detail_json(chain: &Blockchain, addr: &str) -> Result<Value, String> 
                 "height": e.height,
                 "is_coinbase": e.is_coinbase,
                 "mature": mature,
+                "confirmations": confs,
+                "spendable": mature && !chain.mempool.spends_outpoint(op),
                 "maturing_in": if mature { None } else { Some(maturity - confs) },
             })
         })
@@ -1094,17 +1092,20 @@ fn address_utxos_esplora_json(chain: &Blockchain, addr: &str) -> Result<Value, S
                 .get(e.height as usize)
                 .map(|b| b.hash_hex())
                 .unwrap_or_default();
-            let spendable =
-                !e.is_coinbase || (tip_h + 1).saturating_sub(e.height) >= maturity;
+            let confirmations = (tip_h + 1).saturating_sub(e.height);
+            let mature = !e.is_coinbase || confirmations >= maturity;
+            let spendable = mature && !chain.mempool.spends_outpoint(op);
             json!({
                 "txid": hash_to_hex(&op.txid),
                 "vout": op.vout,
                 "value": e.output.value,
                 "scriptpubkey": btc_spk_hex,
                 "is_coinbase": e.is_coinbase,
+                "mature": mature,
                 "spendable": spendable,
                 "status": {
                     "confirmed": true,
+                    "confirmations": confirmations,
                     "block_height": e.height,
                     "block_hash": block_hash,
                 }

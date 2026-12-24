@@ -144,7 +144,14 @@ impl Transaction {
             },
         };
 
-        let mut outputs = vec![TxOutput::to_address(reward, miner_address, network)?];
+        let payout = TxOutput::to_address(reward, miner_address, network)?;
+        // Consensus forbids zero-valued spendable outputs. When subsidy and fees are both
+        // zero, the coinbase still needs an output, but it must be provably unspendable.
+        let mut outputs = vec![if reward == 0 {
+            TxOutput::op_return(Vec::new())
+        } else {
+            payout
+        }];
         if let Some(commitment) = witness_commitment {
             let mut commit_data = Vec::with_capacity(36);
             commit_data.extend_from_slice(&[0xaa, 0x21, 0xa9, 0xed]); // BIP141 commitment header

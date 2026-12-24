@@ -66,6 +66,10 @@ fun ActivityScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = p.soft,
                 )
+                if (!state.networkOnline || !state.portfolioVerified) {
+                    Text(if (state.portfolioVerified) "Showing last verified history. Refresh incomplete." else "Wallet activity has not been verified yet.",
+                        style = MaterialTheme.typography.bodySmall, color = p.amber)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("all" to "All", "payments" to "Payments", "mined" to "Mined", "pending" to "Pending").forEach { (k, lbl) ->
                         val active = filter == k
@@ -86,7 +90,8 @@ fun ActivityScreen(
                 CoinCard {
                     Text(
                         text = if (!state.vaultUnlocked) "Unlock your vault to view wallet activity."
-                        else "No transactions match this filter yet. Mine blocks or receive COIN to see live activity.",
+                        else if (!state.portfolioVerified) "Transaction history is not available until a complete sync."
+                        else "No transactions match this filter in the last verified history.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = p.soft,
                     )

@@ -60,26 +60,10 @@ const COINBASE_WEIGHT_RESERVE: usize = 4_000;
 /// Sigops cost reserved in block templates for the coinbase output (up to 1 legacy P2PKH = 4).
 const COINBASE_SIGOPS_RESERVE: usize = 4;
 
-/// Compute BIP141-style signature operations cost for a single transaction,
-/// delegating directly to `crate::block`'s unified Taproot-annex-stripping and raw-script
-/// sigops helpers so mempool and block accounting cannot diverge.
-pub(crate) fn tx_sigops_cost(tx: &Transaction) -> usize {
-    let mut cost: usize = 0;
-    for out in &tx.outputs {
-        cost = cost.saturating_add(
-            crate::block::legacy_script_sigops(&out.script_pubkey).saturating_mul(4),
-        );
-    }
-    let is_cb = tx.is_coinbase();
-    for inp in &tx.inputs {
-        cost = cost.saturating_add(
-            crate::block::legacy_script_sigops(&inp.script_sig).saturating_mul(4),
-        );
-        if !is_cb && !inp.witness.is_empty() {
-            cost = cost.saturating_add(crate::block::witness_only_sigops(&inp.witness));
-        }
-    }
-    cost
+/// Context-free count retained only for tests of legacy/witness-only accounting.
+#[cfg(test)]
+fn tx_sigops_cost(tx: &Transaction) -> usize {
+    crate::block::tx_sigops_cost_with_prevouts_lookup(tx, |_| None)
 }
 
 /// Commitment over the ordered spent prevouts (`value` + `script_pubkey`) validated at admission.
@@ -337,6 +321,18 @@ pub struct Mempool {
     total_weight: usize,
 }
 
+/// Retain only entries evicted by a single successful admission until the caller commits it.
+pub(crate) struct AdmissionUndo {
+    pub(crate) inserted: Hash256,
+    evicted: Vec<MempoolEntry>,
+}
+
+/// Only removed entries and changed metadata are retained for rollback after a failed tip commit.
+pub(crate) struct PruneUndo {
+    removed: HashMap<Hash256, MempoolEntry>,
+    old_metadata: Vec<(Hash256, u64, usize, Hash256)>,
+}
+
 impl Mempool {
     pub fn new() -> Self {
         Self::default()
@@ -420,7 +416,7 @@ impl Mempool {
     }
 
     /// Topological parent-before-child ordering of mempool txids, prioritizing higher fee rates.
-    fn relay_order_ids(&self) -> Vec<Hash256> {
+    pub(crate) fn relay_order_ids(&self) -> Vec<Hash256> {
         let mut waiting = HashMap::with_capacity(self.entries.len());
         let mut ready = BTreeSet::new();
         for (id, entry) in &self.entries {
@@ -465,6 +461,11 @@ impl Mempool {
     /// Return all UTXO OutPoints currently spent by pending mempool transactions.
     pub fn spent_outpoints(&self) -> HashSet<OutPoint> {
         self.spent_by.keys().cloned().collect()
+    }
+
+    /// True if this outpoint is already reserved by an admitted mempool transaction.
+    pub fn spends_outpoint(&self, outpoint: &OutPoint) -> bool {
+        self.spent_by.contains_key(outpoint)
     }
 
     /// Collect all transitive CPFP descendants of `roots` currently in the mempool,
@@ -735,6 +736,18 @@ impl Mempool {
         )
     }
 
+    pub(crate) fn add_transaction_reversible(
+        &mut self, tx: Transaction, confirmed_utxos: &UtxoSet, next_height: u64, network: Network,
+    ) -> Result<(u64, Vec<Hash256>, AdmissionUndo), MempoolError> {
+        self.admit_reversible(tx, confirmed_utxos, next_height, network, MAX_MEMPOOL_TXS, 64 * MAX_BLOCK_WEIGHT)
+    }
+
+    pub(crate) fn rollback_admission(&mut self, undo: AdmissionUndo) {
+        self.entries.remove(&undo.inserted);
+        self.entries.extend(undo.evicted.into_iter().map(|entry| (entry.txid, entry)));
+        self.rebuild_indices();
+    }
+
     fn admit(
         &mut self,
         tx: Transaction,
@@ -744,6 +757,19 @@ impl Mempool {
         entry_limit: usize,
         weight_limit: usize,
     ) -> Result<(u64, Vec<Hash256>), MempoolError> {
+        self.admit_reversible(tx, confirmed_utxos, next_height, network, entry_limit, weight_limit)
+            .map(|(fee, evicted, _)| (fee, evicted))
+    }
+
+    fn admit_reversible(
+        &mut self,
+        tx: Transaction,
+        confirmed_utxos: &UtxoSet,
+        next_height: u64,
+        network: Network,
+        entry_limit: usize,
+        weight_limit: usize,
+    ) -> Result<(u64, Vec<Hash256>, AdmissionUndo), MempoolError> {
         let txid = tx.txid();
         if self.entries.contains_key(&txid) {
             return Err(MempoolError::DuplicateTx(hash_to_hex(&txid)));
@@ -760,10 +786,6 @@ impl Mempool {
         let vsize = tx.vsize();
         if weight > MAX_BLOCK_WEIGHT || weight > weight_limit {
             return Err(MempoolError::WeightBudget);
-        }
-        let sigops_cost = tx_sigops_cost(&tx);
-        if sigops_cost.saturating_add(COINBASE_SIGOPS_RESERVE) > MAX_BLOCK_SIGOPS_COST {
-            return Err(MempoolError::SigopsLimitExceeded);
         }
         if entry_limit == 0 {
             return Err(MempoolError::MempoolFull {
@@ -862,6 +884,12 @@ impl Mempool {
 
         // Build targeted O(|tx.inputs|) UTXO overlay and compute fee cheaply before signature checks.
         let view = self.utxo_view_for_tx(&tx, confirmed_utxos, next_height, &evicted_set);
+        let sigops_cost = crate::block::tx_sigops_cost_with_prevouts_lookup(&tx, |op| {
+            view.utxos.get(op).map(|entry| &entry.output.script_pubkey)
+        });
+        if sigops_cost.saturating_add(COINBASE_SIGOPS_RESERVE) > MAX_BLOCK_SIGOPS_COST {
+            return Err(MempoolError::SigopsLimitExceeded);
+        }
         let mut seen_inputs = HashSet::with_capacity(tx.inputs.len());
         let mut input_sum: u64 = 0;
         let mut prevout_refs: Vec<&TxOutput> = Vec::with_capacity(tx.inputs.len());
@@ -1015,9 +1043,7 @@ impl Mempool {
 
         let mut evicted_list: Vec<_> = evicted_set.into_iter().collect();
         evicted_list.sort_unstable();
-        for id in &evicted_list {
-            self.remove_entry(id);
-        }
+        let evicted = evicted_list.iter().filter_map(|id| self.remove_entry(id)).collect();
 
         self.insert_entry(MempoolEntry {
             txid,
@@ -1028,7 +1054,7 @@ impl Mempool {
             sigops_cost,
             prevouts_hash,
         });
-        Ok((fee, evicted_list))
+        Ok((fee, evicted_list, AdmissionUndo { inserted: txid, evicted }))
     }
 
     /// Select transactions for a new block template, ordered by multi-hop ancestor-package
@@ -1075,16 +1101,12 @@ impl Mempool {
             };
 
             let mut pkg_weight: usize = 0;
-            let mut pkg_sigops: usize = 0;
             for id in &pkg {
                 if let Some(e) = self.entries.get(id) {
                     pkg_weight = pkg_weight.saturating_add(e.weight);
-                    pkg_sigops = pkg_sigops.saturating_add(e.sigops_cost);
                 }
             }
-            if total_weight.saturating_add(pkg_weight) > MAX_BLOCK_WEIGHT
-                || total_sigops.saturating_add(pkg_sigops) > MAX_BLOCK_SIGOPS_COST
-            {
+            if total_weight.saturating_add(pkg_weight) > MAX_BLOCK_WEIGHT {
                 continue;
             }
 
@@ -1094,8 +1116,10 @@ impl Mempool {
             let pkg_ordered = self.topo_sort_subset(&pkg);
             let mut pkg_spent: HashSet<OutPoint> = HashSet::new();
             let mut pkg_added: HashMap<OutPoint, UtxoEntry> = HashMap::new();
-            let mut pkg_fees: Vec<(Hash256, u64)> = Vec::with_capacity(pkg_ordered.len());
+            let mut pkg_fees: Vec<(Hash256, u64, usize)> = Vec::with_capacity(pkg_ordered.len());
             let mut failed_tx: Option<Hash256> = None;
+            let mut pkg_sigops = 0usize;
+            let mut over_sigops_budget = false;
 
             for &id in &pkg_ordered {
                 let entry = &self.entries[&id];
@@ -1114,6 +1138,18 @@ impl Mempool {
                 );
                 match res {
                     Ok(fee) => {
+                        // Recount from the validated prevouts in this package/overlay. Do not rely
+                        // on context-free estimates or stale metadata captured at admission.
+                        let sigops = crate::block::tx_sigops_cost_with_prevouts_lookup(&entry.tx, |op| {
+                            if pkg_spent.contains(op) { None } else {
+                                pkg_added.get(op).or_else(|| overlay.get(op)).map(|u| &u.output.script_pubkey)
+                            }
+                        });
+                        pkg_sigops = pkg_sigops.saturating_add(sigops);
+                        if total_sigops.saturating_add(pkg_sigops) > MAX_BLOCK_SIGOPS_COST {
+                            over_sigops_budget = true;
+                            break;
+                        }
                         // BIP30 check against overlay + staging layer.
                         let mut dup_outpoint = false;
                         for (vout, out) in entry.tx.outputs.iter().enumerate() {
@@ -1153,7 +1189,7 @@ impl Mempool {
                                 },
                             );
                         }
-                        pkg_fees.push((id, fee));
+                        pkg_fees.push((id, fee, sigops));
                     }
                     Err(_) => {
                         failed_tx = Some(id);
@@ -1162,6 +1198,9 @@ impl Mempool {
                 }
             }
 
+            if over_sigops_budget {
+                continue;
+            }
             if let Some(bad_id) = failed_tx {
                 failed_set.insert(bad_id);
                 failed_set.insert(best_id);
@@ -1169,7 +1208,7 @@ impl Mempool {
             }
 
             // Commit the validated package to the block template and overlay.
-            for (id, fee) in pkg_fees {
+            for (id, fee, sigops) in pkg_fees {
                 let entry = &self.entries[&id];
                 if overlay.apply_transaction(&entry.tx, next_height).is_ok() {
                     selected_set.insert(id);
@@ -1178,7 +1217,7 @@ impl Mempool {
                     }
                     total_fees = total_fees.saturating_add(fee);
                     total_weight = total_weight.saturating_add(entry.weight);
-                    total_sigops = total_sigops.saturating_add(entry.sigops_cost);
+                    total_sigops = total_sigops.saturating_add(sigops);
                     selected.push(entry.tx.clone());
                 }
             }
@@ -1225,6 +1264,16 @@ impl Mempool {
         next_height: u64,
         network: Network,
     ) {
+        self.prune_after_block_reversible(confirmed_txids, utxo_set, next_height, network);
+    }
+
+    pub(crate) fn prune_after_block_reversible(
+        &mut self,
+        confirmed_txids: &HashSet<Hash256>,
+        utxo_set: &UtxoSet,
+        next_height: u64,
+        network: Network,
+    ) -> PruneUndo {
         let mut ordered_ids = self.relay_order_ids();
         ordered_ids.retain(|id| !confirmed_txids.contains(id));
 
@@ -1233,6 +1282,7 @@ impl Mempool {
         self.children_of.clear();
         self.total_weight = 0;
 
+        let mut old_metadata = Vec::new();
         let empty_excluded = HashSet::new();
         for id in ordered_ids {
             let Some(mut entry) = old_entries.remove(&id) else {
@@ -1246,10 +1296,36 @@ impl Mempool {
                 next_height,
                 network,
             ) {
+                let sigops = crate::block::tx_sigops_cost_with_prevouts_lookup(&entry.tx, |op| {
+                    view.utxos.get(op).map(|u| &u.output.script_pubkey)
+                });
+                if sigops.saturating_add(COINBASE_SIGOPS_RESERVE) > MAX_BLOCK_SIGOPS_COST {
+                    old_entries.insert(id, entry);
+                    continue;
+                }
+                if entry.fee != fee || entry.sigops_cost != sigops {
+                    old_metadata.push((id, entry.fee, entry.sigops_cost, entry.prevouts_hash));
+                }
                 entry.fee = fee;
+                entry.sigops_cost = sigops;
                 self.insert_entry(entry);
+            } else {
+                old_entries.insert(id, entry);
             }
         }
+        PruneUndo { removed: old_entries, old_metadata }
+    }
+
+    pub(crate) fn rollback_prune(&mut self, undo: PruneUndo) {
+        self.entries.extend(undo.removed);
+        for (id, fee, sigops, prevouts) in undo.old_metadata {
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.fee = fee;
+                entry.sigops_cost = sigops;
+                entry.prevouts_hash = prevouts;
+            }
+        }
+        self.rebuild_indices();
     }
 }
 
@@ -2366,5 +2442,12 @@ mod admission_tests {
             .sum::<usize>()
             .saturating_add(COINBASE_SIGOPS_RESERVE);
         assert!(total_sigops <= MAX_BLOCK_SIGOPS_COST);
+        let cb = Transaction::new_coinbase(&a.address, 10_000_000 + total_fees2, h2, "fixture", None, net).unwrap();
+        let block = crate::block::Block::new(h2, chain2.tip().unwrap().hash(),
+            std::iter::once(cb).chain(selected2.iter().cloned()).collect(), chain2.next_bits(), 0);
+        let consensus_cost = block.sigops_cost_with_prevouts(&chain2.utxo_set);
+        let cached_cost = selected2.iter().map(|tx| chain2.mempool.entries[&tx.txid()].sigops_cost).sum::<usize>();
+        assert_eq!(consensus_cost, cached_cost); // SegWit coinbase has zero legacy sigops.
+        assert!(consensus_cost <= MAX_BLOCK_SIGOPS_COST);
     }
 }

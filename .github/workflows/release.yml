@@ -8,27 +8,67 @@ on:
 
 permissions:
   contents: read
+  actions: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  identity:
+    name: Verify tagged release identity
+    runs-on: ubuntu-latest
+    outputs:
+      previous_tag: ${{ steps.versions.outputs.previous_tag }}
+      source_commit: ${{ steps.versions.outputs.source_commit }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Validate release manifests, prior tag and gate tests
+        id: versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$REF" == "refs/tags/$TAG" ]] || { echo "Release staging must use a reviewed tag; branch QA uses CI."; exit 1; }
+          PREVIOUS=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          jq -e --arg previous "$PREVIOUS" '.tag == $previous' .github/scripts/native_android_predecessor.json >/dev/null
+          python3 .github/scripts/verify_release_identity.py --tag "$TAG" --previous-tag "$PREVIOUS"
+          COMMIT=$(git rev-parse HEAD)
+          git ls-remote --exit-code origin "refs/tags/$TAG" "refs/tags/$TAG^{}" refs/heads/main > reviewed-refs.txt
+          python3 .github/scripts/verify_release_refs.py --refs reviewed-refs.txt --tag "$TAG" --commit "$COMMIT"
+          gh api --method GET "repos/$GITHUB_REPOSITORY/environments/android-production-signing" > signer-environment.json
+          gh api --method GET "repos/$GITHUB_REPOSITORY/environments/android-production-signing/deployment-branch-policies?per_page=100" > signer-policies.json
+          python3 .github/scripts/verify_release_environment.py --environment signer-environment.json --policies signer-policies.json --name android-production-signing --ref "$REF"
+          python3 -B .github/scripts/test_verify_release_assets.py
+          python3 -B .github/scripts/test_release_promotion.py
+          python3 -B .github/scripts/test_release_refs.py
+          python3 -B .github/scripts/test_native_upgrade_report.py
+          echo "previous_tag=$PREVIOUS" >> "$GITHUB_OUTPUT"
+          echo "source_commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
   build:
-    permissions:
-      contents: write
+    needs: identity
     strategy:
       matrix:
         include:
           - os: ubuntu-latest
+            runner_arch: X64
             node_artifact: the-coin-linux-x86_64
             wallet_artifact: the-coin-wallet-linux-x86_64
             miner_artifact: the-coin-miner-linux-x86_64
             checksum_artifact: SHA256SUMS-linux-x86_64.txt
             ext: ""
           - os: windows-latest
+            runner_arch: X64
             node_artifact: the-coin-windows-x86_64.exe
             wallet_artifact: the-coin-wallet-windows-x86_64.exe
             miner_artifact: the-coin-miner-windows-x86_64.exe
             checksum_artifact: SHA256SUMS-windows-x86_64.txt
             ext: ".exe"
           - os: macos-latest
+            runner_arch: ARM64
             node_artifact: the-coin-macos-arm64
             wallet_artifact: the-coin-wallet-macos-arm64
             miner_artifact: the-coin-miner-macos-arm64
@@ -38,10 +78,24 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          ref: ${{ needs.identity.outputs.source_commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # pinned action
+        with:
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check artifact architecture
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.runner_arch }}
+        run: test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked --bins
+      - name: Smoke exact optimized desktop binaries before packaging
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1; then python3 tests/desktop_release_smoke.py; else python tests/desktop_release_smoke.py; fi
       - name: Package binaries and SHA256SUMS
         shell: bash
         run: |
@@ -54,23 +108,26 @@ jobs:
           else
             shasum -a 256 ${{ matrix.node_artifact }} ${{ matrix.wallet_artifact }} ${{ matrix.miner_artifact }} > ${{ matrix.checksum_artifact }}
           fi
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+      - name: Stage desktop artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          files: |
+          name: payload-${{ github.run_attempt }}-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
             ${{ matrix.node_artifact }}
             ${{ matrix.wallet_artifact }}
             ${{ matrix.miner_artifact }}
             ${{ matrix.checksum_artifact }}
 
   android:
+    needs: identity
     environment: android-production-signing
-    permissions:
-      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.identity.outputs.source_commit }}
+          persist-credentials: false
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
@@ -79,6 +136,20 @@ jobs:
       - name: Install Android SDK Platform 36
         run: |
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+      - name: Recheck exact remote refs and protected independent signing approval policy
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.ref }}
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ needs.identity.outputs.source_commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          git ls-remote --exit-code origin "refs/tags/$TAG" "refs/tags/$TAG^{}" refs/heads/main > reviewed-refs.txt
+          python3 .github/scripts/verify_release_refs.py --refs reviewed-refs.txt --tag "$TAG" --commit "$COMMIT"
+          gh api --method GET "repos/$GITHUB_REPOSITORY/environments/android-production-signing" > signer-environment.json
+          gh api --method GET "repos/$GITHUB_REPOSITORY/environments/android-production-signing/deployment-branch-policies?per_page=100" > signer-policies.json
+          python3 .github/scripts/verify_release_environment.py --environment signer-environment.json --policies signer-policies.json --name android-production-signing --ref "$REF"
       - name: Decode Android Release Keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -120,44 +191,180 @@ jobs:
       - name: Clean Up Android Release Keystore
         if: always()
         run: rm -f "${RUNNER_TEMP}/the-coin-release.p12"
-      - name: Verify Signed APK, Package and SHA256SUM
+      - name: Verify signed APK, exact certificate, package and upgrade identity
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          PREVIOUS: ${{ needs.identity.outputs.previous_tag }}
         run: |
           set -euo pipefail
           APK="android/app/build/outputs/apk/release/app-release.apk"
-          if [ ! -f "$APK" ]; then
-            echo "ERROR: Expected signed APK at $APK"
-            ls -la android/app/build/outputs/apk/release/ || true
-            exit 1
-          fi
-          CERT_OUT=$("${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$APK")
-          echo "$CERT_OUT"
-          echo "$CERT_OUT" | grep -qi "SHA-256 digest: beb0b9e463b8f16383991d475a6763f02ec4cdc5f24eaa5ef052c3e5a7393d66" || {
-            echo "ERROR: APK certificate SHA-256 digest does not match expected release keystore!"
-            exit 1
-          }
+          test -s "$APK"
+          TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
+          "$TOOLS/apksigner" verify --verbose --print-certs "$APK" > native-signer.txt
+          "$TOOLS/aapt" dump badging "$APK" > native-badging.txt
+          "$TOOLS/zipalign" -c -P 16 4 "$APK"
+          mkdir prior-native
+          gh release download "$PREVIOUS" --repo "$GITHUB_REPOSITORY" --dir prior-native \
+            --pattern the-coin-android.apk --pattern SHA256SUMS-android.txt
+          python3 .github/scripts/verify_release_assets.py prior-native --group SHA256SUMS-android.txt
+          "$TOOLS/apksigner" verify --verbose --print-certs prior-native/the-coin-android.apk > prior-native-signer.txt
+          "$TOOLS/aapt" dump badging prior-native/the-coin-android.apk > prior-native-badging.txt
+          python3 .github/scripts/verify_release_identity.py --tag "$TAG" --previous-tag "$PREVIOUS" \
+            --apk-kind native --badging native-badging.txt --prior-badging prior-native-badging.txt \
+            --cert native-signer.txt --prior-cert prior-native-signer.txt
           cp "$APK" the-coin-android.apk
           sha256sum the-coin-android.apk > SHA256SUMS-android.txt
-      - name: Publish Android APK to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+      - name: Stage native Android artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          files: |
+          name: payload-${{ github.run_attempt }}-native-android
+          if-no-files-found: error
+          path: |
             the-coin-android.apk
             SHA256SUMS-android.txt
 
-  mobile-wallet:
+  android-upgrade:
+    name: Verify actual signed native Android in-place upgrade (offline synthetic AOSP)
+    needs: [identity, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
-      contents: write
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.identity.outputs.source_commit }}
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: payload-${{ github.run_attempt }}-native-android
+          path: upgrade-candidate
+      - name: Install official Android SDK and AOSP emulator; require hardware acceleration
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm || { echo 'KVM is required for bounded release upgrade QA'; exit 1; }
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            # Only grant the ephemeral Actions runner user access to its KVM device.
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+          test -r /dev/kvm && test -w /dev/kvm
+          set +o pipefail
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --channel=0 \
+            "platform-tools" "build-tools;36.0.0" "emulator" "system-images;android-30;default;x86_64" > /dev/null
+          sdk_status=${PIPESTATUS[1]}
+          set -o pipefail
+          test "$sdk_status" -eq 0
+          "${ANDROID_HOME}/emulator/emulator" -accel-check
+      - name: Verify exact signed predecessor and this attempt's staged signed successor
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          PREVIOUS: ${{ needs.identity.outputs.previous_tag }}
+          COMMIT: ${{ needs.identity.outputs.source_commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          PRIOR=.github/scripts/native_android_predecessor.json
+          jq -e --arg previous "$PREVIOUS" '.tag == $previous' "$PRIOR" > /dev/null
+          mkdir upgrade-predecessor
+          gh release download "$PREVIOUS" --repo "$GITHUB_REPOSITORY" --dir upgrade-predecessor \
+            --pattern the-coin-android.apk --pattern SHA256SUMS-android.txt
+          python3 .github/scripts/verify_release_assets.py upgrade-predecessor --group SHA256SUMS-android.txt
+          python3 .github/scripts/verify_release_assets.py upgrade-candidate --group SHA256SUMS-android.txt
+          echo "$(jq -r '.apk_sha256' "$PRIOR")  upgrade-predecessor/the-coin-android.apk" | sha256sum -c
+          TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
+          "$TOOLS/apksigner" verify --verbose --print-certs upgrade-predecessor/the-coin-android.apk > upgrade-prior-signer.txt
+          "$TOOLS/apksigner" verify --verbose --print-certs upgrade-candidate/the-coin-android.apk > upgrade-new-signer.txt
+          "$TOOLS/aapt" dump badging upgrade-predecessor/the-coin-android.apk > upgrade-prior-badging.txt
+          "$TOOLS/aapt" dump badging upgrade-candidate/the-coin-android.apk > upgrade-new-badging.txt
+          "$TOOLS/zipalign" -c -P 16 4 upgrade-candidate/the-coin-android.apk
+          python3 .github/scripts/verify_release_identity.py --tag "$TAG" --previous-tag "$PREVIOUS" \
+            --apk-kind native --badging upgrade-new-badging.txt --prior-badging upgrade-prior-badging.txt \
+            --cert upgrade-new-signer.txt --prior-cert upgrade-prior-signer.txt > upgrade-identity.json
+      - name: Run offline synthetic native Android upgrade using signed APKs (no signer secrets)
+        env:
+          COMMIT: ${{ needs.identity.outputs.source_commit }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          QA_HOME=$(mktemp -d "${RUNNER_TEMP}/coin-native-upgrade.XXXXXX")
+          export ANDROID_AVD_HOME="$QA_HOME/avd" ANDROID_USER_HOME="$QA_HOME/android-home"
+          export ANDROID_ADB_SERVER_PORT=5039 ADB_SERVER_SOCKET=tcp:127.0.0.1:5039
+          mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_USER_HOME" native-upgrade-proof
+          ADB="${ANDROID_HOME}/platform-tools/adb"
+          EMU="${ANDROID_HOME}/emulator/emulator"
+          TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
+          SERIAL=emulator-5580
+          EMUPID=''
+          cleanup() {
+            "$ADB" -P 5039 -s "$SERIAL" emu kill >/dev/null 2>&1 || true
+            if [ -n "$EMUPID" ]; then kill "$EMUPID" >/dev/null 2>&1 || true; wait "$EMUPID" 2>/dev/null || true; fi
+            "$ADB" -P 5039 kill-server >/dev/null 2>&1 || true
+            rm -rf -- "$QA_HOME"
+          }
+          trap cleanup EXIT
+          echo no | "${ANDROID_HOME}/cmdline-tools/latest/bin/avdmanager" create avd \
+            --name coin-native-upgrade --package 'system-images;android-30;default;x86_64' --device pixel_2 --force
+          "$ADB" -P 5039 start-server
+          "$EMU" @coin-native-upgrade -port 5580 -no-window -no-audio -no-snapshot -wipe-data \
+            -no-boot-anim -no-metrics -accel on -gpu swiftshader_indirect -memory 2048 -cores 2 \
+            -partition-size 2048 -qcow2-for-userdata -network-user-mode-options restrict=on \
+            > "$QA_HOME/emulator.log" 2>&1 &
+          EMUPID=$!
+          booted=false
+          for _ in $(seq 1 60); do
+            if ! kill -0 "$EMUPID" 2>/dev/null; then tail -30 "$QA_HOME/emulator.log"; exit 1; fi
+            if [ "$(timeout 8 "$ADB" -P 5039 -s "$SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)" = 1 ]; then booted=true; break; fi
+            sleep 5
+          done
+          test "$booted" = true || { echo 'Fresh AOSP emulator failed bounded boot'; exit 1; }
+          "$ADB" -P 5039 -s "$SERIAL" root
+          timeout 60 "$ADB" -P 5039 -s "$SERIAL" wait-for-device
+          test "$("$ADB" -P 5039 -s "$SERIAL" shell id -u | tr -d '\r\n')" = 0
+          # Disposable guest only. Do not modify the runner's host firewall.
+          "$ADB" -P 5039 -s "$SERIAL" shell 'cmd connectivity airplane-mode enable; svc wifi disable; svc data disable; iptables -I OUTPUT 1 ! -o lo -j DROP; ip6tables -I OUTPUT 1 ! -o lo -j DROP'
+          "$ADB" -P 5039 -s "$SERIAL" shell 'iptables -S OUTPUT; ip6tables -S OUTPUT; settings get global airplane_mode_on'
+          "$ADB" -P 5039 -s "$SERIAL" shell 'wm dismiss-keyguard; settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0; settings put system screen_off_timeout 2147483647; svc power stayon true; wm size 720x1280; wm density 220'
+          PRIOR=.github/scripts/native_android_predecessor.json
+          python3 tests/native_android_upgrade.py \
+            --adb "$ADB" --adb-port 5039 --serial "$SERIAL" --java "$JAVA_HOME/bin/java" --apksigner-jar "$TOOLS/lib/apksigner.jar" \
+            --old-apk upgrade-predecessor/the-coin-android.apk --new-apk upgrade-candidate/the-coin-android.apk \
+            --old-sha256 "$(jq -r '.apk_sha256' "$PRIOR")" \
+            --new-sha256 "$(sha256sum upgrade-candidate/the-coin-android.apk | cut -d' ' -f1)" \
+            --expected-cert "$(jq -r '.certificate_sha256' "$PRIOR")" \
+            --old-version "$(jq -r '.version' "$PRIOR")" --old-code "$(jq -r '.version_code' "$PRIOR")" \
+            --new-version "$(jq -r '.version' upgrade-identity.json)" --new-code "$(jq -r '.version_code' upgrade-identity.json)" \
+            --source-commit "$COMMIT" --run-id "$RUN_ID" --run-attempt "$ATTEMPT" --report native-upgrade-proof/upgrade-report.json
+      - name: Stage non-secret Android upgrade evidence for the aggregate gate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-upgrade-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: native-upgrade-proof/upgrade-report.json
+
+  mobile-wallet:
+    needs: identity
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.identity.outputs.source_commit }}
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: mobile/package-lock.json
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # pinned action
         with:
+          toolchain: "1.100.1"
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -169,11 +376,14 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+      - name: Test desktop UI contracts
+        run: node tests/desktop_ui_contracts.js
       - name: Install Mobile Dependencies, Typecheck & Bundle
         working-directory: mobile
         run: |
           npm ci
           npm run typecheck
+          npm run test:ui
           npm run bundle
       - name: Run Rust Mobile Core Tests
         run: cargo test --locked --manifest-path mobile/core/Cargo.toml
@@ -197,57 +407,129 @@ jobs:
             fi
             sleep $((attempt * 15))
           done
-      - name: Package LedgerHQ Mobile Android APK and SHA256SUM
-        run: |
-          set -euo pipefail
-          APK=$(ls mobile/android/app/build/outputs/apk/release/*.apk | head -n 1)
-          cp "$APK" the-coin-mobile-ledger-android-unsigned.apk
-          sha256sum the-coin-mobile-ledger-android-unsigned.apk > SHA256SUMS-mobile-android.txt
-      - name: Publish LedgerHQ Mobile Android APK to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          files: |
-            the-coin-mobile-ledger-android-unsigned.apk
-            SHA256SUMS-mobile-android.txt
-
-  publish-notes:
-    name: Publish Structured Release Notes
-    needs: [build, android, mobile-wallet]
-    if: startsWith(github.ref, 'refs/tags/')
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Extract CHANGELOG Release Notes & Update GitHub Release
+      - name: Verify unsigned LedgerHQ APK, package and upgrade identity
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
+          PREVIOUS: ${{ needs.identity.outputs.previous_tag }}
         run: |
           set -euo pipefail
-          python3 - "$TAG" << 'PYEOF'
-          import pathlib, re, sys
+          APK=mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          test -s "$APK"
+          unzip -t "$APK" > /dev/null
+          TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
+          "$TOOLS/aapt" dump badging "$APK" > expo-badging.txt
+          "$TOOLS/zipalign" -c -P 16 4 "$APK"
+          if "$TOOLS/apksigner" verify "$APK" > expo-signer.txt 2>&1; then
+            echo "ERROR: Expected unsigned LedgerHQ mobile APK"
+            exit 1
+          fi
+          # Do not mistake a corrupt or unexpected signed artifact for clean unsigned output.
+          grep -q "Missing META-INF/MANIFEST.MF" expo-signer.txt
+          mkdir prior-expo
+          gh release download "$PREVIOUS" --repo "$GITHUB_REPOSITORY" --dir prior-expo \
+            --pattern the-coin-mobile-ledger-android-unsigned.apk --pattern SHA256SUMS-mobile-android.txt
+          python3 .github/scripts/verify_release_assets.py prior-expo --group SHA256SUMS-mobile-android.txt
+          "$TOOLS/aapt" dump badging prior-expo/the-coin-mobile-ledger-android-unsigned.apk > prior-expo-badging.txt
+          python3 .github/scripts/verify_release_identity.py --tag "$TAG" --previous-tag "$PREVIOUS" \
+            --apk-kind expo --badging expo-badging.txt --prior-badging prior-expo-badging.txt --unsigned-apk "$APK"
+          cp "$APK" the-coin-mobile-ledger-android-unsigned.apk
+          sha256sum the-coin-mobile-ledger-android-unsigned.apk > SHA256SUMS-mobile-android.txt
+      - name: Stage LedgerHQ mobile Android artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: payload-${{ github.run_attempt }}-ledger-android
+          if-no-files-found: error
+          path: |
+            the-coin-mobile-ledger-android-unsigned.apk
+            SHA256SUMS-mobile-android.txt
 
-          tag = sys.argv[1]
-          ver = tag.lstrip("v")
-          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
-          m = re.search(rf"(?ms)^##\s+\[?{re.escape(ver)}\]?[^\n]*\n(.*?)(?=^##\s+|\Z)", changelog)
-          section_body = m.group(1).strip() if m else ""
-
-          out = [f"## The Coin {tag}\n"]
-          if section_body:
-              out.append(section_body + "\n")
-
-          out.append("### Downloads")
-          out.append("- **Android (Native Miner & Wallet):** Install `the-coin-android.apk` (production-signed, Android 8.0+ / API 26+).")
-          out.append("- **Android (LedgerHQ Mobile Wallet):** `the-coin-mobile-ledger-android-unsigned.apk` (Android 11+ / API 30+, sign with your keystore via `apksigner`).")
-          out.append("- **Windows x64:** `the-coin-miner-windows-x86_64.exe`, `the-coin-wallet-windows-x86_64.exe`, `the-coin-windows-x86_64.exe`.")
-          out.append("- **macOS (`arm64`):** `the-coin-miner-macos-arm64`, `the-coin-wallet-macos-arm64`, `the-coin-macos-arm64`.")
-          out.append("- **Linux x64:** `the-coin-miner-linux-x86_64`, `the-coin-wallet-linux-x86_64`, `the-coin-linux-x86_64`.")
-          out.append("- **Checksums:** Verify all binaries and APKs against the matching `SHA256SUMS-*.txt` files.")
-
-          pathlib.Path("release_notes.md").write_text("\n".join(out) + "\n", encoding="utf-8")
+  stage:
+    name: Verify and stage complete candidate (not public release)
+    needs: [identity, build, android, android-upgrade, mobile-wallet]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.identity.outputs.source_commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: payload-${{ github.run_attempt }}-*
+          path: platform-assets
+      - name: Verify each exact platform artifact and aggregate without overwrites
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 - << 'PYEOF'
+          import os, pathlib, shutil, sys
+          sys.path.insert(0, '.github/scripts')
+          from verify_release_assets import verify
+          expected = {
+            'ubuntu-latest': 'SHA256SUMS-linux-x86_64.txt',
+            'windows-latest': 'SHA256SUMS-windows-x86_64.txt',
+            'macos-latest': 'SHA256SUMS-macos-arm64.txt',
+            'native-android': 'SHA256SUMS-android.txt',
+            'ledger-android': 'SHA256SUMS-mobile-android.txt',
+          }
+          prefix = f"payload-{os.environ['ATTEMPT']}-"
+          incoming = pathlib.Path('platform-assets')
+          assert {p.name for p in incoming.iterdir()} == {prefix + name for name in expected}, 'Incomplete or unexpected platform set; rerun all jobs for the same attempt'
+          dest = pathlib.Path('promotion-bundle/assets')
+          dest.mkdir(parents=True, exist_ok=False)
+          for name, checksum in expected.items():
+            group = incoming / (prefix + name)
+            verify(group, checksum)
+            for path in group.iterdir():
+              with path.open('rb') as src, (dest / path.name).open('xb') as dst:
+                shutil.copyfileobj(src, dst)
+          verify(dest)
           PYEOF
-          cat release_notes.md
-          gh release edit "$TAG" --title "The Coin $TAG" --notes-file release_notes.md
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: native-upgrade-${{ github.run_attempt }}
+          path: native-upgrade-evidence
+      - name: Require actual signed native Android upgrade of the exact staged APK
+        env:
+          TAG: ${{ github.ref_name }}
+          PREVIOUS: ${{ needs.identity.outputs.previous_tag }}
+          COMMIT: ${{ needs.identity.outputs.source_commit }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/verify_native_upgrade_report.py --report native-upgrade-evidence/upgrade-report.json \
+            --apk promotion-bundle/assets/the-coin-android.apk --tag "$TAG" --previous-tag "$PREVIOUS" \
+            --source-commit "$COMMIT" --run-id "$RUN_ID" --run-attempt "$ATTEMPT"
+          cp native-upgrade-evidence/upgrade-report.json promotion-bundle/native-android-upgrade.json
+          echo "Signed native Android upgrade evidence SHA-256: $(sha256sum promotion-bundle/native-android-upgrade.json | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Bind exact artifact bytes to source tag, previous release and CI run
+        env:
+          REF: ${{ github.ref }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          PREVIOUS: ${{ needs.identity.outputs.previous_tag }}
+          COMMIT: ${{ needs.identity.outputs.source_commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          python3 .github/scripts/release_manifest.py stage \
+            --assets promotion-bundle/assets --manifest promotion-bundle/manifest.json \
+            --upgrade-report promotion-bundle/native-android-upgrade.json \
+            --commit "$COMMIT" --ref "$REF" --run-id "$RUN_ID" \
+            --attempt "$ATTEMPT" --previous-tag "$PREVIOUS"
+          {
+            echo '### Complete candidate staged; not published'
+            echo "Commit: $(git rev-parse HEAD)"
+            echo "Tag: $REF; previous published tag: $PREVIOUS"
+            echo "Run: $RUN_ID; attempt: $ATTEMPT"
+            echo "Reviewed manifest SHA-256: $(sha256sum promotion-bundle/manifest.json | cut -d' ' -f1)"
+            echo 'Review exact platform artifacts, signed Android upgrade and QA evidence. A separate owner-authorized promotion is required.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Stage immutable promotion bundle for reviewer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: promotion-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: promotion-bundle/

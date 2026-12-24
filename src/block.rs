@@ -118,6 +118,76 @@ fn last_push_bytes(script: &Script) -> Option<Vec<u8>> {
     }
 }
 
+/// Shared transaction-level sigops accounting. The caller supplies the same prevout
+/// scripts used by block validation (confirmed and earlier in-block outputs).
+pub(crate) fn tx_sigops_cost_with_prevouts_lookup<'a>(
+    tx: &Transaction, prev_script: impl Fn(&OutPoint) -> Option<&'a Script>,
+) -> usize {
+    let mut cost: usize = 0;
+    for out in &tx.outputs {
+        cost = cost.saturating_add(legacy_script_sigops(&out.script_pubkey).saturating_mul(4));
+    }
+    let is_cb = tx.is_coinbase();
+    for inp in &tx.inputs {
+        cost = cost.saturating_add(legacy_script_sigops(&inp.script_sig).saturating_mul(4));
+        if is_cb {
+            continue;
+        }
+        let outpoint = OutPoint::new(inp.prev_txid, inp.prev_vout);
+        let prev_spk = prev_script(&outpoint);
+
+        if let Some(spk) = prev_spk {
+            if spk.is_p2sh().is_some() {
+                if inp.script_sig.is_push_only() {
+                    if let Some(redeem_bytes) = last_push_bytes(&inp.script_sig) {
+                        let redeem_btc = bitcoin::Script::from_bytes(&redeem_bytes);
+                        if redeem_btc.is_p2wpkh() {
+                            cost = cost.saturating_add(1);
+                        } else if redeem_btc.is_p2wsh() {
+                            if let Some(ws_bytes) = inp.witness.last() {
+                                cost = cost.saturating_add(count_bitcoin_script_sigops(
+                                    bitcoin::Script::from_bytes(ws_bytes),
+                                    true,
+                                ));
+                            }
+                        } else {
+                            cost = cost.saturating_add(
+                                count_bitcoin_script_sigops(redeem_btc, false)
+                                    .saturating_mul(4),
+                            );
+                        }
+                    }
+                }
+            } else if spk.is_p2wpkh().is_some() {
+                cost = cost.saturating_add(1);
+            } else if spk.is_p2wsh().is_some() {
+                if let Some(ws_bytes) = inp.witness.last() {
+                    cost = cost.saturating_add(count_bitcoin_script_sigops(
+                        bitcoin::Script::from_bytes(ws_bytes),
+                        true,
+                    ));
+                }
+            } else if spk.is_p2tr().is_some() {
+                let items = strip_taproot_annex(&inp.witness);
+                if items.len() >= 2 {
+                    let tapscript_bytes = &items[items.len() - 2];
+                    cost = cost.saturating_add(count_bitcoin_script_sigops(
+                        bitcoin::Script::from_bytes(tapscript_bytes),
+                        true,
+                    ));
+                } else if items.len() == 1 {
+                    cost = cost.saturating_add(1);
+                }
+            } else if !inp.witness.is_empty() {
+                cost = cost.saturating_add(witness_only_sigops(&inp.witness));
+            }
+        } else if !inp.witness.is_empty() {
+            cost = cost.saturating_add(witness_only_sigops(&inp.witness));
+        }
+    }
+    cost
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockHeader {
     pub version: u32,
@@ -266,73 +336,11 @@ impl Block {
     pub fn sigops_cost_with_prevouts(&self, utxos: &UtxoSet) -> usize {
         let mut cost: usize = 0;
         let mut in_block_outputs: HashMap<OutPoint, &Script> = HashMap::new();
-
         for tx in &self.transactions {
-            for out in &tx.outputs {
-                cost = cost.saturating_add(legacy_script_sigops(&out.script_pubkey).saturating_mul(4));
-            }
-            let is_cb = tx.is_coinbase();
-            for inp in &tx.inputs {
-                cost = cost.saturating_add(legacy_script_sigops(&inp.script_sig).saturating_mul(4));
-                if is_cb {
-                    continue;
-                }
-                let outpoint = OutPoint::new(inp.prev_txid, inp.prev_vout);
-                let prev_spk = utxos
-                    .get(&outpoint)
-                    .map(|e| &e.output.script_pubkey)
-                    .or_else(|| in_block_outputs.get(&outpoint).copied());
-
-                if let Some(spk) = prev_spk {
-                    if spk.is_p2sh().is_some() {
-                        if inp.script_sig.is_push_only() {
-                            if let Some(redeem_bytes) = last_push_bytes(&inp.script_sig) {
-                                let redeem_btc = bitcoin::Script::from_bytes(&redeem_bytes);
-                                if redeem_btc.is_p2wpkh() {
-                                    cost = cost.saturating_add(1);
-                                } else if redeem_btc.is_p2wsh() {
-                                    if let Some(ws_bytes) = inp.witness.last() {
-                                        cost = cost.saturating_add(count_bitcoin_script_sigops(
-                                            bitcoin::Script::from_bytes(ws_bytes),
-                                            true,
-                                        ));
-                                    }
-                                } else {
-                                    cost = cost.saturating_add(
-                                        count_bitcoin_script_sigops(redeem_btc, false)
-                                            .saturating_mul(4),
-                                    );
-                                }
-                            }
-                        }
-                    } else if spk.is_p2wpkh().is_some() {
-                        cost = cost.saturating_add(1);
-                    } else if spk.is_p2wsh().is_some() {
-                        if let Some(ws_bytes) = inp.witness.last() {
-                            cost = cost.saturating_add(count_bitcoin_script_sigops(
-                                bitcoin::Script::from_bytes(ws_bytes),
-                                true,
-                            ));
-                        }
-                    } else if spk.is_p2tr().is_some() {
-                        let items = strip_taproot_annex(&inp.witness);
-                        if items.len() >= 2 {
-                            let tapscript_bytes = &items[items.len() - 2];
-                            cost = cost.saturating_add(count_bitcoin_script_sigops(
-                                bitcoin::Script::from_bytes(tapscript_bytes),
-                                true,
-                            ));
-                        } else if items.len() == 1 {
-                            cost = cost.saturating_add(1);
-                        }
-                    } else if !inp.witness.is_empty() {
-                        cost = cost.saturating_add(witness_only_sigops(&inp.witness));
-                    }
-                } else if !inp.witness.is_empty() {
-                    cost = cost.saturating_add(witness_only_sigops(&inp.witness));
-                }
-            }
-
+            cost = cost.saturating_add(tx_sigops_cost_with_prevouts_lookup(tx, |op| {
+                utxos.get(op).map(|entry| &entry.output.script_pubkey)
+                    .or_else(|| in_block_outputs.get(op).copied())
+            }));
             let txid = tx.txid();
             for (vout, out) in tx.outputs.iter().enumerate() {
                 if !out.script_pubkey.is_op_return() {
@@ -685,6 +693,9 @@ mod witness_commitment_tests {
         let block = Block::new(1, [0u8; 32], vec![cb, tx], 0x207fffff, 1);
         // 80 (legacy P2SH multisig) + 1 (P2SH-P2WPKH) + 2 (P2SH-P2WSH) = 83
         assert_eq!(block.sigops_cost_with_prevouts(&utxos), 83);
+        assert_eq!(tx_sigops_cost_with_prevouts_lookup(&block.transactions[1], |op| {
+            utxos.get(op).map(|u| &u.output.script_pubkey)
+        }), 83);
     }
 
     #[test]

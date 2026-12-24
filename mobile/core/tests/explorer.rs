@@ -60,3 +60,22 @@ fn public_explorer_contract(){
     assert!(get(&format!("address/{address}/txs")).as_array().unwrap().iter().any(|entry|entry["txid"]==txid));
 }
 
+
+#[test]
+fn offline_parent_details_and_local_network_limits_bind_snapshot_values() {
+    use the_coin::constants::MAX_SUPPLY;
+    let net = Network::Regtest;
+    let genesis = canonical_genesis_block(net);
+    let tx = &genesis.transactions[0];
+    let detail = dispatch(&json!({"op":"transaction","hex":tx.to_bitcoin_hex()})).unwrap();
+    assert_eq!(detail["txid"], tx.txid_hex());
+    assert_eq!(detail["is_coinbase"], tx.is_coinbase());
+    assert_eq!(detail["outputs"].as_array().unwrap().len(), tx.outputs.len());
+    for (i, output) in tx.outputs.iter().enumerate() {
+        assert_eq!(detail["outputs"][i]["value"], output.value);
+        assert_eq!(detail["outputs"][i]["script"], hex::encode(output.script_pubkey.to_bitcoin_script().as_bytes()));
+    }
+    let spec = dispatch(&json!({"op":"network","network":net})).unwrap();
+    assert_eq!(spec["coinbase_maturity"], net.params().coinbase_maturity);
+    assert_eq!(spec["max_supply"], MAX_SUPPLY);
+}

@@ -8,6 +8,8 @@ export type Config = {
   rpc: string;
   rpcAuth?: string;
   biometric: boolean;
+  // Approval belongs to this public wallet account and its exact endpoints.
+  addressSyncApproved?: string;
 };
 
 export const MAINNET = 'https://the-coin-mainnet-production.up.railway.app';
@@ -20,6 +22,14 @@ export const defaults: Config = {
   biometric: true,
 };
 
+export function addressSyncKey(c: Config, p: Profile): string {
+  return JSON.stringify([c.network, c.explorer, c.rpc, keyFor(p)]);
+}
+
+export function canSyncAddresses(c: Config, p: Profile): boolean {
+  return !!c.explorer && c.addressSyncApproved === addressSyncKey(c, p);
+}
+
 export type Receipt = Signed & {
   psbt: string;
   changeIndex: number;
@@ -28,26 +38,33 @@ export type Receipt = Signed & {
 const service = (net: Network) => 'org.thecoin.wallet.' + net;
 const rpcAuthService = (net: Network) => 'org.thecoin.wallet.rpc.' + net;
 
-export async function readRpcAuth(net: Network): Promise<string> {
+export async function readRpcAuth(net: Network, rpc: string): Promise<string> {
+  if (!rpc) return '';
   try {
     const res = await Keychain.getGenericPassword({ service: rpcAuthService(net) });
-    return res ? res.password : '';
+    if (!res) return '';
+    // Older unbound Keychain strings cannot prove which endpoint they belong
+    // to (e.g. configuration may have failed halfway through an endpoint change).
+    // Ask the user to enter those credentials again rather than sending them.
+    const value = JSON.parse(res.password);
+    return value.rpc === rpc && typeof value.auth === 'string' ? value.auth : '';
   } catch {
     return '';
   }
 }
 
-export async function writeRpcAuth(net: Network, auth: string): Promise<void> {
+export async function writeRpcAuth(net: Network, rpc: string, auth: string): Promise<void> {
   const trimmed = auth.trim();
-  if (!trimmed) {
+  if (!rpc || !trimmed) {
     await Keychain.resetGenericPassword({ service: rpcAuthService(net) });
     return;
   }
-  await Keychain.setGenericPassword('rpc', trimmed, {
+  const saved = await Keychain.setGenericPassword('rpc', JSON.stringify({ rpc, auth: trimmed }), {
     service: rpcAuthService(net),
     accessible: Keychain.ACCESSIBLE.WHEN_PASSCODE_SET_THIS_DEVICE_ONLY,
     storage: Keychain.STORAGE_TYPE.AES_GCM,
   });
+  if (!saved) throw new Error('Could not protect RPC credentials in device storage.');
 }
 
 export async function read<T>(key: string): Promise<T | null> {
@@ -64,6 +81,7 @@ export const exists = (n: Network) =>
 
 export async function clearVault(n: Network): Promise<void> {
   await Keychain.resetGenericPassword({ service: service(n) });
+  if (await exists(n)) throw new Error('Could not remove the wallet from device storage.');
   await Keychain.resetGenericPassword({ service: rpcAuthService(n) });
   const keys = await AsyncStorage.getAllKeys();
   const prefix = 'wallet:' + n + ':';

@@ -441,24 +441,55 @@ pub fn wallet_activity(chain: &Blockchain, wallets: &[(String, Script)]) -> Vec<
 /// on-chain activity yet, index `0` SegWit (`m/84'/...`) is derived so the user is ready to mine/receive.
 ///
 /// Returns `(discovered_used_count, total_wallets_in_store)`.
+pub const DEFAULT_HD_DISCOVERY_MIN_INDICES: u32 = 60;
+pub const MAX_HD_DISCOVERY_INDICES: u32 = 10_000;
+
+#[derive(Debug)]
+pub struct HdDiscoveryResult {
+    pub discovered: usize,
+    pub total_wallets: usize,
+    pub scanned_indices: u32,
+}
+
 pub fn discover_hd_wallets(
     store: &mut crate::wallet::WalletStore,
     chain: &Blockchain,
     gap_limit: u32,
 ) -> Result<(usize, usize), String> {
+    let result = discover_hd_wallets_with_minimum(store, chain, gap_limit, DEFAULT_HD_DISCOVERY_MIN_INDICES)?;
+    Ok((result.discovered, result.total_wallets))
+}
+
+pub fn discover_hd_wallets_with_minimum(
+    store: &mut crate::wallet::WalletStore,
+    chain: &Blockchain,
+    gap_limit: u32,
+    min_indices: u32,
+) -> Result<HdDiscoveryResult, String> {
+    discover_hd_wallets_bounded(store, chain, gap_limit, min_indices, MAX_HD_DISCOVERY_INDICES)
+}
+
+fn discover_hd_wallets_bounded(
+    store: &mut crate::wallet::WalletStore,
+    chain: &Blockchain,
+    gap_limit: u32,
+    min_indices: u32,
+    scan_limit: u32,
+) -> Result<HdDiscoveryResult, String> {
     use crate::crypto::AddressType;
     use crate::hd_wallet::{mnemonic_to_seed_zeroizing, ExtendedPrivateKey};
     use crate::wallet::Wallet;
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, HashSet};
 
-    let phrase = store
-        .hd_mnemonic
-        .as_deref()
-        .ok_or_else(|| "no HD mnemonic initialized".to_string())?;
+    let required_min = min_indices.max(store.next_hd_index);
+    if min_indices == 0 || required_min > scan_limit {
+        return Err(format!("Recovery scan minimum or known wallet index exceeds the supported range 1..={scan_limit}; wallet unchanged"));
+    }
+    let phrase = store.hd_mnemonic.as_deref().ok_or("no HD mnemonic initialized")?;
     let seed = mnemonic_to_seed_zeroizing(phrase, &store.hd_passphrase).map_err(|e| e.to_string())?;
     let master = ExtendedPrivateKey::from_seed(&*seed).map_err(|e| e.to_string())?;
 
-    // Collect every script_pubkey that has ever appeared on chain or in mempool (encoded as bytes).
+    // Look up historical and pending output scripts in one scan of the chain.
     let mut active_scripts: HashSet<Vec<u8>> = HashSet::new();
     for b in &chain.blocks {
         for tx in &b.transactions {
@@ -483,85 +514,89 @@ pub fn discover_hd_wallets(
         Network::Testnet | Network::Regtest => 1,
     };
     let gap = gap_limit.clamp(1, 50);
-    let mut discovered = 0usize;
-    let mut highest_index: Option<u32> = None;
-
-    for (addr_type, purpose, kind_label) in [
+    // The local WalletStore allocates one shared receive index across all formats. Derive
+    // branch roots once, then scan each index across all types and both branches. A gap
+    // on one type is not an unused global index if another type was used.
+    let mut branches = Vec::new();
+    for (addr_type, purpose, label) in [
         (AddressType::Segwit, 84u32, "SegWit"),
         (AddressType::Taproot, 86u32, "Taproot"),
         (AddressType::Legacy, 44u32, "Legacy"),
     ] {
         for (change, branch_label) in [(0u32, ""), (1u32, " Change")] {
-            let mut consecutive_unused = 0u32;
-            let mut idx = 0u32;
-            while consecutive_unused < gap {
-                let path = format!("m/{purpose}'/{coin_type}'/0'/{change}/{idx}");
-                let child = master.derive_path(&path).map_err(|e| e.to_string())?;
-                let w = Wallet::from_private_key(
-                    child.key,
-                    Some(format!("Recovered {kind_label}{branch_label} #{idx}")),
-                    addr_type,
-                    network,
-                    Some(path.clone()),
-                )
-                .map_err(|e| e.to_string())?;
-                let spk_bytes = w
-                    .script_pubkey()
-                    .map_err(|e| e.to_string())?
-                    .to_bytes();
-                let mut matched_any = false;
-                if active_scripts.contains(&spk_bytes) {
-                    if !store.wallets.contains_key(&w.address) {
-                        store.wallets.insert(w.address.clone(), w);
-                    }
-                    discovered += 1;
-                    matched_any = true;
-                }
-                if addr_type == AddressType::Taproot {
-                    let legacy_tr = Wallet::from_private_key_untweaked_taproot(
-                        child.key,
-                        Some(format!("Recovered Legacy Taproot{branch_label} #{idx}")),
-                        network,
-                        Some(path),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let legacy_spk = legacy_tr
-                        .script_pubkey()
-                        .map_err(|e| e.to_string())?
-                        .to_bytes();
-                    if active_scripts.contains(&legacy_spk) {
-                        if !store.wallets.contains_key(&legacy_tr.address) {
-                            store.wallets.insert(legacy_tr.address.clone(), legacy_tr);
-                        }
-                        discovered += 1;
-                        matched_any = true;
-                    }
-                }
-                if matched_any {
-                    if change == 0 {
-                        highest_index = Some(highest_index.map_or(idx, |h| h.max(idx)));
-                    }
-                    consecutive_unused = 0;
-                } else {
-                    consecutive_unused += 1;
-                }
-                idx += 1;
-            }
+            let path = format!("m/{purpose}'/{coin_type}'/0'/{change}");
+            let key = master.derive_path(&path).map_err(|e| e.to_string())?;
+            branches.push((addr_type, change, format!("{label}{branch_label}"), path, key));
         }
     }
-
-    if let Some(max_i) = highest_index {
-        store.next_hd_index = store.next_hd_index.max(max_i + 1);
+    let mut recovered: BTreeMap<String, Wallet> = BTreeMap::new();
+    let mut found = HashSet::new();
+    let mut highest_receive: Option<u32> = None;
+    let mut unused = 0u32;
+    let mut scanned = 0u32;
+    let mut complete = false;
+    for idx in 0..scan_limit {
+        let mut matched_any = false;
+        for (addr_type, change, label, prefix, branch) in &branches {
+            let path = format!("{prefix}/{idx}");
+            let child = branch.derive_child(idx).map_err(|e| e.to_string())?;
+            let w = Wallet::from_private_key(
+                child.key, Some(format!("Recovered {label} #{idx}")), *addr_type, network, Some(path.clone()),
+            ).map_err(|e| e.to_string())?;
+            let mut candidates = vec![w];
+            if *addr_type == AddressType::Taproot {
+                candidates.push(Wallet::from_private_key_untweaked_taproot(
+                    child.key, Some(format!("Recovered Legacy {label} #{idx}")), network, Some(path),
+                ).map_err(|e| e.to_string())?);
+            }
+            for w in candidates {
+                let script = w.script_pubkey().map_err(|e| e.to_string())?.to_bytes();
+                if !active_scripts.contains(&script) {
+                    continue;
+                }
+                matched_any = true;
+                found.insert(w.address.clone());
+                if *change == 0 {
+                    highest_receive = Some(highest_receive.map_or(idx, |h| h.max(idx)));
+                }
+                if let Some(existing) = store.wallets.get(&w.address) {
+                    if !existing.private_key_hex.eq_ignore_ascii_case(&w.private_key_hex) {
+                        return Err("Recovered address conflicts with existing wallet key; wallet unchanged".into());
+                    }
+                    // Preserve existing labels, derivation metadata and independent keys.
+                } else {
+                    recovered.entry(w.address.clone()).or_insert(w);
+                }
+            }
+        }
+        unused = if matched_any { 0 } else { unused + 1 };
+        scanned = idx + 1;
+        if scanned >= required_min && unused >= gap {
+            complete = true;
+            break;
+        }
     }
-    if store.wallets.is_empty() {
-        let _ = store.derive_next_hd_wallet(
-            Some("Main Wallet #0".into()),
-            AddressType::Segwit,
-            network,
-        );
+    if !complete {
+        return Err(format!("Recovery reached {scan_limit} indices without a complete {gap}-index gap; wallet unchanged"));
     }
 
-    Ok((discovered, store.wallets.len()))
+    let mut next_hd_index = store.next_hd_index.max(highest_receive.map_or(0, |i| i + 1));
+    if store.wallets.is_empty() && recovered.is_empty() {
+        if next_hd_index >= scan_limit {
+            return Err("Cannot derive a new address beyond the supported recovery range; wallet unchanged".into());
+        }
+        let path = format!("m/84'/{coin_type}'/0'/0/{next_hd_index}");
+        let child = master.derive_path(&path).map_err(|e| e.to_string())?;
+        let w = Wallet::from_private_key(child.key, Some("Main Wallet #0".into()), AddressType::Segwit, network, Some(path))
+            .map_err(|e| e.to_string())?;
+        next_hd_index += 1;
+        recovered.insert(w.address.clone(), w);
+    }
+    // Commit only after the entire requested bounded scan succeeds. Existing local keys,
+    // the HD root and the monotonically increasing receive index are preserved.
+    store.wallets.extend(recovered);
+    store.next_hd_index = next_hd_index;
+    Ok(HdDiscoveryResult { discovered: found.len(), total_wallets: store.wallets.len(), scanned_indices: scanned })
 }
 
 #[cfg(test)]
@@ -773,6 +808,59 @@ mod tests {
         assert!(fresh.get(&w0.address).is_some());
         assert!(fresh.get(&w1.address).is_some());
         assert!(fresh.next_hd_index >= 2);
+    }
+
+    #[test]
+    fn hd_discovery_recovers_sparse_cross_format_indices_and_preserves_known_index() {
+        use crate::wallet::WalletStore;
+        let mut original = WalletStore::new();
+        let phrase = original.init_hd_seed(None, 12).unwrap();
+        let first = original.derive_next_hd_wallet(None, AddressType::Taproot, Network::Regtest).unwrap();
+        for _ in 1..11 {
+            original.derive_next_hd_wallet(None, AddressType::Taproot, Network::Regtest).unwrap();
+        }
+        let mixed = original.derive_next_hd_wallet(None, AddressType::Segwit, Network::Regtest).unwrap();
+        assert_eq!(mixed.derivation_path.as_deref(), Some("m/84'/1'/0'/0/11"));
+        original.next_hd_index = 71;
+        let sparse = original.derive_next_hd_wallet(None, AddressType::Legacy, Network::Regtest).unwrap();
+        let mut chain = Blockchain::init_canonical_genesis(Network::Regtest);
+        for address in [&first.address, &mixed.address, &sparse.address] {
+            chain.mine_block(address).unwrap();
+        }
+
+        let mut fresh = WalletStore::new();
+        let independent = fresh.try_create_wallet(Some("independent fixture".into()), AddressType::Segwit, Network::Regtest).unwrap().address.clone();
+        fresh.init_hd_seed(Some(phrase), 12).unwrap();
+        let default = discover_hd_wallets_with_minimum(&mut fresh, &chain, 20, DEFAULT_HD_DISCOVERY_MIN_INDICES).unwrap();
+        assert!(fresh.get(&mixed.address).is_some(), "first SegWit index exceeds the old per-format gap");
+        assert!(fresh.get(&independent).is_some());
+        assert_eq!(default.scanned_indices, DEFAULT_HD_DISCOVERY_MIN_INDICES);
+        assert!(fresh.get(&sparse.address).is_none());
+        let wider = discover_hd_wallets_with_minimum(&mut fresh, &chain, 20, 90).unwrap();
+        assert!(fresh.get(&sparse.address).is_some(), "wider scan recovers sparse historical use");
+        assert!(wider.scanned_indices >= 90);
+        fresh.next_hd_index = 95;
+        discover_hd_wallets_with_minimum(&mut fresh, &chain, 20, 60).unwrap();
+        assert_eq!(fresh.next_hd_index, 95);
+        assert!(fresh.get(&independent).is_some());
+    }
+
+    #[test]
+    fn hd_discovery_incomplete_bounded_scan_does_not_mutate_store() {
+        use crate::wallet::WalletStore;
+        let mut original = WalletStore::new();
+        let phrase = original.init_hd_seed(None, 12).unwrap();
+        original.next_hd_index = 11;
+        let sparse = original.derive_next_hd_wallet(None, AddressType::Segwit, Network::Regtest).unwrap();
+        let mut chain = Blockchain::init_canonical_genesis(Network::Regtest);
+        chain.mine_block(&sparse.address).unwrap();
+        let mut fresh = WalletStore::new();
+        fresh.init_hd_seed(Some(phrase), 12).unwrap();
+        let before = serde_json::to_value(&fresh).unwrap();
+        assert!(discover_hd_wallets_bounded(&mut fresh, &chain, 5, 12, 12).is_err());
+        assert_eq!(serde_json::to_value(&fresh).unwrap(), before);
+        assert!(discover_hd_wallets_with_minimum(&mut fresh, &chain, 20, MAX_HD_DISCOVERY_INDICES + 1).is_err());
+        assert_eq!(serde_json::to_value(&fresh).unwrap(), before);
     }
 
     #[test]

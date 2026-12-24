@@ -25,8 +25,8 @@ use crate::mempool::{Mempool, MempoolError};
 use crate::merkle::{
     build_merkle_proof, compute_merkle_root_checked, compute_witness_commitment, MerkleProof,
 };
-use crate::transaction::{Transaction, TxError};
-use crate::utxo::{UtxoError, UtxoSet};
+use crate::transaction::{OutPoint, Transaction, TxError};
+use crate::utxo::{UtxoEntry, UtxoError, UtxoSet};
 use crate::wallet::Wallet;
 
 #[derive(Debug, Error)]
@@ -77,12 +77,12 @@ pub enum ChainError {
     GenesisMismatch,
 }
 
-/// Consensus-enforced 24-hour global emission ceiling & 10x difficulty throttle snapshot.
+/// Consensus-enforced 24-hour scheduled subsidy threshold and 10x difficulty throttle snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct EmissionThrottleStatus {
-    /// All-time COIN issued across blocks `1..=tip` (base units).
+    /// Scheduled subsidy across blocks `1..=tip`, not actual coinbase claims (base units).
     pub total_mined_units: u64,
-    /// Rolling 24-hour COIN mined in blocks within `daily_window_secs` of the tip (base units).
+    /// Scheduled subsidy within `daily_window_secs` of the tip timestamp (base units).
     pub mined_24h_units: u64,
     /// Dynamic 24-hour ceiling computed from `total_mined_units` (base units).
     pub ceiling_24h_units: u64,
@@ -96,7 +96,8 @@ pub struct EmissionThrottleStatus {
     pub effective_bits: u32,
     /// Number of blocks mined inside the current 24-hour window.
     pub blocks_in_24h: usize,
-    /// Approximate seconds until the oldest block in the 24-hour window ages out (`0` if unthrottled).
+    /// Tip-time seconds until the earliest included subsidy ages out (`0` if unthrottled).
+    /// This is not a wall-clock timer or a guarantee of full throttle recovery.
     pub cooldown_secs: u64,
 }
 
@@ -108,6 +109,46 @@ pub struct Blockchain {
     pub mempool: Mempool,
     block_hash_index: HashMap<Hash256, usize>,
     max_timestamp_prefix: Vec<u64>,
+}
+
+/// Undo log for the only state `validate_and_apply_block` mutates: input/output
+/// outpoints and median_time_past. Retains O(block-touched outputs), not O(chain UTXOs).
+struct UtxoAppendUndo {
+    touched: HashMap<OutPoint, Option<UtxoEntry>>,
+    previous_mtp: u64,
+}
+
+impl UtxoAppendUndo {
+    fn before_block(utxos: &UtxoSet, block: &Block) -> Self {
+        let mut touched = HashMap::new();
+        for tx in &block.transactions {
+            if !tx.is_coinbase() {
+                for input in &tx.inputs {
+                    let op = OutPoint::new(input.prev_txid, input.prev_vout);
+                    touched.entry(op.clone()).or_insert_with(|| utxos.get(&op).cloned());
+                }
+            }
+            let id = tx.txid();
+            for (vout, output) in tx.outputs.iter().enumerate() {
+                if !output.script_pubkey.is_op_return() {
+                    let op = OutPoint::new(id, vout as u32);
+                    touched.entry(op.clone()).or_insert_with(|| utxos.get(&op).cloned());
+                }
+            }
+        }
+        Self { touched, previous_mtp: utxos.median_time_past }
+    }
+
+    fn restore(self, utxos: &mut UtxoSet) {
+        for (op, previous) in self.touched {
+            if let Some(entry) = previous {
+                utxos.utxos.insert(op, entry);
+            } else {
+                utxos.utxos.remove(&op);
+            }
+        }
+        utxos.median_time_past = self.previous_mtp;
+    }
 }
 
 impl Blockchain {
@@ -428,6 +469,31 @@ impl Blockchain {
             .add_transaction(tx, &self.utxo_set, next_height, self.network)?)
     }
 
+    /// Admit and atomically persist one transaction, retaining only displaced entries until
+    /// the commit callback succeeds. Caller must hold the shared chain lock through commit.
+    pub fn queue_transaction_persisted<E: From<ChainError>>(
+        &mut self, tx: Transaction, commit: impl FnOnce(&Self) -> Result<(), E>,
+    ) -> Result<(u64, Vec<Hash256>), E> {
+        self.queue_transaction_persisted_with_id(tx, |chain, _| commit(chain))
+    }
+
+    /// Like queue_transaction_persisted, with the exact admitted native transaction ID.
+    /// A storage callback can rewrite this one pending row even if an old invalid witness
+    /// with the same non-witness transaction ID was previously present on disk.
+    pub fn queue_transaction_persisted_with_id<E: From<ChainError>>(
+        &mut self, tx: Transaction, commit: impl FnOnce(&Self, &Hash256) -> Result<(), E>,
+    ) -> Result<(u64, Vec<Hash256>), E> {
+        let next_height = self.height() + 1;
+        let (fee, evicted, undo) = self.mempool.add_transaction_reversible(
+            tx, &self.utxo_set, next_height, self.network,
+        ).map_err(ChainError::from)?;
+        if let Err(err) = commit(self, &undo.inserted) {
+            self.mempool.rollback_admission(undo);
+            return Err(err);
+        }
+        Ok((fee, evicted))
+    }
+
     /// Re-insert a batch of transactions in multi-pass topological order so unconfirmed CPFP
     /// parent->child chains are preserved regardless of storage/iteration order.
     pub(crate) fn requeue_mempool_txs(&mut self, mut pending: Vec<Transaction>) -> usize {
@@ -479,6 +545,35 @@ impl Blockchain {
             self.network,
         )?;
         self.add_to_mempool(tx.clone())?;
+        Ok(tx)
+    }
+
+    /// Build and sign a local payment, then commit it with the same reversible admission path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_and_queue_tx_persisted<E: From<ChainError>>(
+        &mut self, sender: &Wallet, recipient_address: &str, amount: u64, fee: u64,
+        rbf: bool, lock_time: u64, op_return_memo: Option<Vec<u8>>,
+        commit: impl FnOnce(&Self) -> Result<(), E>,
+    ) -> Result<Transaction, E> {
+        self.create_and_queue_tx_persisted_with_id(
+            sender, recipient_address, amount, fee, rbf, lock_time, op_return_memo,
+            |chain, _| commit(chain),
+        )
+    }
+
+    /// Build a payment and pass the exact admitted transaction ID to its commit callback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_and_queue_tx_persisted_with_id<E: From<ChainError>>(
+        &mut self, sender: &Wallet, recipient_address: &str, amount: u64, fee: u64,
+        rbf: bool, lock_time: u64, op_return_memo: Option<Vec<u8>>,
+        commit: impl FnOnce(&Self, &Hash256) -> Result<(), E>,
+    ) -> Result<Transaction, E> {
+        let spent = self.mempool.spent_outpoints();
+        let tx = self.utxo_set.create_signed_transaction(
+            sender, recipient_address, amount, fee, rbf, lock_time, op_return_memo, &spent,
+            self.height() + 1, self.network,
+        ).map_err(ChainError::from)?;
+        self.queue_transaction_persisted_with_id(tx.clone(), commit)?;
         Ok(tx)
     }
 
@@ -709,6 +804,42 @@ impl Blockchain {
 
     /// Validate and append a newly mined or received block onto the chain tip.
     pub fn append_block(&mut self, block: Block) -> Result<(), ChainError> {
+        self.validate_append(&block)?;
+        let confirmed_ids = self.install_append(block);
+        self.mempool.prune_after_block(&confirmed_ids, &self.utxo_set, self.height() + 1, self.network);
+        Ok(())
+    }
+
+    /// Validate and persist a new tip while its caller holds the shared chain lock.
+    /// Restore the previous state on commit failure without cloning block history, the UTXO
+    /// set, or the mempool. Only entries touched by the new block are journaled.
+    /// The commit callback must provide atomic persistence (e.g. Storage::save_chain).
+    pub fn append_block_persisted<E: From<ChainError>>(
+        &mut self, block: Block, commit: impl FnOnce(&Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let undo_utxos = self.validate_append(&block)?;
+        let new_hash = block.hash();
+        let previous_index = self.block_hash_index.get(&new_hash).copied();
+        let confirmed_ids = self.install_append(block);
+        let undo = self.mempool.prune_after_block_reversible(
+            &confirmed_ids, &self.utxo_set, self.height() + 1, self.network,
+        );
+        if let Err(err) = commit(self) {
+            self.blocks.pop();
+            self.max_timestamp_prefix.pop();
+            if let Some(index) = previous_index {
+                self.block_hash_index.insert(new_hash, index);
+            } else {
+                self.block_hash_index.remove(&new_hash);
+            }
+            undo_utxos.restore(&mut self.utxo_set);
+            self.mempool.rollback_prune(undo);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn validate_append(&mut self, block: &Block) -> Result<UtxoAppendUndo, ChainError> {
         let expected_height = if self.blocks.is_empty() {
             0
         } else {
@@ -722,36 +853,35 @@ impl Blockchain {
             && block.hash() != canonical_genesis_block(self.network).hash() {
             return Err(ChainError::GenesisMismatch);
         }
-        let mut next_utxos = self.utxo_set.clone();
-        Self::validate_and_apply_block(
-            &block,
+        let undo = UtxoAppendUndo::before_block(&self.utxo_set, block);
+        if let Err(err) = Self::validate_and_apply_block(
+            block,
             expected_height,
             expected_prev,
             expected_bits,
             mtp,
             self.network,
-            &mut next_utxos,
+            &mut self.utxo_set,
             current_unix_timestamp(),
-        )?;
+        ) {
+            undo.restore(&mut self.utxo_set);
+            return Err(err);
+        }
+        Ok(undo)
+    }
 
+    fn install_append(&mut self, block: Block) -> HashSet<Hash256> {
         let confirmed_ids: HashSet<Hash256> =
             block.transactions.iter().map(Transaction::txid).collect();
         let new_height = self.blocks.len();
         let new_hash = block.hash();
         let new_ts = block.header.timestamp;
         let prev_max = self.max_timestamp_prefix.last().copied().unwrap_or(0);
-        self.utxo_set = next_utxos;
         self.blocks.push(block);
         self.block_hash_index.insert(new_hash, new_height);
         self.max_timestamp_prefix.push(prev_max.max(new_ts));
         self.utxo_set.median_time_past = Self::median_time_past(&self.blocks);
-        self.mempool.prune_after_block(
-            &confirmed_ids,
-            &self.utxo_set,
-            self.height() + 1,
-            self.network,
-        );
-        Ok(())
+        confirmed_ids
     }
 
     /// Perform full cryptographic verification of the entire blockchain from genesis to tip.
@@ -775,7 +905,7 @@ impl Blockchain {
         Ok(true)
     }
 
-    pub(crate) fn adopt_verified(&mut self, candidate_blocks: Vec<Block>, new_utxos: UtxoSet) {
+    fn displaced_txs(&self, candidate_blocks: &[Block]) -> (usize, Vec<Transaction>) {
         let fork_height = self
             .blocks
             .iter()
@@ -800,6 +930,33 @@ impl Blockchain {
         };
         displaced_txs.extend(self.mempool.transactions());
 
+        (fork_height, displaced_txs)
+    }
+
+    /// Commit an already-verified higher-work branch before replacing shared in-memory state.
+    /// Existing history is not cloned. Caller must independently check genesis, work and validity,
+    /// as for adopt_verified, and hold the shared state lock during the atomic commit.
+    pub(crate) fn adopt_verified_persisted<E>(
+        &mut self, candidate_blocks: Vec<Block>, new_utxos: UtxoSet,
+        commit: impl FnOnce(&Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (_, displaced_txs) = self.displaced_txs(&candidate_blocks);
+        let mut candidate = Self {
+            network: self.network,
+            block_hash_index: Self::build_block_hash_index(&candidate_blocks),
+            max_timestamp_prefix: Self::build_max_timestamp_prefix(&candidate_blocks),
+            blocks: candidate_blocks,
+            utxo_set: new_utxos,
+            mempool: Mempool::new(),
+        };
+        candidate.requeue_mempool_txs(displaced_txs);
+        commit(&candidate)?;
+        *self = candidate;
+        Ok(())
+    }
+
+    pub(crate) fn adopt_verified(&mut self, candidate_blocks: Vec<Block>, new_utxos: UtxoSet) {
+        let (fork_height, displaced_txs) = self.displaced_txs(&candidate_blocks);
         // Incrementally update hash index and max_timestamp_prefix from fork_height.
         for old_block in &self.blocks[fork_height..] {
             self.block_hash_index.remove(&old_block.hash());
@@ -1050,6 +1207,118 @@ mod protocol_tests {
     use crate::{crypto::AddressType, headers::HeaderChain};
 
     #[test]
+    fn persisted_admission_failure_rolls_back_new_and_replaced_transactions() {
+        let network = Network::Regtest;
+        let alice = Wallet::generate(None, AddressType::Segwit, network);
+        let bob = Wallet::generate(None, AddressType::Segwit, network);
+        let (mut chain, _) = Blockchain::init_genesis(&alice.address, network).unwrap();
+        let height = chain.height() + 1;
+        let pay = |fee| chain.utxo_set.create_signed_transaction(&alice, &bob.address, 50_000, fee,
+            true, 0, None, &HashSet::new(), height, network).unwrap();
+        let parent = pay(1_000);
+        let replacement = pay(9_000);
+        let fail = |_: &Blockchain| Err(crate::storage::StorageError::Db("simulated local commit failure".into()));
+        assert!(chain.queue_transaction_persisted(parent.clone(), fail).is_err());
+        assert!(chain.mempool.is_empty());
+        assert!(chain.mempool.spent_outpoints().is_empty());
+        chain.queue_transaction_persisted::<ChainError>(parent.clone(), |_| Ok(())).unwrap();
+        let mut overlay = chain.utxo_set.clone();
+        overlay.apply_transaction(&parent, height).unwrap();
+        let child = overlay.create_signed_transaction(&bob, &alice.address, 20_000, 1_000,
+            true, 0, None, &HashSet::new(), height, network).unwrap();
+        chain.queue_transaction_persisted::<ChainError>(child.clone(), |_| Ok(())).unwrap();
+        let before = chain.mempool.transactions();
+        let reserved = chain.mempool.spent_outpoints();
+        let staged_result = chain.queue_transaction_persisted(replacement.clone(), |staged| {
+            assert_eq!(staged.mempool.transactions(), vec![replacement.clone()]);
+            fail(staged)
+        });
+        assert!(staged_result.is_err());
+        assert_eq!(chain.mempool.transactions(), before);
+        assert_eq!(chain.mempool.spent_outpoints(), reserved);
+        assert_eq!(chain.mempool.select_for_block(&chain.utxo_set, height, network).0, vec![parent.clone(), child.clone()]);
+        let (_, evicted) = chain.queue_transaction_persisted::<ChainError>(replacement.clone(), |_| Ok(())).unwrap();
+        assert_eq!(evicted.into_iter().collect::<HashSet<_>>(), [parent.txid(), child.txid()].into_iter().collect());
+        assert_eq!(chain.mempool.transactions(), vec![replacement]);
+    }
+
+    #[test]
+    fn persisted_tip_failure_restores_utxos_mempool_and_indexes() {
+        let network = Network::Regtest;
+        let miner = Wallet::generate(None, AddressType::Segwit, network);
+        let recipient = Wallet::generate(None, AddressType::Taproot, network);
+        let (mut chain, _) = Blockchain::init_genesis(&miner.address, network).unwrap();
+        let tx = chain.create_and_queue_tx(&miner, &recipient.address, 50_000, 1_000, true, 0, None).unwrap();
+        let previous = chain.clone();
+        let mut candidate = chain.clone();
+        let (block, _) = candidate.mine_block(&miner.address).unwrap();
+        let result = chain.append_block_persisted(block.clone(), |staged| {
+            assert_eq!(staged.blocks, candidate.blocks);
+            assert_eq!(staged.utxo_set, candidate.utxo_set);
+            assert!(staged.mempool.is_empty());
+            Err(crate::storage::StorageError::Db("simulated local commit failure".into()))
+        });
+        assert!(result.is_err());
+        assert_eq!(chain.blocks, previous.blocks);
+        assert_eq!(chain.utxo_set, previous.utxo_set);
+        assert_eq!(chain.mempool.transactions(), previous.mempool.transactions());
+        assert_eq!(chain.block_hash_index, previous.block_hash_index);
+        assert_eq!(chain.max_timestamp_prefix, previous.max_timestamp_prefix);
+        assert_eq!(chain.emission_status(), previous.emission_status());
+        assert!(tx.inputs.iter().all(|i| chain.mempool.spends_outpoint(&OutPoint::new(i.prev_txid, i.prev_vout))));
+        chain.append_block_persisted::<ChainError>(block, |_| Ok(())).unwrap();
+        assert_eq!(chain.blocks, candidate.blocks);
+        assert_eq!(chain.utxo_set, Blockchain::verify_blocks(&chain.blocks, network).unwrap());
+        assert!(chain.mempool.is_empty());
+    }
+
+    #[test]
+    fn persisted_branch_failure_does_not_replace_shared_state() {
+        let network = Network::Regtest;
+        let miner = Wallet::generate(None, AddressType::Segwit, network);
+        let mut chain = Blockchain::init_canonical_genesis(network);
+        let mut candidate = chain.clone();
+        candidate.mine_block(&miner.address).unwrap();
+        assert!(candidate.total_chainwork() > chain.total_chainwork());
+        let previous = chain.clone();
+        let verified = Blockchain::verify_blocks(&candidate.blocks, network).unwrap();
+        assert!(chain.adopt_verified_persisted(candidate.blocks.clone(), verified.clone(), |_staged| Err("local write failed")).is_err());
+        assert_eq!(chain.blocks, previous.blocks);
+        assert_eq!(chain.utxo_set, previous.utxo_set);
+        assert_eq!(chain.block_hash_index, previous.block_hash_index);
+        chain.adopt_verified_persisted::<ChainError>(candidate.blocks.clone(), verified, |_| Ok(())).unwrap();
+        assert_eq!(chain.blocks, candidate.blocks);
+        assert_eq!(chain.utxo_set, candidate.utxo_set);
+    }
+
+    #[test]
+    fn fee_free_post_subsidy_coinbase_is_unspendable() {
+        let network = Network::Regtest;
+        let miner = Wallet::generate(None, AddressType::Segwit, network);
+        let height = network.params().halving_interval * 24;
+        assert_eq!(block_subsidy(height, network.params().halving_interval), 0);
+        let cb = Transaction::new_coinbase(&miner.address, 0, height, "fee-free", None, network).unwrap();
+        assert_eq!(cb.outputs.len(), 1);
+        assert_eq!(cb.outputs[0].value, 0);
+        assert!(cb.outputs[0].script_pubkey.is_op_return());
+        let mut utxos = UtxoSet::new();
+        utxos.apply_transaction(&cb, height).unwrap();
+        assert!(utxos.is_empty());
+        // Exercise the existing whole-block validator at the exact regtest zero-subsidy
+        // boundary, using an isolated empty-state fixture and a cheap local PoW header.
+        let prev = [0x21; 32];
+        let bits = network.params().pow_limit_bits;
+        let mut block = Block::new(height, prev, vec![cb], bits, 1);
+        block.mine().unwrap();
+        Blockchain::validate_and_apply_block(&block, height, prev, bits, 0, network,
+            &mut utxos, current_unix_timestamp()).unwrap();
+        assert!(utxos.is_empty());
+        let cb_with_fees = Transaction::new_coinbase(&miner.address, 1_000, height, "fees", None, network).unwrap();
+        assert_eq!(cb_with_fees.outputs[0].value, 1_000);
+        assert!(!cb_with_fees.outputs[0].script_pubkey.is_op_return());
+    }
+
+    #[test]
     fn exact_window_uses_all_ancestor_times_and_excludes_the_upper_outlier() {
         let net = Network::Regtest;
         let window = net.params().daily_window_secs;
@@ -1156,12 +1425,14 @@ mod protocol_tests {
         )
         .unwrap();
         chain.utxo_set.apply_transaction(&cb_h1, 0).unwrap();
+        let before_invalid_append = chain.utxo_set.clone();
         let mut bip30_block = Block::new(1, tip.hash(), vec![cb_h1], bits, min_ts);
         bip30_block.mine().unwrap();
         assert!(matches!(
             chain.append_block(bip30_block),
             Err(ChainError::Utxo(UtxoError::DuplicateOutPoint(_, 0)))
         ));
+        assert_eq!(chain.utxo_set, before_invalid_append);
     }
 
     #[test]

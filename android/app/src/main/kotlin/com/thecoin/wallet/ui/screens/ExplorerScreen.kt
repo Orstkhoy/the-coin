@@ -121,11 +121,13 @@ fun ExplorerScreen(
         item {
             CoinCard {
                 Text("Network Overview", style = MaterialTheme.typography.titleSmall, color = p.text)
+                if (!state.networkOnline) Text("Network stats are unverified or stale.", style = MaterialTheme.typography.bodySmall, color = p.amber)
                 StatLine("Height", "#${s.height} (${s.blocksCount} blocks)")
-                StatLine("Circulating Supply", "${s.circulatingFormatted} / ${s.maxSupplyFormatted}")
-                StatLine("Block Subsidy", "${s.subsidyFormatted} (10 blocks = 1 COIN)")
+                StatLine("Scheduled Subsidy", "${s.circulatingFormatted} / ${s.maxSupplyFormatted}")
+                StatLine("Block Subsidy", s.subsidyFormatted)
                 StatLine("Difficulty / Retarget", "${String.format("%.2f", s.difficulty)} · every ${s.retargetInterval} blocks")
-                StatLine("24h Emission Ceiling", "${s.emission.mined24hFormatted} / ${s.emission.ceiling24hFormatted}")
+                StatLine("24h Subsidy Threshold", "${s.emission.mined24hFormatted} / ${s.emission.ceiling24hFormatted}")
+                Text("Subsidy totals are scheduled, not measured circulation. The 24h threshold adjusts next-block difficulty, not a hard issuance limit.", style = MaterialTheme.typography.bodySmall, color = p.soft)
                 StatLine("Pending Mempool", "${s.mempoolCount} tx(s)")
             }
         }

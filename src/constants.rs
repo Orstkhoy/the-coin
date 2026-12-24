@@ -240,7 +240,8 @@ pub fn block_subsidy(height: u64, halving_interval: u64) -> u64 {
     INITIAL_SUBSIDY >> halvings
 }
 
-/// Total COIN issued across mined blocks `1..=tip_height` (Genesis #0 is unspendable -> 0).
+/// Scheduled subsidy across mined blocks `1..=tip_height` (canonical Genesis #0 is unspendable -> 0).
+/// An upper bound, not a measurement of actual coinbase claims.
 /// Computed in O(number of halvings) with exact integer math.
 pub fn total_mined_supply(tip_height: u64, halving_interval: u64) -> u64 {
     if tip_height == 0 {
