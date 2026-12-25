@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use std::net::SocketAddr;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process;
 use std::sync::{Arc, Mutex};
@@ -9,13 +9,13 @@ use the_coin::blockchain::Blockchain;
 use the_coin::constants::{format_coins, parse_coins, Network, COIN_NAME, COIN_TICKER};
 use the_coin::crypto::{decode_address, hash_to_hex, is_valid_address, AddressType, DecodedAddress};
 use the_coin::difficulty::difficulty_ratio;
-use the_coin::explorer::{run_explorer, run_explorer_with_relay};
+use the_coin::explorer::{run_explorer, run_explorer_on_listener};
 use the_coin::merkle::verify_merkle_proof;
 use the_coin::network::{
-    broadcast_block, broadcast_tx, relay_channel, run_node, run_node_with_state_and_relay,
+    broadcast_block, broadcast_tx, relay_channel, run_node_on_listener,
     sync_from_peer, sync_mempool_from_peer,
 };
-use the_coin::rpc::run_rpc_server;
+use the_coin::rpc::{run_rpc_server, run_rpc_on_listener};
 use the_coin::script::Script;
 use the_coin::storage::Storage;
 use the_coin::wallet::WalletStore;
@@ -107,13 +107,19 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: String,
     },
-    /// All-in-one cloud server: auto-initializes canonical Genesis, runs P2P node + Public Web Portal (honors $PORT).
+    /// All-in-one node, explorer, and optional authenticated RPC with one shared ledger.
     Serve {
         #[arg(long, default_value = "0.0.0.0:8333")]
         p2p_listen: String,
         /// Optional web bind override (defaults to 0.0.0.0:$PORT or 0.0.0.0:8080).
         #[arg(long)]
         web_listen: Option<String>,
+        /// Optional authenticated RPC bind, e.g. 127.0.0.1:8332.
+        #[arg(long)]
+        rpc_listen: Option<String>,
+        /// Public routable P2P host:port to advertise, for wildcard binds or proxies.
+        #[arg(long)]
+        advertise: Option<String>,
         #[arg(long, value_delimiter = ',')]
         peers: Vec<String>,
     },
@@ -132,10 +138,13 @@ enum Commands {
     Node {
         #[arg(long, default_value = "127.0.0.1:8333")]
         listen: String,
+        /// Public routable P2P host:port to advertise.
+        #[arg(long)]
+        advertise: Option<String>,
         #[arg(long, value_delimiter = ',')]
         peers: Vec<String>,
     },
-    /// Run a Bitcoin Core-compatible HTTP JSON-RPC server.
+    /// Run a standalone Bitcoin-style JSON-RPC server (local state only; no P2P relay).
     Rpc {
         #[arg(long, default_value = "127.0.0.1:8332")]
         listen: String,
@@ -189,31 +198,25 @@ fn resolve_address(store: &WalletStore, input: &str, network: Network) -> Result
     ))
 }
 
-/// Convert a P2P bind address (such as `0.0.0.0:8333` or `[::]:8333`) into a local loopback
-/// address suitable for co-located Explorer -> P2P transaction relay.
-fn loopback_relay_addr(listen_addr: &str) -> String {
-    if let Ok(sock) = listen_addr.parse::<SocketAddr>() {
-        if sock.ip().is_unspecified() {
-            return match sock {
-                SocketAddr::V4(_) => format!("127.0.0.1:{}", sock.port()),
-                SocketAddr::V6(_) => format!("[::1]:{}", sock.port()),
-            };
-        }
-        return sock.to_string();
-    }
-    if let Some(port) = listen_addr.strip_prefix("0.0.0.0:") {
-        return format!("127.0.0.1:{port}");
-    }
-    if let Some(port) = listen_addr.strip_prefix("[::]:") {
-        return format!("[::1]:{port}");
-    }
-    listen_addr.to_string()
-}
-
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     let network = Network::parse(&cli.network)?;
     let storage = Storage::new(&cli.data_dir);
+    // Wallet paths must be held before the database lock in every writer/reader entry
+    // point, including optional local RPC. Pure node/explorer/verify has no key store.
+    let touches_wallet = matches!(&cli.command, Commands::Init { .. } | Commands::Wallet { .. }
+        | Commands::Balance { .. } | Commands::Send { .. } | Commands::Mine { .. }
+        | Commands::Miner { .. } | Commands::Rpc { .. } | Commands::Serve { rpc_listen: Some(_), .. });
+    let _wallet_locks = if touches_wallet {
+        Some(the_coin::wallet_lock::WalletDirectoryLocks::acquire(&[cli.data_dir.as_path()])?)
+    } else { None };
+    // Retain existing database ownership across the whole CLI load/modify/save operation.
+    // Legacy sources are migrated under the same retained lock; explicit init refuses them.
+    let _existing_db_guard = if cli.data_dir.join("chain.redb").exists() {
+        Some(storage.hold_chain_database().map_err(|e| format!("cannot acquire data directory (is another node or RPC running?): {e}"))?)
+    } else if storage.chain_exists() && !matches!(&cli.command, Commands::Init { .. } | Commands::Serve { .. }) {
+        storage.hold_existing_chain_database(network).map_err(|e| e.to_string())?
+    } else { None };
     let env_passphrase = std::env::var("THE_COIN_WALLET_PASSPHRASE")
         .ok()
         .filter(|s| !s.is_empty());
@@ -253,7 +256,7 @@ fn run() -> Result<(), String> {
                 }
             };
             let elapsed = started.elapsed();
-            storage.save_chain(&chain).map_err(|e| e.to_string())?;
+            storage.save_new_chain(&chain).map_err(|e| e.to_string())?;
 
             let genesis = chain.tip().map_err(|e| e.to_string())?;
             println!("Genesis block ready in {:.2?} ({attempts} hashes)!", elapsed);
@@ -382,7 +385,7 @@ fn run() -> Result<(), String> {
             let fee_units = parse_coins(&fee)?;
 
             let tx = chain
-                .create_and_queue_tx(
+                .create_and_queue_tx_persisted_with_id(
                     sender,
                     &recipient_addr,
                     amount_units,
@@ -390,9 +393,9 @@ fn run() -> Result<(), String> {
                     !no_rbf,
                     locktime,
                     memo.map(|m| m.into_bytes()),
+                    |c, id| storage.save_mempool_admission(c, id),
                 )
                 .map_err(|e| e.to_string())?;
-            storage.save_chain(&chain).map_err(|e| e.to_string())?;
 
             println!("Signed transaction added to mempool:");
             println!("  TXID:    {}", tx.txid_hex());
@@ -464,7 +467,11 @@ fn run() -> Result<(), String> {
                             }
                         }
                         Ok(false) => {}
-                        Err(e) => eprintln!("[Miner] Warning: sync_from_peer({peer_addr}) failed: {e}"),
+                        Err(e) => {
+                            eprintln!("[Miner] Peer unavailable, pausing instead of mining a disconnected branch: {e}");
+                            std::thread::sleep(std::time::Duration::from_secs(3));
+                            continue;
+                        }
                     }
                     if let Err(e) = sync_mempool_from_peer(peer_addr, &mut chain) {
                         eprintln!("[Miner] Warning: sync_mempool_from_peer({peer_addr}) failed: {e}");
@@ -493,52 +500,57 @@ fn run() -> Result<(), String> {
         }
 
         Commands::Explorer { listen } => {
+            let _ = storage.load_chain().map_err(|e| e.to_string())?;
+            let _db_guard = storage.hold_chain_database().map_err(|e| e.to_string())?;
             run_explorer(&listen, storage)?;
         }
 
-        Commands::Serve {
-            p2p_listen,
-            web_listen,
-            peers,
-        } => {
-            let (chain, was_reset) = storage
-                .load_or_reset_canonical_chain(network)
-                .map_err(|e| e.to_string())?;
-            if was_reset {
-                println!(
-                    "[Serve] Initialized canonical fair-launch {COIN_NAME} [{network:?}] v2 Genesis Block #0 (hash={})",
-                    chain.blocks[0].hash_hex()
-                );
-            }
+        Commands::Serve { p2p_listen, web_listen, rpc_listen, advertise, peers } => {
             let web_addr = web_listen.unwrap_or_else(|| {
                 let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
                 format!("0.0.0.0:{port}")
             });
-            let p2p_relay_addr = loopback_relay_addr(&p2p_listen);
+            // Bind every requested listener synchronously. An occupied node port can
+            // never result in an apparently healthy explorer-only service.
+            let p2p_listener = TcpListener::bind(&p2p_listen)
+                .map_err(|e| format!("failed to bind P2P on {p2p_listen}: {e}"))?;
+            let web_listener = TcpListener::bind(&web_addr)
+                .map_err(|e| format!("failed to bind Explorer on {web_addr}: {e}"))?;
+            let rpc_listener = rpc_listen.map(|addr| {
+                let listener = TcpListener::bind(&addr).map_err(|e| format!("failed to bind RPC on {addr}: {e}"))?;
+                Ok::<_, String>((listener, addr))
+            }).transpose()?;
+
+            let (chain, _db_guard, was_initialized) = storage.load_or_init_exclusive_with_status(network)
+                .map_err(|e| e.to_string())?;
+            if was_initialized {
+                println!("[Serve] Initialized canonical {COIN_NAME} [{network:?}] Genesis #0 ({})", chain.blocks[0].hash_hex());
+            }
             let (relay_handle, relay_rx) = relay_channel();
-            let p2p_relay_handle = relay_handle.clone();
             let shared_state = Arc::new(Mutex::new(chain));
-            let p2p_state = Arc::clone(&shared_state);
-            let p2p_storage = storage.clone();
+            let (p2p_state, p2p_storage, p2p_relay) =
+                (Arc::clone(&shared_state), storage.clone(), relay_handle.clone());
             std::thread::spawn(move || {
-                if let Err(e) = run_node_with_state_and_relay(
-                    &p2p_listen,
-                    peers,
-                    p2p_storage,
-                    p2p_state,
-                    p2p_relay_handle,
-                    relay_rx,
-                ) {
-                    eprintln!("[Serve][P2P] Error: {e}");
-                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_node_on_listener(p2p_listener, advertise, peers, p2p_storage, p2p_state, p2p_relay, relay_rx)
+                }));
+                if let Ok(result) = result { eprintln!("[Serve][P2P] Worker exited: {result:?}"); }
+                else { eprintln!("[Serve][P2P] Worker panicked"); }
+                process::exit(1);
             });
-            run_explorer_with_relay(
-                &web_addr,
-                storage,
-                Some(shared_state),
-                Some(p2p_relay_addr),
-                Some(relay_handle),
-            )?;
+            if let Some((listener, host)) = rpc_listener {
+                let (state, rpc_storage, relay) =
+                    (Arc::clone(&shared_state), storage.clone(), relay_handle.clone());
+                std::thread::spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_rpc_on_listener(listener, host, rpc_storage, wallet_passphrase, Some(state), Some(relay))
+                    }));
+                    if let Ok(result) = result { eprintln!("[Serve][RPC] Worker exited: {result:?}"); }
+                    else { eprintln!("[Serve][RPC] Worker panicked"); }
+                    process::exit(1);
+                });
+            }
+            run_explorer_on_listener(web_listener, storage, Some(shared_state), None, Some(relay_handle))?;
         }
 
         Commands::Mempool => {
@@ -619,20 +631,30 @@ fn run() -> Result<(), String> {
         }
 
         Commands::Verify => {
-            let chain = storage.load_chain_verified().map_err(|e| e.to_string())?;
+            let (chain, cache_verified) = storage.load_chain_verified_with_cache_status().map_err(|e| e.to_string())?;
             println!(
-                "VALID [{:?}]: All {} block(s), persisted UTXO_TABLE ({} UTXOs), 256-bit PoW targets, MTP timestamps, Merkle roots, BIP141 witness commitments, and Script VM signatures verified.",
-                chain.network,
-                chain.blocks.len(),
-                chain.utxo_set.len()
+                "VALID [{:?}]: All {} block(s), {} replayed UTXOs, 256-bit PoW targets, MTP timestamps, Merkle roots, witness commitments, and Script VM signatures verified.",
+                chain.network, chain.blocks.len(), chain.utxo_set.len()
             );
+            if cache_verified {
+                println!("Persisted UTXO cache matches the replayed chain.");
+            } else {
+                println!("Legacy database has no persisted UTXO cache; replay verified, cache not checked.");
+            }
         }
 
-        Commands::Node { listen, peers } => {
-            run_node(&listen, peers, storage)?;
+        Commands::Node { listen, advertise, peers } => {
+            let listener = TcpListener::bind(&listen)
+                .map_err(|e| format!("failed to bind P2P on {listen}: {e}"))?;
+            let chain = storage.load_chain().map_err(|e| e.to_string())?;
+            let _db_guard = storage.hold_chain_database().map_err(|e| e.to_string())?;
+            let (relay, rx) = relay_channel();
+            run_node_on_listener(listener, advertise, peers, storage, Arc::new(Mutex::new(chain)), relay, rx)?;
         }
 
         Commands::Rpc { listen } => {
+            let _ = storage.load_chain().map_err(|e| e.to_string())?;
+            let _db_guard = storage.hold_chain_database().map_err(|e| e.to_string())?;
             run_rpc_server(&listen, storage, wallet_passphrase)?;
         }
 

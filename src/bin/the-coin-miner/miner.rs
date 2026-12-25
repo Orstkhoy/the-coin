@@ -11,13 +11,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use the_coin::block::{current_unix_timestamp, Block, BlockHeader};
 use the_coin::blockchain::Blockchain;
 use the_coin::constants::{block_subsidy, format_coins, Network, MAX_FUTURE_BLOCK_TIME_SECS};
+use the_coin::crypto::Hash256;
 use the_coin::difficulty::{bits_to_target, U256};
 use the_coin::merkle::compute_witness_commitment;
 use the_coin::network::{
     absorb_transactions, broadcast_block, connect_with_timeout, fetch_peer_mempool,
     fetch_peer_tip, read_message, send_message, sync_from_peer, verified_network_headers_work, P2pMessage,
 };
-use the_coin::storage::Storage;
+use the_coin::storage::{Storage, StorageError};
 use the_coin::transaction::Transaction;
 
 #[derive(Clone, Debug)]
@@ -212,6 +213,96 @@ fn peer_has_heavier_tip(peer_addr: &str, network: Network, local_work: U256) -> 
     }
 }
 
+/// Capture a chain snapshot for off-lock peer I/O. Its mempool is deliberately
+/// empty: if the peer supplies a verified replacement branch, sync_from_peer
+/// itself requeues displaced confirmed transactions. The live mempool is
+/// authoritative and will be re-admitted under the lock immediately before commit.
+pub(crate) fn capture_peer_sync(chain: &Blockchain) -> Result<(Hash256, Blockchain), String> {
+    let start_tip = chain.tip().map_err(|e| e.to_string())?.hash();
+    let mut candidate = chain.clone();
+    candidate.mempool = Default::default();
+    Ok((start_tip, candidate))
+}
+
+#[derive(Debug)]
+pub(crate) struct PeerSyncOutcome {
+    pub chain_updated: bool,
+    pub stale_snapshot: bool,
+    pub mempool_added: usize,
+    pub height: u64,
+}
+
+/// Candidate must be the snapshot from capture_peer_sync after the normal
+/// consensus-validating sync_from_peer. Never overwrite an intervening local
+/// tip or a newer mempool snapshot. Hold the chain lock through persistence.
+fn apply_peer_sync_with(
+    current: &mut Blockchain,
+    start_tip: Hash256,
+    mut candidate: Blockchain,
+    peer_updated: bool,
+    mut remote_txs: Vec<Transaction>,
+    commit: impl FnOnce(&Blockchain, bool) -> Result<(), String>,
+) -> Result<PeerSyncOutcome, String> {
+    let current_tip = current.tip().map_err(|e| e.to_string())?.hash();
+    let stale = peer_updated && current_tip != start_tip;
+    if peer_updated
+        && (candidate.network != current.network
+            || candidate.blocks.first().map(Block::hash) != current.blocks.first().map(Block::hash))
+    {
+        return Err("peer sync candidate belongs to a different chain".into());
+    }
+    let adopt = peer_updated && !stale && candidate.total_chainwork() > current.total_chainwork();
+    let added = if adopt {
+        // Candidate contains only the legitimate displaced transactions from its
+        // original chain. Reconcile all current pending transactions, including
+        // compatible sends/RBF admitted while peer I/O was off-lock.
+        let _ = absorb_transactions(&mut candidate, current.mempool.transactions());
+        let added = absorb_transactions(&mut candidate, remote_txs);
+        // Durable commit first. A failed write leaves *current wholly unchanged.
+        commit(&candidate, true)?;
+        *current = candidate;
+        added
+    } else {
+        drop(candidate);
+        remote_txs.retain(|tx| !current.mempool.entries.contains_key(&tx.txid()));
+        if remote_txs.is_empty() {
+            0
+        } else {
+            // Bulk reconciliation only; bounded prior pool is retained for exact
+            // rollback. No intermediate state becomes visible outside the lock.
+            let previous = current.mempool.clone();
+            let added = absorb_transactions(current, remote_txs);
+            if added == 0 {
+                current.mempool = previous;
+            } else if let Err(e) = commit(current, false) {
+                current.mempool = previous;
+                return Err(e);
+            }
+            added
+        }
+    };
+    Ok(PeerSyncOutcome {
+        chain_updated: adopt,
+        stale_snapshot: stale,
+        mempool_added: added,
+        height: current.height(),
+    })
+}
+
+pub(crate) fn commit_peer_sync(
+    current: &mut Blockchain,
+    start_tip: Hash256,
+    candidate: Blockchain,
+    peer_updated: bool,
+    remote_txs: Vec<Transaction>,
+    storage: &Storage,
+) -> Result<PeerSyncOutcome, String> {
+    apply_peer_sync_with(current, start_tip, candidate, peer_updated, remote_txs, |c, chain_changed| {
+        let saved = if chain_changed { storage.save_chain(c) } else { storage.save_mempool(c) };
+        saved.map_err(|e| format!("Failed to persist peer sync: {e}"))
+    })
+}
+
 pub fn run_miner_loop(
     network: Network,
     peer: Option<String>,
@@ -258,45 +349,47 @@ pub fn run_miner_loop(
 
         // 1. Sync with seed peer WITHOUT holding the chain mutex across network I/O.
         if let Some(ref p) = peer {
-            let mut working_copy = chain.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            match sync_from_peer(p, &mut working_copy) {
-                Ok(true) => {
-                    peer_connected.store(true, Ordering::Relaxed);
-                    let new_h = working_copy.height();
-                    {
-                        let mut guard = chain.lock().unwrap_or_else(|e| e.into_inner());
-                        if working_copy.total_chainwork() > guard.total_chainwork() {
-                            *guard = working_copy;
-                            let _ = storage.save_chain(&guard);
-                        }
-                    }
-                    miner.log("sync", format!("Synced newer tip #{new_h} from {p}"));
+            let snapshot = {
+                let current = chain.lock().unwrap_or_else(|e| e.into_inner());
+                capture_peer_sync(&current)
+            };
+            let (start_tip, mut working_copy) = match snapshot {
+                Ok(snapshot) => snapshot,
+                Err(e) => {
+                    miner.log("err", format!("Cannot prepare peer sync: {e}"));
+                    break;
                 }
-                Ok(false) => {
+            };
+            let updated = match sync_from_peer(p, &mut working_copy) {
+                Ok(updated) => {
                     peer_connected.store(true, Ordering::Relaxed);
+                    updated
                 }
                 Err(e) => {
                     peer_connected.store(false, Ordering::Relaxed);
                     miner.log("warn", format!("Peer sync warning ({p}): {e}"));
+                    false
                 }
-            }
-            // Pull any pending transactions from the seed node so mined blocks confirm user txs.
-            if let Ok(txs) = fetch_peer_mempool(p, network) {
-                if !txs.is_empty() {
-                    let added = {
-                        let mut guard = chain.lock().unwrap_or_else(|e| e.into_inner());
-                        let n = absorb_transactions(&mut guard, txs);
-                        if n > 0 {
-                            let _ = storage.save_chain(&guard);
-                        }
-                        n
-                    };
-                    if added > 0 {
-                        miner.log(
-                            "sync",
-                            format!("Pulled {added} pending tx(s) from {p} mempool"),
-                        );
+            };
+            let remote_txs = fetch_peer_mempool(p, network).unwrap_or_default();
+            let result = {
+                let mut guard = chain.lock().unwrap_or_else(|e| e.into_inner());
+                commit_peer_sync(&mut guard, start_tip, working_copy, updated, remote_txs, &storage)
+            };
+            match result {
+                Ok(result) => {
+                    if result.chain_updated {
+                        miner.log("sync", format!("Synced newer tip #{} from {p}", result.height));
+                    } else if result.stale_snapshot {
+                        miner.log("sync", "Local tip changed during peer sync; retained current chain.");
                     }
+                    if result.mempool_added > 0 {
+                        miner.log("sync", format!("Pulled {} pending tx(s) from {p} mempool", result.mempool_added));
+                    }
+                }
+                Err(e) => {
+                    miner.log("warn", format!("{e}; stopping mining until local persistence is available."));
+                    break;
                 }
             }
         }
@@ -503,32 +596,37 @@ pub fn run_miner_loop(
         // 4. Append locally, save to redb, and broadcast to public Mainnet seed.
         let append_ok = {
             let mut guard = chain.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.append_block(mined_block.clone()) {
-                Ok(()) => {
-                    let _ = storage.save_chain(&guard);
-                    true
-                }
-                Err(e) => {
+            match guard.append_block_persisted(mined_block.clone(), |c| storage.save_chain(c)) {
+                Ok(()) => true,
+                Err(StorageError::Chain(e)) => {
                     miner.log(
                         "warn",
                         format!("Block #{} became stale before append: {e}", mined_block.height),
                     );
                     false
                 }
+                Err(e) => {
+                    // The reversible append helper already restored the previous
+                    // in-memory UTXOs, tip and pending pool. No risky reload is
+                    // required when the filesystem itself is unavailable.
+                    miner.log("warn", format!("Mined block was not persisted: {e}; stopping mining"));
+                    stop_flag.store(true, Ordering::SeqCst);
+                    false
+                }
             }
         };
 
         if append_ok {
-            let mut accepted_by_network = true;
+            let mut acknowledged_by_peer = false;
             let peer_msg = match peer.as_deref() {
                 Some(p) => match broadcast_block(p, &mined_block, network) {
                     Ok(ack) => {
                         peer_connected.store(true, Ordering::Relaxed);
-                        format!("broadcast -> {p}: {ack}")
+                        acknowledged_by_peer = true;
+                        format!("peer acknowledged -> {p}: {ack}")
                     }
                     Err(e) => {
                         peer_connected.store(false, Ordering::Relaxed);
-                        accepted_by_network = false;
                         miner.log(
                             "warn",
                             format!(
@@ -542,17 +640,13 @@ pub fn run_miner_loop(
                 None => "saved locally".into(),
             };
 
-            if accepted_by_network {
-                miner.blocks_found.fetch_add(1, Ordering::Relaxed);
-                miner
-                    .reward_earned_units
-                    .fetch_add(coinbase_reward, Ordering::Relaxed);
-            }
+            miner.blocks_found.fetch_add(1, Ordering::Relaxed);
+            miner.reward_earned_units.fetch_add(coinbase_reward, Ordering::Relaxed);
 
             miner.log(
-                if accepted_by_network { "mined" } else { "warn" },
+                if acknowledged_by_peer || peer.is_none() { "mined" } else { "warn" },
                 format!(
-                    "MINED Block #{} ({}...) | {} hashes in {:.2}s ({:.1} kH/s) | +{} | {}",
+                    "BLOCK SAVED LOCALLY #{} ({}...) | {} hashes in {:.2}s ({:.1} kH/s) | Candidate subsidy +{} | {}",
                     mined_block.height,
                     &mined_block.hash_hex()[..14],
                     rh,
@@ -574,6 +668,97 @@ pub fn run_miner_loop(
 mod tests {
     use super::*;
     use the_coin::difficulty::hash_meets_target;
+
+    fn peer_sync_fixture() -> (Blockchain, the_coin::wallet::Wallet, the_coin::wallet::Wallet) {
+        use the_coin::crypto::AddressType;
+        use the_coin::wallet::Wallet;
+        let net = Network::Regtest;
+        let owner = Wallet::generate(None, AddressType::Segwit, net);
+        let recipient = Wallet::generate(None, AddressType::Segwit, net);
+        let mut chain = Blockchain::init_canonical_genesis(net);
+        for _ in 0..3 {
+            chain.mine_block(&owner.address).unwrap();
+        }
+        (chain, owner, recipient)
+    }
+
+    fn pending_witness_ids(chain: &Blockchain) -> std::collections::BTreeSet<Hash256> {
+        chain.mempool.entries.values().map(|entry| entry.tx.wtxid()).collect()
+    }
+
+    #[test]
+    fn synced_branch_preserves_pending_admitted_during_peer_io() {
+        let (mut current, owner, recipient) = peer_sync_fixture();
+        let old_pending = current.create_and_queue_tx(&owner, &recipient.address, 50_000, 3_000, true, 0, None).unwrap();
+        let (start_tip, mut candidate) = capture_peer_sync(&current).unwrap();
+        assert!(candidate.mempool.is_empty());
+        // The authoritative local pool may have changed while peer I/O was
+        // outstanding: never resurrect a discarded snapshot transaction.
+        current.mempool = Default::default();
+        let new_pending = current.create_and_queue_tx(&owner, &recipient.address, 70_000, 3_000, true, 0, None).unwrap();
+        candidate.mine_block(&owner.address).unwrap();
+        let expected = pending_witness_ids(&current);
+        assert!(expected.contains(&new_pending.wtxid()));
+        assert!(!expected.contains(&old_pending.wtxid()));
+        let result = apply_peer_sync_with(&mut current, start_tip, candidate, true, vec![], |staged, block_changed| {
+            assert!(block_changed);
+            assert_eq!(pending_witness_ids(staged), expected);
+            Ok(())
+        }).unwrap();
+        assert!(result.chain_updated);
+        assert_eq!(result.height, 4);
+        assert_eq!(pending_witness_ids(&current), expected);
+    }
+
+    #[test]
+    fn peer_sync_write_failure_leaves_chain_and_mempool_unchanged() {
+        let (mut current, owner, recipient) = peer_sync_fixture();
+        let (start_tip, mut candidate) = capture_peer_sync(&current).unwrap();
+        candidate.mine_block(&owner.address).unwrap();
+        let local = current.create_and_queue_tx(&owner, &recipient.address, 50_000, 3_000, true, 0, None).unwrap();
+        let before_utxos = current.utxo_set.clone();
+        let before_pool = pending_witness_ids(&current);
+        let result = apply_peer_sync_with(&mut current, start_tip, candidate, true, vec![], |staged, block_changed| {
+            assert!(block_changed);
+            assert!(staged.mempool.entries.contains_key(&local.txid()));
+            Err("injected local storage failure".to_owned())
+        });
+        assert!(result.is_err());
+        assert_eq!(current.tip().unwrap().hash(), start_tip);
+        assert_eq!(current.utxo_set, before_utxos);
+        assert_eq!(pending_witness_ids(&current), before_pool);
+
+        // Create another legitimate pending payment spending a different
+        // confirmed fixture output in a clone of this exact chain.
+        let (_, candidate) = capture_peer_sync(&current).unwrap();
+        let mut remote_chain = current.clone();
+        let remote = remote_chain.create_and_queue_tx(&owner, &recipient.address, 90_000, 3_000, true, 0, None).unwrap();
+        let result = apply_peer_sync_with(&mut current, start_tip, candidate, false, vec![remote.clone()], |staged, block_changed| {
+            assert!(!block_changed);
+            assert!(staged.mempool.entries.contains_key(&remote.txid()));
+            Err("injected mempool storage failure".to_owned())
+        });
+        assert!(result.is_err());
+        assert_eq!(current.tip().unwrap().hash(), start_tip);
+        assert_eq!(current.utxo_set, before_utxos);
+        assert_eq!(pending_witness_ids(&current), before_pool);
+    }
+
+    #[test]
+    fn intervening_local_tip_rejects_stale_sync_adoption() {
+        let (mut current, owner, _recipient) = peer_sync_fixture();
+        let (start_tip, mut candidate) = capture_peer_sync(&current).unwrap();
+        candidate.mine_block(&owner.address).unwrap();
+        candidate.mine_block(&owner.address).unwrap();
+        current.mine_block(&owner.address).unwrap();
+        let newer_local = current.tip().unwrap().hash();
+        assert_ne!(newer_local, start_tip);
+        let result = apply_peer_sync_with(&mut current, start_tip, candidate, true, vec![], |_, _| {
+            panic!("must not commit a stale snapshot without new pending transactions")
+        }).unwrap();
+        assert!(!result.chain_updated && result.stale_snapshot);
+        assert_eq!(current.tip().unwrap().hash(), newer_local);
+    }
 
     #[test]
     fn midstate_hash_matches_canonical_block_header_hash() {

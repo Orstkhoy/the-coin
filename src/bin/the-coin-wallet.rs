@@ -13,7 +13,7 @@
 
 use clap::{Parser, Subcommand};
 use rand_core::{OsRng, RngCore};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use bitcoin::psbt::Psbt as BitcoinPsbt;
@@ -22,7 +22,7 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,7 +31,8 @@ use the_coin::balance::{sum_balances, wallet_balances};
 use the_coin::block::{Block, BlockHeader};
 use the_coin::blockchain::Blockchain;
 use the_coin::constants::{block_subsidy, format_coins, parse_coins, Network};
-use the_coin::crypto::{is_valid_address, AddressType};
+use the_coin::crypto::{is_valid_address, sha256d, AddressType};
+use the_coin::hd_wallet::{decrypt_with_passphrase_zeroizing, encrypt_with_passphrase, EncryptedBlob};
 use the_coin::desktop::{
     is_bearer_authorized, launch_native_window, now_ms, open_folder_in_file_manager,
     query_token_matches, read_http_request, BootstrapTicket,
@@ -53,7 +54,7 @@ use the_coin::standalone_wallet::{
     AccountScheme, ChainBackend, KeystoreKind, LedgerTarget, StandaloneVault, WalletAccount,
     DEFAULT_GAP_LIMIT,
 };
-use the_coin::storage::Storage;
+use the_coin::storage::{Storage, StorageError};
 use the_coin::transaction::Transaction;
 use the_coin::wallet::WalletStore;
 
@@ -65,6 +66,10 @@ fn env_wallet_passphrase() -> Option<String> {
     std::env::var("THE_COIN_WALLET_PASSPHRASE")
         .ok()
         .filter(|s| !s.is_empty())
+}
+
+fn env_new_wallet_passphrase() -> Option<String> {
+    std::env::var("THE_COIN_NEW_WALLET_PASSPHRASE").ok().filter(|s| !s.is_empty())
 }
 
 fn is_loopback_host(host_header: &str) -> bool {
@@ -169,7 +174,13 @@ enum WalletCliCommand {
         #[arg(long)]
         mnemonic: String,
     },
-    /// Encrypt `wallet_vault.json` at rest using ChaCha20-Poly1305 + PBKDF2.
+    /// Restore a complete encrypted Studio bundle into unused wallet and data directories.
+    RestoreBackup {
+        /// Full encrypted backup JSON exported by Studio.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Encrypt both Studio key stores at rest with one passphrase (close other wallet apps first).
     Encrypt {
         /// New passphrase (or set THE_COIN_WALLET_PASSPHRASE).
         #[arg(long)]
@@ -640,7 +651,38 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
     let network = Network::parse(&cli.network)?;
     let wallet_dir = cli.wallet_dir.clone().unwrap_or_else(|| cli.data_dir.clone());
     let storage = Storage::new(&cli.data_dir);
+    // Raw transaction/PSBT utilities and device-info/network-parameter queries need
+    // no key store. Any command reading or mutating wallet/vault snapshots holds both
+    // store directories until the operation completes, before acquiring the chain lock.
+    let touches_wallet = !matches!(&cmd,
+        WalletCliCommand::NetworkParams | WalletCliCommand::Broadcast { .. }
+        | WalletCliCommand::Psbt { action: PsbtCommand::Combine { .. } | PsbtCommand::Finalize { .. } | PsbtCommand::Decode { .. } }
+        | WalletCliCommand::Ledger { action: LedgerCommand::Info });
+    let _wallet_locks = if touches_wallet {
+        let locks = the_coin::wallet_lock::WalletDirectoryLocks::acquire(&[cli.data_dir.as_path(), wallet_dir.as_path()])?;
+        ensure_no_interrupted_rotation(&wallet_dir, &storage)?;
+        Some(locks)
+    } else { None };
     let backend = resolve_backend(&cli, network, &storage);
+    // Hold the local database over the entire chain-using CLI operation (including
+    // sync, review/sign and durable broadcast). Wallet-only and explicitly remote/
+    // air-gapped commands do not seize or create an unrelated chain.
+    let uses_chain = matches!(&cmd,
+        WalletCliCommand::Sync { .. } | WalletCliCommand::Send { .. }
+        | WalletCliCommand::SendMany { .. } | WalletCliCommand::BumpFee { .. }
+        | WalletCliCommand::Broadcast { .. }
+        | WalletCliCommand::Psbt { action: PsbtCommand::Create { .. } | PsbtCommand::Finalize { broadcast: true, .. } }
+    );
+    let _database_guard = if uses_chain {
+        match &backend {
+            ChainBackend::LocalStorage(_) => Some(storage.hold_existing_chain_database(network)
+                .map_err(|e| e.to_string())?.ok_or("local chain not initialized; select an initialized data directory or explicit remote backend")?),
+            // An explicit P2P backend may initialize its own local chain cache. Hold
+            // and reload it before any fetch/adoption/broadcast can mutate that cache.
+            ChainBackend::P2pPeer { .. } => Some(storage.load_or_init_exclusive(network).map_err(|e| e.to_string())?.1),
+            _ => None,
+        }
+    } else { None };
     let effective_pass = cli.wallet_passphrase.clone().or_else(env_wallet_passphrase);
     let pass = effective_pass.as_deref();
     let bip39_pass = &cli.bip39_passphrase;
@@ -650,7 +692,7 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
         WalletCliCommand::Init { words } => {
             let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
             if vault.master_mnemonic.is_some() {
-                return Err("vault already holds a BIP39 mnemonic — pass a fresh --wallet-dir or use `restore`".into());
+                return Err("vault already holds a BIP39 mnemonic — pass a fresh --wallet-dir".into());
             }
             let phrase = vault.init_mnemonic(None, words, bip39_pass, network)?;
             vault.save(&wallet_dir, pass)?;
@@ -667,28 +709,38 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
             println!("  Fingerprint: {}", vault.master_fingerprint.as_deref().unwrap_or("-"));
             println!("  Words:       {}", phrase.split_whitespace().count());
         }
+        WalletCliCommand::RestoreBackup { file } => {
+            let pass = pass.ok_or("provide the backup passphrase via THE_COIN_WALLET_PASSPHRASE or --wallet-passphrase")?;
+            let bundle: StudioBackup = serde_json::from_slice(&fs::read(&file).map_err(|e| e.to_string())?)
+                .map_err(|e| format!("invalid encrypted Studio backup: {e}"))?;
+            restore_studio_backup(&bundle, pass, network, &wallet_dir, &storage)?;
+            println!("Restored both encrypted wallet files into fresh destinations; unlock and verify all addresses before use.");
+            println!("Standalone BIP39 passphrase and hardware signer recovery secrets are separate and must still be supplied.");
+        }
         WalletCliCommand::Encrypt { passphrase } => {
             let passphrase = passphrase
+                .or_else(env_new_wallet_passphrase)
                 .or_else(env_wallet_passphrase)
                 .ok_or_else(|| "provide --passphrase or set THE_COIN_WALLET_PASSPHRASE".to_string())?;
             if passphrase.len() < 8 {
                 return Err("passphrase must be at least 8 characters".into());
             }
-            let vault = StandaloneVault::load(&wallet_dir, pass)?;
-            vault.save(&wallet_dir, Some(&passphrase))?;
-            println!("Vault encrypted with ChaCha20-Poly1305 + PBKDF2.");
+            let new_passphrase = Zeroizing::new(passphrase);
+            rotate_studio_cli(&wallet_dir, &storage, pass, &new_passphrase)?;
+            println!("Both Studio key stores encrypted with ChaCha20-Poly1305 + PBKDF2.");
         }
         WalletCliCommand::Vault { action } => match action {
             VaultCommand::ChangePassphrase { new_passphrase } => {
                 let new_passphrase = new_passphrase
+                    .or_else(env_new_wallet_passphrase)
                     .or_else(env_wallet_passphrase)
                     .ok_or_else(|| "provide --new-passphrase or set THE_COIN_WALLET_PASSPHRASE".to_string())?;
                 if new_passphrase.len() < 8 {
                     return Err("new passphrase must be at least 8 characters".into());
                 }
-                let vault = StandaloneVault::load(&wallet_dir, pass)?;
-                vault.save(&wallet_dir, Some(&new_passphrase))?;
-                println!("Vault passphrase updated and re-encrypted.");
+                let new_passphrase = Zeroizing::new(new_passphrase);
+                rotate_studio_cli(&wallet_dir, &storage, pass, &new_passphrase)?;
+                println!("Both Studio key stores updated and encrypted with the new passphrase.");
             }
         },
         WalletCliCommand::Utxo { action } => match action {
@@ -701,6 +753,10 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
                     for u in &acct.utxo_cache {
                         let op = WalletAccount::outpoint_key(&u.txid, u.vout);
                         let frozen = acct.is_outpoint_frozen(&u.txid, u.vout);
+                        if !u.availability_known {
+                            println!("  - {}:{} availability unverified; excluded until sync", u.txid, u.vout);
+                            continue;
+                        }
                         let label = vault
                             .labels
                             .get(&format!("output:{op}"))
@@ -930,6 +986,9 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
         }
         WalletCliCommand::Sync { account, gap } => {
             let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
+            if matches!(backend, ChainBackend::JsonRpc(_)) {
+                eprintln!("RPC sync searches unspent outputs over a bounded derivation range; it cannot establish spent-only address history. Use the Explorer or a full-node backend for historical recovery.");
+            }
             let names: Vec<String> = match account {
                 Some(n) => vec![n],
                 None => vault.accounts.keys().cloned().collect(),
@@ -945,6 +1004,9 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
                     bal.spendable_formatted,
                     bal.utxo_count
                 );
+                if !bal.availability_complete {
+                    eprintln!("Some outputs have unverified availability and are excluded. Upgrade explorer or wait for pending spends to confirm, then sync again.");
+                }
             }
             vault.save(&wallet_dir, pass)?;
         }
@@ -954,8 +1016,11 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
             let bal = acct.cached_balance();
             println!("Account:   {}", bal.account);
             println!("Confirmed: {}", bal.confirmed_formatted);
-            println!("Spendable: {}", bal.spendable_formatted);
-            println!("Immature:  {}", bal.immature_formatted);
+            println!("Verified spendable: {}", bal.spendable_formatted);
+            if !bal.availability_complete {
+                println!("Some cached outputs have unverified availability; sync with an updated explorer before use.");
+            }
+            println!("Known immature: {}", bal.immature_formatted);
             println!("UTXOs:     {} (synced height #{})", bal.utxo_count, bal.synced_height);
             for u in &acct.utxo_cache {
                 println!(
@@ -984,6 +1049,9 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
             } => {
                 let mut vault = StandaloneVault::load(&wallet_dir, pass)?;
                 let acct = vault.resolve_account_mut(&account)?;
+                if !cli.offline {
+                    sync_account(acct, &backend, DEFAULT_GAP_LIMIT)?;
+                }
                 let amount_units = if all {
                     0
                 } else {
@@ -1006,7 +1074,7 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
                     strat,
                     utxos.as_deref(),
                 )?;
-                if change_used {
+                if change_used || !cli.offline {
                     vault.save(&wallet_dir, pass)?;
                 }
                 let v0_b64 = psbt.to_string();
@@ -1169,7 +1237,7 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
             let raw_hex = hex::encode(bitcoin::consensus::encode::serialize(&btc_tx));
             let res = backend.broadcast_raw_hex(&raw_hex, network)?;
             vault.save(&wallet_dir, pass)?;
-            println!("Signed & broadcast via LedgerHQ PSBT pipeline:");
+            println!("Signed and submitted to configured backend (not confirmed):");
             println!("  TXID:     {}", res);
             println!("  Fee Rate: {} sat/vB", rate);
             println!("  Fee:      {}", format_coins(fee));
@@ -1233,7 +1301,7 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
             let raw_hex = hex::encode(bitcoin::consensus::encode::serialize(&btc_tx));
             let res = backend.broadcast_raw_hex(&raw_hex, network)?;
             vault.save(&wallet_dir, pass)?;
-            println!("Signed & broadcast batch send ({} recipients):", recipients.len());
+            println!("Signed and submitted batch send ({} recipients; not confirmed):", recipients.len());
             println!("  TXID:     {}", res);
             println!("  Fee Rate: {} sat/vB", rate);
             println!("  Fee:      {}", format_coins(fee));
@@ -1289,7 +1357,7 @@ fn run_cli_command(cli: Cli, cmd: WalletCliCommand) -> Result<(), String> {
         }
         WalletCliCommand::Broadcast { tx } => {
             let res = backend.broadcast_raw_hex(&tx, network)?;
-            println!("Broadcast txid: {res}");
+            println!("Submitted to configured backend (not confirmed): {res}");
         }
         WalletCliCommand::Ledger { action } => {
             let target = parse_ledger_target(&cli.ledger)?;
@@ -1480,12 +1548,16 @@ struct BalanceSnapshotCache {
 }
 
 struct AppContext {
+    // Keep ownership even while a final request or miner worker retains this context.
+    _wallet_locks: the_coin::wallet_lock::WalletDirectoryLocks,
+    _database_guard: Option<Arc<redb::Database>>,
     network: Network,
     storage: Storage,
     wallet_dir: PathBuf,
     explorer_url: Option<String>,
     rpc_url: Option<String>,
     offline: bool,
+    local_chain_enabled: bool,
     peer: Option<String>,
     auth_token: String,
     bootstrap_ticket: BootstrapTicket,
@@ -1538,6 +1610,7 @@ impl AppContext {
         &self,
         _vlock: &std::sync::MutexGuard<'_, ()>,
     ) -> Result<StandaloneVault, String> {
+        ensure_no_interrupted_rotation(&self.wallet_dir, &self.storage)?;
         if let Some(ref cached) = *self.cached_vault.lock().unwrap_or_else(|e| e.into_inner()) {
             return Ok(cached.clone());
         }
@@ -1558,6 +1631,14 @@ impl AppContext {
         Ok(())
     }
 
+    fn refresh_psbt_account_locked(&self, lock: &std::sync::MutexGuard<'_, ()>, vault: &mut StandaloneVault, name: &str, backend: &ChainBackend) -> Result<(), String> {
+        if !self.offline {
+            sync_account(vault.resolve_account_mut(name)?, backend, DEFAULT_GAP_LIMIT)?;
+            self.save_vault_locked(lock, vault)?;
+        }
+        Ok(())
+    }
+
     fn get_unlocked_vault(&self) -> Result<StandaloneVault, String> {
         let vlock = self.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.load_vault_locked(&vlock)
@@ -1567,6 +1648,7 @@ impl AppContext {
         &self,
         _wlock: &std::sync::MutexGuard<'_, ()>,
     ) -> Result<WalletStore, String> {
+        ensure_no_interrupted_rotation(&self.wallet_dir, &self.storage)?;
         if let Some(ref cached) = *self.cached_wallets.lock().unwrap_or_else(|e| e.into_inner()) {
             return Ok(cached.clone());
         }
@@ -1602,6 +1684,348 @@ impl AppContext {
 #[derive(Deserialize)]
 struct BootstrapReq {
     boot: String,
+}
+
+const STUDIO_BACKUP_FORMAT: &str = "the-coin-studio-encrypted-backup-v1";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncryptedWalletFile {
+    format: String,
+    blob: EncryptedBlob,
+}
+
+impl EncryptedWalletFile {
+    fn read(path: &Path) -> Result<Self, String> {
+        let bytes = Zeroizing::new(fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?);
+        let file: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| format!("{} is not an encrypted wallet file", path.display()))?;
+        if file.format != "encrypted" {
+            return Err(format!("{} is not encrypted", path.display()));
+        }
+        Ok(file)
+    }
+
+    fn decrypt<T: serde::de::DeserializeOwned>(&self, passphrase: &str) -> Result<T, String> {
+        if self.format != "encrypted" {
+            return Err("backup contains an unencrypted wallet file".into());
+        }
+        let bytes = decrypt_with_passphrase_zeroizing(&self.blob, passphrase).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&bytes).map_err(|_| "invalid decrypted wallet file".into())
+    }
+
+    fn write_new(&self, path: &Path) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        if let Err(e) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(format!("write {}: {e}", path.display()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StudioBackup {
+    format: String,
+    network: Network,
+    version: String,
+    wallet_vault: EncryptedWalletFile,
+    wallets: EncryptedWalletFile,
+    recovery_note: String,
+    // Authenticating the pair prevents accidental or unauthenticated cross-backup mixing.
+    pair_manifest: EncryptedBlob,
+}
+
+fn backup_pair_digest(network: Network, version: &str, vault: &EncryptedWalletFile, wallets: &EncryptedWalletFile) -> Result<[u8; 32], String> {
+    let encoded = serde_json::to_vec(&(STUDIO_BACKUP_FORMAT, network, version, vault, wallets))
+        .map_err(|e| e.to_string())?;
+    Ok(sha256d(&encoded))
+}
+
+fn validate_studio_backup(bundle: &StudioBackup, passphrase: &str, network: Network) -> Result<(), String> {
+    if bundle.format != STUDIO_BACKUP_FORMAT || bundle.network != network {
+        return Err("backup format or network does not match".into());
+    }
+    let expected = backup_pair_digest(bundle.network, &bundle.version, &bundle.wallet_vault, &bundle.wallets)?;
+    let actual = decrypt_with_passphrase_zeroizing(&bundle.pair_manifest, passphrase).map_err(|e| e.to_string())?;
+    if actual.as_slice() != expected.as_slice() {
+        return Err("backup files do not match the authenticated pair manifest".into());
+    }
+    let vault: StandaloneVault = bundle.wallet_vault.decrypt(passphrase)?;
+    let store: WalletStore = bundle.wallets.decrypt(passphrase)?;
+    if vault.accounts.values().any(|a| a.network != network)
+        || store.wallets.values().any(|w| !is_valid_address(&w.address, network))
+    {
+        return Err("backup contains accounts or keys for another network".into());
+    }
+    Ok(())
+}
+
+fn export_studio_backup(wallet_dir: &Path, storage: &Storage, passphrase: &str, network: Network) -> Result<StudioBackup, String> {
+    let wallet_vault = EncryptedWalletFile::read(&StandaloneVault::vault_path(wallet_dir))?;
+    let wallets = EncryptedWalletFile::read(&storage.data_dir().join("wallets.json"))?;
+    let version = env!("CARGO_PKG_VERSION");
+    let pair_digest = backup_pair_digest(network, version, &wallet_vault, &wallets)?;
+    let pair_manifest = encrypt_with_passphrase(&pair_digest, passphrase).map_err(|e| e.to_string())?;
+    let bundle = StudioBackup {
+        format: STUDIO_BACKUP_FORMAT.into(),
+        network,
+        version: version.into(),
+        wallet_vault,
+        wallets,
+        pair_manifest,
+        recovery_note: "Both encrypted on-disk key stores are included. Keep the vault passphrase, any standalone BIP39 passphrase, and hardware signer recovery secrets separately. Restore with the-coin-wallet --network <network> --offline --data-dir <fresh-dir> restore-backup --file <backup.json> and supply THE_COIN_WALLET_PASSPHRASE locally. If restoration is interrupted, leave the original backup intact and start again in another fresh directory.".into(),
+    };
+    validate_studio_backup(&bundle, passphrase, network)?;
+    Ok(bundle)
+}
+
+fn restore_studio_backup(bundle: &StudioBackup, passphrase: &str, network: Network, wallet_dir: &Path, storage: &Storage) -> Result<(), String> {
+    let vault_path = StandaloneVault::vault_path(wallet_dir);
+    let wallets_path = storage.data_dir().join("wallets.json");
+    if vault_path.exists() || wallets_path.exists() {
+        return Err("wallet files already exist; choose unused wallet and data directories".into());
+    }
+    validate_studio_backup(bundle, passphrase, network)?;
+    fs::create_dir_all(wallet_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(storage.data_dir()).map_err(|e| e.to_string())?;
+    bundle.wallet_vault.write_new(&vault_path)?;
+    if let Err(e) = bundle.wallets.write_new(&wallets_path) {
+        if let Err(rollback) = fs::remove_file(&vault_path) {
+            return Err(format!("{e}; unable to remove newly restored vault after failure: {rollback}"));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+const ROTATION_PREFIX: &str = ".coin-studio-key-rotation-";
+
+fn ensure_no_interrupted_rotation(wallet_dir: &Path, storage: &Storage) -> Result<(), String> {
+    for directory in [wallet_dir, storage.data_dir()] {
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot inspect wallet directory for interrupted rotation: {e}")),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_name().to_string_lossy().starts_with(ROTATION_PREFIX) {
+                return Err(format!("Unfinished Studio key-store rotation in {}. Preserve both wallet files and the recovery directory, and resolve the interrupted rotation before opening Studio.", entry.path().display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn target_is_present(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(format!("wallet target {} is not a regular file; use the actual wallet directory", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("inspect {}: {e}", path.display())),
+    }
+}
+
+fn sync_rotation_directory(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::File::open(path).and_then(|f| f.sync_all())
+            .map_err(|e| format!("sync wallet directory {}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Each store has a private same-filesystem staging directory, containing encrypted.json
+/// and (during commit) the original file under original.json. Never delete an original
+/// until both new files have been installed. If the process is interrupted, startup
+/// refuses to treat a missing target as an empty wallet while a recovery directory exists.
+struct StagedKeyRotation {
+    target: PathBuf,
+    staging: PathBuf,
+    had_original: bool,
+    original_moved: bool,
+    installed: bool,
+    new_digest: [u8; 32],
+}
+
+impl StagedKeyRotation {
+    fn prepare(target: &Path, next: &EncryptedWalletFile) -> Result<Self, String> {
+        let parent = target.parent().ok_or("wallet target has no directory")?;
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let had_original = target_is_present(target)?;
+        let file_name = target.file_name().ok_or("wallet target missing name")?.to_string_lossy();
+        let staging = loop {
+            let mut suffix = [0u8; 16];
+            OsRng.fill_bytes(&mut suffix);
+            let dir = parent.join(format!("{ROTATION_PREFIX}{file_name}-{}", hex::encode(suffix)));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create rotation staging directory: {e}")),
+            }
+        };
+        let expected_digest = sha256d(&serde_json::to_vec_pretty(next).map_err(|e| e.to_string())?);
+        let staged = staging.join("encrypted.json");
+        if let Err(e) = next.write_new(&staged) {
+            let _ = fs::remove_dir(&staging);
+            return Err(e);
+        }
+        let new_digest = match fs::read(&staged) {
+            Ok(bytes) => sha256d(&bytes),
+            Err(e) => {
+                let _ = fs::remove_file(&staged);
+                let _ = fs::remove_dir(&staging);
+                return Err(format!("verify staged encrypted file: {e}"));
+            }
+        };
+        if new_digest != expected_digest {
+            let _ = fs::remove_file(&staged);
+            let _ = fs::remove_dir(&staging);
+            return Err("staged encrypted wallet bytes differ from the expected payload".into());
+        }
+        let sync = sync_rotation_directory(&staging).and_then(|_| sync_rotation_directory(parent));
+        if let Err(e) = sync {
+            let _ = fs::remove_file(&staged);
+            let _ = fs::remove_dir(&staging);
+            return Err(e);
+        }
+        Ok(Self { target: target.to_owned(), staging, had_original, original_moved: false, installed: false, new_digest })
+    }
+
+    fn move_original(&mut self) -> Result<(), String> {
+        if target_is_present(&self.target)? != self.had_original {
+            return Err("wallet target changed during encryption; close other wallet apps and retry".into());
+        }
+        if self.had_original {
+            fs::rename(&self.target, self.staging.join("original.json"))
+                .map_err(|e| format!("preserve original {}: {e}", self.target.display()))?;
+            self.original_moved = true;
+            sync_rotation_directory(&self.staging)?;
+            sync_rotation_directory(self.target.parent().ok_or("missing wallet parent directory")?)?;
+        }
+        Ok(())
+    }
+
+    fn install(&mut self) -> Result<(), String> {
+        self.move_original()?;
+        if target_is_present(&self.target)? {
+            return Err("wallet target changed during encryption; close other wallet apps and retry".into());
+        }
+        fs::rename(self.staging.join("encrypted.json"), &self.target)
+            .map_err(|e| format!("install encrypted {}: {e}", self.target.display()))?;
+        self.installed = true;
+        sync_rotation_directory(&self.staging)?;
+        sync_rotation_directory(self.target.parent().ok_or("missing wallet parent directory")?)?;
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<(), String> {
+        if self.installed {
+            // Do not remove a target that another process replaced after installation.
+            let bytes = Zeroizing::new(fs::read(&self.target).map_err(|e| e.to_string())?);
+            if sha256d(&bytes) != self.new_digest {
+                return Err(format!("{} changed during rotation; original preserved in {}", self.target.display(), self.staging.display()));
+            }
+            fs::remove_file(&self.target).map_err(|e| e.to_string())?;
+            self.installed = false;
+        }
+        if self.original_moved {
+            if target_is_present(&self.target)? {
+                return Err(format!("Unexpected target {} exists; original preserved in {}", self.target.display(), self.staging.display()));
+            }
+            fs::rename(self.staging.join("original.json"), &self.target)
+                .map_err(|e| format!("restore {} from {}: {e}", self.target.display(), self.staging.display()))?;
+            self.original_moved = false;
+            sync_rotation_directory(self.target.parent().ok_or("missing wallet parent directory")?)?;
+            sync_rotation_directory(&self.staging)?;
+        }
+        self.cleanup()
+    }
+
+    fn cleanup(&self) -> Result<(), String> {
+        for name in ["encrypted.json", "original.json"] {
+            match fs::remove_file(self.staging.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("remove rotation recovery file in {}: {e}", self.staging.display())),
+            }
+        }
+        fs::remove_dir(&self.staging).map_err(|e| format!("remove rotation staging {}: {e}", self.staging.display()))?;
+        sync_rotation_directory(self.target.parent().ok_or("missing wallet parent directory")?)
+    }
+}
+
+fn install_key_rotation_pair(
+    vault_path: &Path, wallets_path: &Path,
+    encrypted_vault: &EncryptedWalletFile, encrypted_wallets: &EncryptedWalletFile,
+    install_second: impl FnOnce(&mut StagedKeyRotation) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    let mut first = StagedKeyRotation::prepare(vault_path, encrypted_vault)?;
+    let mut second = match StagedKeyRotation::prepare(wallets_path, encrypted_wallets) {
+        Ok(staged) => staged,
+        Err(e) => {
+            if let Err(cleanup) = first.cleanup() {
+                return Err(format!("{e}; originals unchanged, staging cleanup failed: {cleanup}"));
+            }
+            return Err(e);
+        }
+    };
+    if let Err(e) = first.install().and_then(|_| install_second(&mut second)) {
+        let mut errors = Vec::new();
+        if let Err(e) = second.rollback() { errors.push(format!("{}: {e}", second.staging.display())); }
+        if let Err(e) = first.rollback() { errors.push(format!("{}: {e}", first.staging.display())); }
+        return if errors.is_empty() {
+            Err(format!("Key-store rotation failed; original files restored unchanged: {e}"))
+        } else {
+            Err(format!("Key-store rotation interrupted: {e}. Preserve both original recovery directories; rollback requires attention: {}", errors.join("; ")))
+        };
+    }
+    let warnings: Vec<String> = [first.cleanup(), second.cleanup()].into_iter().filter_map(Result::err).collect();
+    Ok(if warnings.is_empty() { None } else {
+        Some(format!("Both wallet files encrypted, but old recovery files could not be fully removed. Secure them before reopening Studio: {}", warnings.join("; ")))
+    })
+}
+
+fn rotate_studio_stores(wallet_dir: &Path, storage: &Storage, vault: &StandaloneVault, store: &WalletStore, new_passphrase: &str) -> Result<Option<String>, String> {
+    let encrypt = |plaintext: Zeroizing<Vec<u8>>| -> Result<EncryptedWalletFile, String> {
+        let blob = encrypt_with_passphrase(&plaintext, new_passphrase).map_err(|e| e.to_string())?;
+        Ok(EncryptedWalletFile { format: "encrypted".into(), blob })
+    };
+    ensure_no_interrupted_rotation(wallet_dir, storage)?;
+    let encrypted_vault = encrypt(Zeroizing::new(serde_json::to_vec(vault).map_err(|e| e.to_string())?))?;
+    let encrypted_wallets = encrypt(Zeroizing::new(serde_json::to_vec(store).map_err(|e| e.to_string())?))?;
+    install_key_rotation_pair(&StandaloneVault::vault_path(wallet_dir), &storage.data_dir().join("wallets.json"),
+        &encrypted_vault, &encrypted_wallets, StagedKeyRotation::install)
+}
+
+fn rotate_studio_cli(wallet_dir: &Path, storage: &Storage, current_pass: Option<&str>, new_passphrase: &str) -> Result<(), String> {
+    let separate_local_pass = Zeroizing::new(std::env::var("THE_COIN_LOCAL_WALLET_PASSPHRASE").unwrap_or_default());
+    let local_pass = if separate_local_pass.is_empty() { current_pass } else { Some(separate_local_pass.as_str()) };
+    let vault = StandaloneVault::load(wallet_dir, current_pass)?;
+    let store = storage.load_wallets(local_pass).map_err(|e| format!("Cannot verify local wallet store; if legacy files use different passphrases, supply THE_COIN_LOCAL_WALLET_PASSPHRASE for the current local store. No files changed: {e}"))?;
+    if let Some(warning) = rotate_studio_stores(wallet_dir, storage, &vault, &store, new_passphrase)? {
+        eprintln!("{warning}");
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1810,34 +2234,31 @@ fn main() {
         std::process::exit(1);
     });
     let wallet_dir = cli.wallet_dir.clone().unwrap_or_else(|| cli.data_dir.clone());
+    let _wallet_locks = the_coin::wallet_lock::WalletDirectoryLocks::acquire(&[cli.data_dir.as_path(), wallet_dir.as_path()])
+        .unwrap_or_else(|e| { eprintln!("Error: {e}"); std::process::exit(1); });
     let storage = Storage::new(&cli.data_dir);
-
-    if !cli.offline && cli.explorer_url.is_none() && cli.rpc_url.is_none() {
-        let _ = storage
-            .load_or_reset_canonical_chain(network)
-            .expect("failed to initialize redb chain");
+    if let Err(e) = ensure_no_interrupted_rotation(&wallet_dir, &storage) {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
     }
 
-    let peer = if cli.offline {
-        None
-    } else {
-        cli.peer.or_else(|| {
-            network
-                .params()
-                .default_seeds
-                .first()
-                .map(|s| (*s).to_string())
-        })
-    };
-
-    let rpc_url = cli.rpc_url.clone();
-    let explorer_url = cli.explorer_url.or_else(|| {
-        if !cli.offline && rpc_url.is_none() && network == Network::Mainnet && !storage.chain_exists() {
-            Some(DEFAULT_EXPLORER_URL.into())
-        } else {
-            None
+    // A local-chain Studio owns its redb database for the entire UI lifetime. Explicit
+    // remote/air-gapped Studio has no local chain writer and does not open a stale cache.
+    let local_chain_enabled = !cli.offline && cli.explorer_url.is_none() && cli.rpc_url.is_none();
+    let _database_guard = if local_chain_enabled {
+        match storage.load_or_init_exclusive(network) {
+            Ok((_, guard)) => Some(guard),
+            Err(e) => {
+                eprintln!("Error: cannot acquire local chain database: {e}");
+                std::process::exit(1);
+            }
         }
-    });
+    } else { None };
+    let peer = if local_chain_enabled {
+        cli.peer.or_else(|| network.params().default_seeds.first().map(|s| (*s).to_string()))
+    } else { None };
+    let rpc_url = cli.rpc_url.clone();
+    let explorer_url = cli.explorer_url;
 
     // Generate a 256-bit per-session secret token so no external site can call local APIs.
     let mut token_bytes = [0u8; 32];
@@ -1852,12 +2273,15 @@ fn main() {
     }
 
     let ctx = Arc::new(AppContext {
+        _wallet_locks,
+        _database_guard,
         network,
         storage,
         wallet_dir,
         explorer_url: explorer_url.clone(),
         rpc_url: rpc_url.clone(),
         offline: cli.offline,
+        local_chain_enabled,
         peer: peer.clone(),
         auth_token: auth_token.clone(),
         bootstrap_ticket,
@@ -1878,15 +2302,17 @@ fn main() {
         closing_since_ms: Arc::new(AtomicU64::new(0)),
     });
 
-    if !cli.offline && explorer_url.is_none() && rpc_url.is_none() {
+    if local_chain_enabled {
         if let Some(ref p) = peer {
             let _lock = ctx.chain_lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Ok(mut chain) = ctx.storage.load_chain() {
                 match sync_from_peer(p, &mut chain) {
-                    Ok(true) => {
-                        let _ = ctx.storage.save_chain(&chain);
-                        ctx.invalidate_chain_cache();
-                        ctx.miner.log(format!("Synced with seed {p} -> height #{}", chain.height()));
+                    Ok(true) => match ctx.storage.save_chain(&chain) {
+                        Ok(()) => {
+                            ctx.invalidate_chain_cache();
+                            ctx.miner.log(format!("Synced with seed {p} -> height #{}", chain.height()));
+                        }
+                        Err(e) => ctx.miner.log(format!("Synced chain not persisted: {e}")),
                     }
                     Ok(false) => {
                         ctx.miner.log(format!("Connected to seed {p} (height #{})", chain.height()));
@@ -1983,7 +2409,7 @@ fn main() {
                 break;
             }
             let last_seen = ctx.last_ui_activity_ms.load(Ordering::Relaxed);
-            if last_seen > 0 && now.saturating_sub(last_seen) >= 120_000 {
+            if last_seen > 0 && now.saturating_sub(last_seen) >= 15 * 60_000 {
                 ctx.miner.stop_session();
                 ctx.shutdown.store(true, Ordering::SeqCst);
                 break;
@@ -2076,16 +2502,21 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             open_folder_in_file_manager(&ctx.wallet_dir.display().to_string());
             send_json(stream, "200 OK", &json!({ "ok": true }));
         }
+        ("GET", "/api/heartbeat") => send_json(stream, "200 OK", &json!({ "ok": true })),
         ("GET", "/api/state") => send_json(stream, "200 OK", &build_state(ctx)),
         ("GET", "/api/network-params") => {
             send_json(stream, "200 OK", &currency_spec_json(ctx.network));
         }
         // --- Standalone LedgerHQ Vault / BIP-388 Accounts / PSBT / Hardware Wallet API ---
         ("POST", "/api/standalone/init") => {
-            let req = serde_json::from_str::<InitStandaloneReq>(&body).unwrap_or(InitStandaloneReq {
-                mnemonic: None,
-                words: 12,
-            });
+            let Ok(req) = serde_json::from_str::<InitStandaloneReq>(&body) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+                return;
+            };
+            if req.mnemonic.as_ref().is_some_and(|s| s.trim().is_empty()) {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Enter a recovery phrase or explicitly generate a seed." }));
+                return;
+            }
             let vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
             let b39 = ctx.bip39_passphrase.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match ctx.load_vault_locked(&vlock) {
@@ -2261,7 +2692,12 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 parse_strategy(&req.strategy),
                 ctx.load_vault_locked(&vlock),
             ) {
-                (Ok(amt), Ok(strat), Ok(mut vault)) => match vault.resolve_account_mut(&req.account) {
+                (Ok(amt), Ok(strat), Ok(mut vault)) => {
+                    if let Err(e) = ctx.refresh_psbt_account_locked(&vlock, &mut vault, &req.account, &backend) {
+                        send_json(stream, "502 Bad Gateway", &json!({ "error": format!("Cannot verify current spendability: {e}") }));
+                        return;
+                    }
+                    match vault.resolve_account_mut(&req.account) {
                     Ok(acct) => match create_psbt_for_account_mut(
                         acct,
                         req.to.trim(),
@@ -2289,6 +2725,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
                     },
                     Err(e) => send_json(stream, "404 Not Found", &json!({ "error": e })),
+                    }
                 },
                 (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                     send_json(stream, "400 Bad Request", &json!({ "error": e }));
@@ -2336,7 +2773,12 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             }
             let vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
             match ctx.load_vault_locked(&vlock) {
-                Ok(mut vault) => match vault.resolve_account_mut(&req.account) {
+                Ok(mut vault) => {
+                    if let Err(e) = ctx.refresh_psbt_account_locked(&vlock, &mut vault, &req.account, &backend) {
+                        send_json(stream, "502 Bad Gateway", &json!({ "error": format!("Cannot verify current spendability: {e}") }));
+                        return;
+                    }
+                    match vault.resolve_account_mut(&req.account) {
                     Ok(acct) => match create_batch_psbt_for_account_mut(
                         acct,
                         &recipients,
@@ -2365,6 +2807,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
                     },
                     Err(e) => send_json(stream, "404 Not Found", &json!({ "error": e })),
+                    }
                 },
                 Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e })),
             }
@@ -2542,8 +2985,9 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 Ok((raw_hex, coin_tx.txid_hex(), p))
             }) {
                 Ok((raw_hex, txid, _)) => {
+                    let backend = ctx.backend();
                     let broadcast_res = if req.broadcast {
-                        match ctx.backend().broadcast_raw_hex(&raw_hex, ctx.network) {
+                        match backend.broadcast_raw_hex(&raw_hex, ctx.network) {
                             Ok(id) => Some(id),
                             Err(e) => {
                                 send_json(stream, "400 Bad Request", &json!({ "error": e }));
@@ -2560,6 +3004,13 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                             "txid": txid,
                             "raw_hex": raw_hex,
                             "broadcast": broadcast_res,
+                            "relay_status": if !req.broadcast { "not_submitted" } else {
+                                match backend {
+                                    ChainBackend::LocalStorage(_) => "local_only",
+                                    ChainBackend::P2pPeer { .. } => "peer_acknowledged",
+                                    _ => "backend_acknowledged",
+                                }
+                            },
                         }),
                     );
                 }
@@ -2628,6 +3079,50 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             }
         }
         ("POST", "/api/standalone/export-backup") => {
+            let Ok(req) = serde_json::from_str::<ExportBackupReq>(&body) else {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
+                return;
+            };
+            let _vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _wlock = ctx.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = ensure_no_interrupted_rotation(&ctx.wallet_dir, &ctx.storage) {
+                send_json(stream, "409 Conflict", &json!({ "error": e }));
+                return;
+            }
+            if !ctx.storage.is_wallet_encrypted() || !StandaloneVault::is_encrypted(&ctx.wallet_dir) {
+                send_json(stream, "400 Bad Request", &json!({ "error": "Encrypt both key stores using Encrypt Vault at Rest before exporting a full backup." }));
+                return;
+            }
+            {
+                let backoff = ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner());
+                if backoff.1.is_some_and(|until| Instant::now() < until) {
+                    send_json(stream, "429 Too Many Requests", &json!({ "error": "Too many failed passphrase attempts; wait before retrying." }));
+                    return;
+                }
+            }
+            let passphrase = Zeroizing::new(req.passphrase.unwrap_or_default());
+            if passphrase.is_empty() {
+                send_json(stream, "401 Unauthorized", &json!({ "error": "Passphrase required to verify full encrypted backup" }));
+                return;
+            }
+            match export_studio_backup(&ctx.wallet_dir, &ctx.storage, &passphrase, ctx.network) {
+                Ok(bundle) => {
+                    *ctx.unlock_backoff.lock().unwrap_or_else(|e| e.into_inner()) = (0, None);
+                    match serde_json::to_value(bundle) {
+                        Ok(value) => send_json(stream, "200 OK", &value),
+                        Err(e) => send_json(stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+                    }
+                }
+                Err(e) => {
+                    let mut backoff = ctx.unlock_backoff.lock().unwrap_or_else(|e2| e2.into_inner());
+                    backoff.0 = backoff.0.saturating_add(1);
+                    let delay_secs = 1u64 << backoff.0.min(6);
+                    backoff.1 = Some(Instant::now() + Duration::from_secs(delay_secs));
+                    send_json(stream, "400 Bad Request", &json!({ "error": format!("Cannot verify encrypted backup: {e}") }));
+                }
+            }
+        }
+        ("POST", "/api/standalone/export-seed") => {
             let mut req = serde_json::from_str::<ExportBackupReq>(&body).unwrap_or(ExportBackupReq {
                 passphrase: None,
             });
@@ -2687,6 +3182,9 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                             "200 OK",
                             &json!({
                                 "app": "the-coin-studio",
+                                "format": "studio-partial-seed-export-v1",
+                                "encrypted": false,
+                                "scope": "Standalone master mnemonic and account descriptors only; imported keys, local wallet store, standalone BIP39 passphrase and hardware signer secrets are not included.",
                                 "version": env!("CARGO_PKG_VERSION"),
                                 "network": format!("{:?}", ctx.network).to_lowercase(),
                                 "fingerprint": vault.master_fingerprint,
@@ -2737,6 +3235,9 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                 "200 OK",
                 &json!({
                     "app": "the-coin-studio",
+                    "format": "studio-partial-seed-export-v1",
+                    "encrypted": false,
+                    "scope": "Standalone master mnemonic and account descriptors only; imported keys, local wallet store, standalone BIP39 passphrase and hardware signer secrets are not included.",
                     "version": env!("CARGO_PKG_VERSION"),
                     "network": format!("{:?}", ctx.network).to_lowercase(),
                     "fingerprint": vault.master_fingerprint,
@@ -2747,8 +3248,12 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
         }
         // --- Existing Studio Wallet + Miner Endpoints ---
         ("POST", "/api/sync") => {
+            if !ctx.local_chain_enabled {
+                send_json(stream, "409 Conflict", &json!({ "error": "Local chain sync requires local-node mode. Use Sync Accounts for Explorer/RPC, or remain offline." }));
+                return;
+            }
             let Some(ref peer) = ctx.peer else {
-                send_json(stream, "200 OK", &json!({ "updated": false, "mempool_added": 0, "height": 0, "message": "Using remote backend (click Sync Accounts for Explorer/RPC balances)" }));
+                send_json(stream, "200 OK", &json!({ "updated": false, "mempool_added": 0, "message": "Local chain only; no peer configured" }));
                 return;
             };
             let _lock = ctx.chain_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2757,7 +3262,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                     Ok(updated) => {
                         let mp_added = sync_mempool_from_peer(peer, &mut chain).unwrap_or(0);
                         if updated || mp_added > 0 {
-                            let _ = ctx.storage.save_chain(&chain);
+                            if let Err(e) = ctx.storage.save_chain(&chain) {
+                                send_json(stream, "500 Internal Server Error", &json!({"error": format!("Synced state not persisted: {e}")}));
+                                return;
+                            }
                             ctx.invalidate_chain_cache();
                         }
                         let msg = if updated {
@@ -2806,6 +3314,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             }
             let _vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _wlock = ctx.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = ensure_no_interrupted_rotation(&ctx.wallet_dir, &ctx.storage) {
+                send_json(stream, "409 Conflict", &json!({ "error": e }));
+                return;
+            }
             let vault_res = StandaloneVault::load(&ctx.wallet_dir, Some(&req.passphrase));
             let legacy_res = ctx.storage.load_wallets(Some(&req.passphrase));
             match (vault_res, legacy_res) {
@@ -2874,6 +3386,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             }
             let _vlock = ctx.vault_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _wlock = ctx.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = ensure_no_interrupted_rotation(&ctx.wallet_dir, &ctx.storage) {
+                send_json(stream, "409 Conflict", &json!({ "error": e }));
+                return;
+            }
             let already_encrypted =
                 ctx.storage.is_wallet_encrypted() || StandaloneVault::is_encrypted(&ctx.wallet_dir);
             if already_encrypted {
@@ -2955,61 +3471,14 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             if let Some(ref mut cp) = cur_pass {
                 cp.zeroize();
             }
-            let vault_path = StandaloneVault::vault_path(&ctx.wallet_dir);
-            let prior_vault_bytes: Option<Vec<u8>> = if vault_path.exists() {
-                match fs::read(&vault_path) {
-                    Ok(b) => Some(b),
-                    Err(e) => {
-                        req.passphrase.zeroize();
-                        send_json(
-                            stream,
-                            "500 Internal Server Error",
-                            &json!({ "error": format!("failed to snapshot existing vault: {e}") }),
-                        );
-                        return;
-                    }
+            let cleanup_warning = match rotate_studio_stores(&ctx.wallet_dir, &ctx.storage, &vault, &store, &req.passphrase) {
+                Ok(warning) => warning,
+                Err(e) => {
+                    req.passphrase.zeroize();
+                    send_json(stream, "500 Internal Server Error", &json!({ "error": e }));
+                    return;
                 }
-            } else {
-                None
             };
-            if let Err(e) = vault.save(&ctx.wallet_dir, Some(&req.passphrase)) {
-                req.passphrase.zeroize();
-                send_json(
-                    stream,
-                    "500 Internal Server Error",
-                    &json!({ "error": format!("failed to save encrypted vault: {e}") }),
-                );
-                return;
-            }
-            if let Err(e) = ctx.storage.save_wallets(&store, Some(&req.passphrase)) {
-                // Roll back wallet_vault.json atomically so both files remain under the prior passphrase.
-                match prior_vault_bytes {
-                    Some(bytes) => {
-                        let tmp_path = vault_path.with_extension("json.rollback.tmp");
-                        let rollback_ok = fs::File::create(&tmp_path).and_then(|mut f| {
-                            use std::io::Write;
-                            f.write_all(&bytes)?;
-                            f.sync_all()?;
-                            drop(f);
-                            fs::rename(&tmp_path, &vault_path)
-                        });
-                        if let Err(re) = rollback_ok {
-                            let _ = fs::remove_file(&tmp_path);
-                            eprintln!("CRITICAL: failed to atomically roll back vault: {re}");
-                        }
-                    }
-                    None => {
-                        let _ = fs::remove_file(&vault_path);
-                    }
-                }
-                req.passphrase.zeroize();
-                send_json(
-                    stream,
-                    "500 Internal Server Error",
-                    &json!({ "error": format!("failed to save encrypted wallets (rolled back vault): {e}") }),
-                );
-                return;
-            }
             if let Some(mut old) = ctx
                 .passphrase
                 .lock()
@@ -3021,7 +3490,7 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             *ctx.cached_vault.lock().unwrap_or_else(|e| e.into_inner()) = Some(vault);
             *ctx.cached_wallets.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
             ctx.invalidate_wallets_cache();
-            send_json(stream, "200 OK", &json!({ "encrypted": true }));
+            send_json(stream, "200 OK", &json!({ "encrypted": true, "warning": cleanup_warning }));
         }
         ("POST", "/api/wallets/init-hd") => {
             let wlock = ctx.wallets_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3108,6 +3577,10 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
             }
         }
         ("POST", "/api/send") => {
+            if !ctx.local_chain_enabled {
+                send_json(stream, "409 Conflict", &json!({"error": "Local wallet send requires local-node mode; use the standalone PSBT flow for your chosen backend."}));
+                return;
+            }
             let Ok(req) = serde_json::from_str::<SendReq>(&body) else {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
@@ -3152,24 +3625,19 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                         let t = m.trim().to_string();
                         if t.is_empty() { None } else { Some(t.into_bytes()) }
                     });
-                    let prior_mempool = chain.mempool.clone();
-                    match chain.create_and_queue_tx(sender, &recipient, amount_units, fee_units, req.rbf, 0, memo) {
+                    match chain.create_and_queue_tx_persisted_with_id(sender, &recipient, amount_units, fee_units, req.rbf, 0, memo, |chain, id| ctx.storage.save_mempool_admission(chain, id)) {
                         Ok(tx) => {
-                            if let Err(e) = ctx.storage.save_chain(&chain) {
-                                chain.mempool = prior_mempool;
-                                send_json(
-                                    stream,
-                                    "500 Internal Server Error",
-                                    &json!({ "error": format!("Failed to persist transaction to disk: {e}") }),
-                                );
-                                return;
-                            }
                             ctx.invalidate_chain_cache();
-                            let peer_ack = ctx.peer.as_deref().map(|p| {
-                                broadcast_tx(p, &tx, ctx.network).unwrap_or_else(|e| format!("peer err: {e}"))
-                            });
+                            drop(_lock);
+                            let (peer_ack, peer_accepted) = match ctx.peer.as_deref() {
+                                Some(p) => match broadcast_tx(p, &tx, ctx.network) {
+                                    Ok(ack) => (Some(ack), true),
+                                    Err(e) => (Some(format!("peer err: {e}")), false),
+                                },
+                                None => (None, false),
+                            };
                             ctx.miner.log(format!(
-                                "Sent {} -> {} (txid {}..., peer={})",
+                                "Queued locally: {} -> {} (txid {}..., peer={})",
                                 format_coins(amount_units),
                                 &recipient[..14.min(recipient.len())],
                                 &tx.txid_hex()[..12],
@@ -3182,16 +3650,25 @@ fn handle_http(stream: &mut TcpStream, ctx: &Arc<AppContext>) {
                                     "txid": tx.txid_hex(),
                                     "vsize": tx.vsize(),
                                     "peer_ack": peer_ack,
+                                    "peer_accepted": peer_accepted,
+                                    "relay_status": if peer_accepted { "peer_acknowledged" } else if peer_ack.is_some() { "peer_unacknowledged" } else { "local_only" },
                                 }),
                             );
                         }
-                        Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                        Err(e) => {
+                            let status = if matches!(e, StorageError::Chain(_)) { "400 Bad Request" } else { "500 Internal Server Error" };
+                            send_json(stream, status, &json!({ "error": e.to_string() }));
+                        }
                     }
                 }
                 Err(e) => send_json(stream, "400 Bad Request", &json!({ "error": e.to_string() })),
             }
         }
         ("POST", "/api/miner/start") => {
+            if !ctx.local_chain_enabled {
+                send_json(stream, "409 Conflict", &json!({"error": "Local mining requires local-node mode; it is unavailable in remote or air-gapped Studio."}));
+                return;
+            }
             let Ok(req) = serde_json::from_str::<StartMinerReq>(&body) else {
                 send_json(stream, "400 Bad Request", &json!({ "error": "Invalid JSON" }));
                 return;
@@ -3268,23 +3745,38 @@ fn run_miner_loop(ctx: Arc<AppContext>, session_id: u64, stop_flag: Arc<AtomicBo
                 thread::sleep(Duration::from_secs(1));
                 continue;
             };
-            let mut chain_dirty = false;
             if let Some(ref peer) = ctx.peer {
-                if let Ok(true) = sync_from_peer(peer, &mut c) {
-                    let _ = ctx.storage.save_chain(&c);
-                    chain_dirty = true;
-                    ctx.miner.log(format!("Synced newer tip #{} from {peer}", c.height()));
+                match sync_from_peer(peer, &mut c) {
+                    Ok(true) => {
+                        if let Err(e) = ctx.storage.save_chain(&c) {
+                            ctx.miner.log(format!("Synced tip not persisted; mining paused: {e}"));
+                            drop(_lock);
+                            thread::sleep(Duration::from_secs(1));
+                            continue;
+                        }
+                        ctx.invalidate_chain_cache();
+                        ctx.miner.log(format!("Synced newer tip #{} from {peer}", c.height()));
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        ctx.miner.log(format!("Peer sync unavailable; mining paused: {e}"));
+                        drop(_lock);
+                        thread::sleep(Duration::from_secs(1));
+                        continue;
+                    }
                 }
                 if let Ok(n) = sync_mempool_from_peer(peer, &mut c) {
                     if n > 0 {
-                        let _ = ctx.storage.save_chain(&c);
-                        chain_dirty = true;
+                        if let Err(e) = ctx.storage.save_mempool(&c) {
+                            ctx.miner.log(format!("Pulled pending txs not persisted; mining paused: {e}"));
+                            drop(_lock);
+                            thread::sleep(Duration::from_secs(1));
+                            continue;
+                        }
+                        ctx.invalidate_chain_cache();
                         ctx.miner.log(format!("Pulled {n} pending tx(s) from {peer} mempool"));
                     }
                 }
-            }
-            if chain_dirty {
-                ctx.invalidate_chain_cache();
             }
             let rev = ctx.chain_revision.load(Ordering::Acquire);
             (c, rev)
@@ -3440,7 +3932,10 @@ fn run_miner_loop(ctx: Arc<AppContext>, session_id: u64, stop_flag: Arc<AtomicBo
         let _lock = ctx.chain_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(mut latest_chain) = ctx.storage.load_chain() {
             if latest_chain.append_block(template.clone()).is_ok() {
-                let _ = ctx.storage.save_chain(&latest_chain);
+                if let Err(e) = ctx.storage.save_chain(&latest_chain) {
+                    ctx.miner.log(format!("Mined block was not persisted: {e}"));
+                    continue;
+                }
                 ctx.invalidate_chain_cache();
                 ctx.miner.blocks_found.fetch_add(1, Ordering::Relaxed);
                 let peer_msg = match ctx.peer.as_deref() {
@@ -3451,7 +3946,7 @@ fn run_miner_loop(ctx: Arc<AppContext>, session_id: u64, stop_flag: Arc<AtomicBo
                     None => "saved locally".into(),
                 };
                 ctx.miner.log(format!(
-                    "MINED Block #{} ({}...) | {} hashes ({:.1} kH/s) | {} | {peer_msg}",
+                    "BLOCK SAVED LOCALLY #{} ({}...) | {} hashes ({:.1} kH/s) | Candidate subsidy {} | {peer_msg}",
                     template.height,
                     &template.hash_hex()[..14],
                     rh,
@@ -3468,8 +3963,9 @@ fn run_miner_loop(ctx: Arc<AppContext>, session_id: u64, stop_flag: Arc<AtomicBo
 }
 
 fn build_state(ctx: &AppContext) -> Value {
-    let encrypted =
-        ctx.storage.is_wallet_encrypted() || StandaloneVault::is_encrypted(&ctx.wallet_dir);
+    let local_wallet_encrypted = ctx.storage.is_wallet_encrypted();
+    let standalone_vault_encrypted = StandaloneVault::is_encrypted(&ctx.wallet_dir);
+    let encrypted = local_wallet_encrypted || standalone_vault_encrypted;
     let unlocked = !encrypted
         || ctx
             .passphrase
@@ -3511,10 +4007,10 @@ fn build_state(ctx: &AppContext) -> Value {
             } else {
                 None
             };
-            let chain = {
+            let chain = if ctx.local_chain_enabled {
                 let _clock = ctx.chain_lock.lock().unwrap_or_else(|e| e.into_inner());
                 ctx.storage.load_chain().ok()
-            };
+            } else { None };
             let (height, difficulty, best_hash, mempool_count) = match &chain {
                 Some(c) => {
                     let tip = c.tip().ok();
@@ -3658,10 +4154,16 @@ fn build_state(ctx: &AppContext) -> Value {
 
     json!({
         "network": format!("{:?}", ctx.network),
+        "version": env!("CARGO_PKG_VERSION"),
+        "hardware_hid": cfg!(feature = "hardware-hid"),
+        "full_backup_ready": local_wallet_encrypted && standalone_vault_encrypted,
+        "local_wallet_encrypted": local_wallet_encrypted,
+        "standalone_vault_encrypted": standalone_vault_encrypted,
         "peer": ctx.peer,
         "explorer_url": ctx.explorer_url,
         "rpc_url": ctx.rpc_url,
         "offline": ctx.offline,
+        "local_chain_enabled": ctx.local_chain_enabled,
         "height": height,
         "difficulty": difficulty,
         "best_hash": best_hash,
@@ -3712,4 +4214,138 @@ fn send_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &st
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    #[test]
+    fn dual_store_rotation_repairs_legacy_mixed_state_and_rolls_back_both_exact_originals() {
+        let root = std::env::temp_dir().join(format!("coin-studio-rotation-test-{}-{}", std::process::id(), now_ms()));
+        let wallet_dir = root.join("standalone");
+        let storage = Storage::new(root.join("local"));
+        let network = Network::Regtest;
+        let old_vault_pass = "fixture-vault-old";
+        let old_local_pass = "fixture-local-old";
+        let new_pass = "fixture-common-new";
+        let mut vault = StandaloneVault::default();
+        vault.init_mnemonic(None, 12, "fixture-bip39", network).unwrap();
+        vault.create_hd_account("hd", AccountScheme::NativeSegwitBip84, 0, "fixture-bip39", network).unwrap();
+        vault.import_wif_or_hex("independent", &format!("{:064x}", 4), AccountScheme::NativeSegwitBip84, network).unwrap();
+        let mut store = WalletStore::new();
+        store.import_private_key_hex(&format!("{:064x}", 5), Some("local independent".into()), AddressType::Segwit, network).unwrap();
+        store.init_hd_seed_with_passphrase(None, 12, "fixture-local-root").unwrap();
+        store.derive_next_hd_wallet(None, AddressType::Segwit, network).unwrap();
+        vault.save(&wallet_dir, Some(old_vault_pass)).unwrap();
+        storage.save_wallets(&store, Some(old_local_pass)).unwrap();
+        let vault_path = StandaloneVault::vault_path(&wallet_dir);
+        let wallets_path = storage.data_dir().join("wallets.json");
+        let before_vault = fs::read(&vault_path).unwrap();
+        let before_wallets = fs::read(&wallets_path).unwrap();
+        assert!(storage.load_wallets(Some(old_vault_pass)).is_err());
+
+        let staged_vault = EncryptedWalletFile {format:"encrypted".into(),
+            blob:encrypt_with_passphrase(&serde_json::to_vec(&vault).unwrap(), new_pass).unwrap()};
+        let staged_wallets = EncryptedWalletFile {format:"encrypted".into(),
+            blob:encrypt_with_passphrase(&serde_json::to_vec(&store).unwrap(), new_pass).unwrap()};
+        // Fail after first replacement AND after the second original has moved.
+        let result = install_key_rotation_pair(&vault_path, &wallets_path, &staged_vault, &staged_wallets, |second| {
+            second.move_original()?;
+            Err("fixture injected install failure".into())
+        });
+        assert!(result.unwrap_err().contains("original files restored unchanged"));
+        assert_eq!(fs::read(&vault_path).unwrap(), before_vault);
+        assert_eq!(fs::read(&wallets_path).unwrap(), before_wallets);
+        ensure_no_interrupted_rotation(&wallet_dir, &storage).unwrap();
+
+        // Separate current passphrases are verified independently and can be unified.
+        let verified_vault = StandaloneVault::load(&wallet_dir, Some(old_vault_pass)).unwrap();
+        let verified_store = storage.load_wallets(Some(old_local_pass)).unwrap();
+        assert!(rotate_studio_stores(&wallet_dir, &storage, &verified_vault, &verified_store, new_pass).unwrap().is_none());
+        assert!(StandaloneVault::load(&wallet_dir, Some(old_vault_pass)).is_err());
+        assert!(storage.load_wallets(Some(old_local_pass)).is_err());
+        assert_eq!(serde_json::to_value(StandaloneVault::load(&wallet_dir, Some(new_pass)).unwrap()).unwrap(), serde_json::to_value(&vault).unwrap());
+        assert_eq!(serde_json::to_value(storage.load_wallets(Some(new_pass)).unwrap()).unwrap(), serde_json::to_value(&store).unwrap());
+
+        // The older partially encrypted mode also upgrades both stores, preserving the local keys.
+        storage.save_wallets(&store, None).unwrap();
+        assert!(StandaloneVault::is_encrypted(&wallet_dir) && !storage.is_wallet_encrypted());
+        assert!(rotate_studio_stores(&wallet_dir, &storage, &vault, &store, new_pass).unwrap().is_none());
+        assert!(storage.is_wallet_encrypted());
+        assert_eq!(serde_json::to_value(storage.load_wallets(Some(new_pass)).unwrap()).unwrap(), serde_json::to_value(&store).unwrap());
+        ensure_no_interrupted_rotation(&wallet_dir, &storage).unwrap();
+
+        // Startup must not treat a missing key file as an empty wallet during an interrupted rotation.
+        let interrupted = StagedKeyRotation::prepare(&vault_path, &staged_vault).unwrap();
+        assert!(ensure_no_interrupted_rotation(&wallet_dir, &storage).is_err());
+        interrupted.cleanup().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn encrypted_studio_backup_round_trip_preserves_both_stores_and_refuses_overwrite() {
+        let root = std::env::temp_dir().join(format!("coin-studio-backup-test-{}-{}", std::process::id(), now_ms()));
+        let source = root.join("source");
+        let target = root.join("target");
+        let wrong = root.join("wrong");
+        let storage = Storage::new(&source);
+        let target_storage = Storage::new(&target);
+        let wrong_storage = Storage::new(&wrong);
+        let network = Network::Regtest;
+        let pass = "fixture-only-passphrase";
+        let fixture_seed = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let mut vault = StandaloneVault::default();
+        vault.init_mnemonic(Some(fixture_seed.into()), 12, "fixture-bip39", network).unwrap();
+        let hd = vault.create_hd_account("hd", AccountScheme::NativeSegwitBip84, 0, "fixture-bip39", network).unwrap();
+        vault.import_watch_only_xpub("watch", &hd.policy_keys[0], AccountScheme::NativeSegwitBip84, network).unwrap();
+        let mut hardware_fixture = vault.accounts["watch"].clone();
+        hardware_fixture.name = "hardware fixture".into();
+        hardware_fixture.keystore = KeystoreKind::LedgerHardware;
+        hardware_fixture.ledger_hmac_hex = Some("11".repeat(32));
+        vault.accounts.insert(hardware_fixture.name.clone(), hardware_fixture);
+        let independent = format!("{:064x}", 2);
+        vault.import_wif_or_hex("independent", &independent, AccountScheme::NativeSegwitBip84, network).unwrap();
+        vault.labels.insert("test:label".into(), "fixture label".into());
+        let mut store = WalletStore::new();
+        store.try_create_wallet(Some("loose".into()), AddressType::Segwit, network).unwrap();
+        store.init_hd_seed_with_passphrase(Some(fixture_seed.into()), 12, "separate-local-root").unwrap();
+        store.derive_next_hd_wallet(Some("local-hd".into()), AddressType::Segwit, network).unwrap();
+        store.import_private_key_hex(&format!("{:064x}", 3), Some("imported".into()), AddressType::Segwit, network).unwrap();
+
+        // Both stores must be encrypted, and either plaintext/missing file prevents export.
+        vault.save(&source, Some(pass)).unwrap();
+        assert!(export_studio_backup(&source, &storage, pass, network).is_err());
+        storage.save_wallets(&store, None).unwrap();
+        assert!(export_studio_backup(&source, &storage, pass, network).is_err());
+        storage.save_wallets(&store, Some(pass)).unwrap();
+
+        let bundle = export_studio_backup(&source, &storage, pass, network).unwrap();
+        let bytes = serde_json::to_string(&bundle).unwrap();
+        assert!(!bytes.contains(fixture_seed));
+        assert!(!bytes.contains("fixture-bip39"));
+        assert!(!bytes.contains("separate-local-root"));
+        assert!(!bytes.contains(&independent));
+        let parsed: StudioBackup = serde_json::from_str(&bytes).unwrap();
+        let other_store = Storage::new(root.join("other"));
+        other_store.save_wallets(&WalletStore::new(), Some(pass)).unwrap();
+        let mut mixed: StudioBackup = serde_json::from_str(&bytes).unwrap();
+        mixed.wallets = EncryptedWalletFile::read(&other_store.data_dir().join("wallets.json")).unwrap();
+        assert!(validate_studio_backup(&mixed, pass, network).is_err());
+        assert!(restore_studio_backup(&parsed, "wrong passphrase", network, &wrong, &wrong_storage).is_err());
+        assert!(restore_studio_backup(&parsed, pass, Network::Mainnet, &wrong, &wrong_storage).is_err());
+        assert!(!wrong.join("wallets.json").exists() && !wrong.join("wallet_vault.json").exists());
+
+        restore_studio_backup(&parsed, pass, network, &target, &target_storage).unwrap();
+        let restored_vault = StandaloneVault::load(&target, Some(pass)).unwrap();
+        let restored_store = target_storage.load_wallets(Some(pass)).unwrap();
+        assert!(serde_json::to_value(&restored_vault).unwrap() == serde_json::to_value(&vault).unwrap());
+        assert!(serde_json::to_value(&restored_store).unwrap() == serde_json::to_value(&store).unwrap());
+        let existing_vault_bytes = fs::read(target.join("wallet_vault.json")).unwrap();
+        let existing_wallet_bytes = fs::read(target.join("wallets.json")).unwrap();
+        assert!(restore_studio_backup(&parsed, pass, network, &target, &target_storage).is_err());
+        assert_eq!(fs::read(target.join("wallet_vault.json")).unwrap(), existing_vault_bytes);
+        assert_eq!(fs::read(target.join("wallets.json")).unwrap(), existing_wallet_bytes);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

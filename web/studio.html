@@ -461,10 +461,14 @@
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
                 <button class="btn" id="btn-studio-encrypt" onclick="encryptVault()">Encrypt Vault at Rest</button>
-                <button class="btn" id="btn-studio-backup" onclick="downloadStudioBackup()">Save Backup File (.json)</button>
+                <button class="btn" id="btn-studio-backup" onclick="downloadStudioBackup()">Save Encrypted Wallet Backup (.json)</button>
+                <button class="btn" id="btn-studio-seed" onclick="downloadStudioSeed()">Export Standalone Seed Only</button>
                 <button class="btn" id="btn-studio-lock" onclick="lockVault()" hidden>Lock Vault</button>
                 <button class="btn" onclick="loadNetworkSpec()">Export Ledger Live Spec</button>
               </div>
+              <p class="card-desc" id="vault-mixed-warning" hidden>Only one on-disk key store is encrypted. Unlock using its passphrase, then encrypt both stores with one passphrase before backing up. If the stores have different passphrases, do not overwrite or reset either; retain both original files and migrate with their respective passphrases.</p>
+              <p class="card-desc">The encrypted wallet backup includes both key stores (including imported keys and local addresses). Encrypt both stores first. Keep the vault passphrase, any separate BIP39 passphrase, and hardware signer recovery secrets separately. Seed-only export is plaintext and does not back up independent keys.</p>
+              <p class="card-desc">To restore the full bundle, close Studio and use <code>the-coin-wallet --network &lt;network&gt; --offline --data-dir &lt;fresh-dir&gt; restore-backup --file &lt;backup.json&gt;</code> with the vault passphrase provided locally via <code>THE_COIN_WALLET_PASSPHRASE</code>. If interrupted, restore again into another fresh directory; never overwrite existing wallet files. Reopen using the fresh directory and verify expected addresses before using the wallet.</p>
               <div class="code-out" id="spec-out" hidden></div>
             </div>
           </div>
@@ -637,7 +641,7 @@
               <div class="card-head">
                 <div>
                   <h2 class="card-title">Ledger Hardware Device Probe</h2>
-                  <p class="card-desc">Connect a physical Ledger Nano S / X / S Plus / Stax / Flex (USB HID) or Speculos emulator.</p>
+                  <p class="card-desc" id="hw-transport-support">Speculos emulator support; physical USB HID requires a build with hardware-hid enabled, a compatible Ledger app/device and independent device verification.</p>
                 </div>
                 <span class="pill pill-brand">APDU v2.2</span>
               </div>
@@ -723,7 +727,7 @@
                 <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
                   <input type="checkbox" id="send-rbf" checked style="width:auto;" /> Signal RBF
                 </label>
-                <button class="btn btn-primary" onclick="sendLocalTx()">Sign &amp; Broadcast</button>
+                <button class="btn btn-primary" id="btn-local-send" onclick="sendLocalTx()">Sign &amp; Broadcast</button>
               </div>
             </div>
 
@@ -896,7 +900,7 @@
       overview: ['Overview', 'LedgerHQ BIP-388 Wallet Policy, PSBT v0/v2 & Node Studio'],
       accounts: ['Ledger Accounts', 'BIP-44 / 49 / 84 / 86 HD accounts & watch-only xpubs'],
       psbt: ['PSBT v0/v2 Workbench', 'CoinSelect (BnB / DeepFirst / Merge), APDU signing & multi-party combine'],
-      hardware: ['Hardware Vault', 'Physical Ledger USB HID & Speculos emulator integration'],
+      hardware: ['Hardware Vault', 'Speculos emulator and optional USB HID integration'],
       wallets: ['Quick Send & Keys', 'Local key vault, instant send & address management'],
       miner: ['CPU Miner', 'Multi-threaded Proof-of-Work block mining & live telemetry']
     };
@@ -1008,24 +1012,33 @@
       if (actions) actions.hidden = true;
     }
 
+    let refreshInFlight = false;
     async function refresh() {
+      if (refreshInFlight) return;
+      refreshInFlight = true;
       try {
         state = await api('/api/state');
         render();
       } catch (e) {
         document.getElementById('sb-dot').className = 'dot err';
         document.getElementById('sb-mode').textContent = 'Disconnected';
+      } finally {
+        refreshInFlight = false;
       }
     }
 
     function render() {
       if (!state) return;
-      document.getElementById('sb-net-tag').textContent = 'LedgerHQ Studio v0.8.4 · ' + state.network;
+      document.getElementById('sb-net-tag').textContent = 'LedgerHQ Studio v' + (state.version || '—') + ' · ' + state.network;
+      document.getElementById('hw-transport-support').textContent = state.hardware_hid
+        ? 'USB HID enabled in this build; requires a compatible Ledger app/device and independent device verification. Speculos emulator also supported.'
+        : 'Speculos emulator supported. Physical USB HID is not enabled in this build; rebuild with --features hardware-hid.';
       document.getElementById('hdr-network').textContent = state.network;
-      document.getElementById('hdr-mempool').textContent = (state.mempool_count || 0) + ' mempool';
-      document.getElementById('sb-height').textContent = '#' + (state.height ?? 0);
-      document.getElementById('kpi-height').textContent = '#' + (state.height ?? 0);
-      document.getElementById('kpi-diff').textContent = 'Difficulty ' + Number(state.difficulty || 1).toFixed(2) + 'x';
+      const localEnabled = state.local_chain_enabled !== false;
+      document.getElementById('hdr-mempool').textContent = localEnabled ? (state.mempool_count || 0) + ' mempool' : 'No local chain';
+      document.getElementById('sb-height').textContent = localEnabled ? '#' + (state.height ?? 0) : '—';
+      document.getElementById('kpi-height').textContent = localEnabled ? '#' + (state.height ?? 0) : '—';
+      document.getElementById('kpi-diff').textContent = localEnabled ? 'Difficulty ' + Number(state.difficulty || 1).toFixed(2) + 'x' : 'Local chain unavailable';
       document.getElementById('sb-mode').textContent = state.offline ? 'Air-Gapped' : (state.rpc_url ? 'JSON-RPC' : (state.explorer_url ? 'Explorer API' : 'P2P / Local'));
       document.getElementById('sb-dot').className = 'dot ' + (state.offline ? 'warn' : 'ok');
 
@@ -1035,16 +1048,22 @@
       if (lockBtn) lockBtn.hidden = !(state.wallet_encrypted && state.wallet_unlocked);
       const encBtn = document.getElementById('btn-studio-encrypt');
       if (encBtn) {
-        encBtn.textContent = state.wallet_encrypted ? 'Change Passphrase' : 'Encrypt Vault at Rest';
+        encBtn.textContent = state.full_backup_ready ? 'Change Passphrase' :
+          state.wallet_encrypted ? 'Encrypt Both Stores' : 'Encrypt Vault at Rest';
         encBtn.disabled = locked;
       }
       const curWrap = document.getElementById('enc-current-wrap');
       if (curWrap) curWrap.hidden = !state.wallet_encrypted;
       const bakBtn = document.getElementById('btn-studio-backup');
-      if (bakBtn) bakBtn.disabled = locked;
-      document.getElementById('sb-vault-state').textContent = state.wallet_encrypted ? (state.wallet_unlocked ? 'Unlocked' : 'Locked') : 'Plaintext';
-      document.getElementById('ov-enc-pill').textContent = state.wallet_encrypted ? 'Encrypted' : 'Unencrypted';
-      document.getElementById('ov-enc-pill').className = 'pill ' + (state.wallet_encrypted ? 'pill-ok' : 'pill-warn');
+      if (bakBtn) bakBtn.disabled = locked || !state.full_backup_ready;
+      const seedBtn = document.getElementById('btn-studio-seed');
+      if (seedBtn) seedBtn.disabled = locked || !state.standalone?.hd_initialized;
+      const encryptionState = state.full_backup_ready ? 'Encrypted' : state.wallet_encrypted ? 'Partially encrypted' : 'Unencrypted';
+      document.getElementById('sb-vault-state').textContent = encryptionState + (state.wallet_encrypted ? (state.wallet_unlocked ? ' · Unlocked' : ' · Locked') : '');
+      document.getElementById('ov-enc-pill').textContent = encryptionState;
+      document.getElementById('ov-enc-pill').className = 'pill ' + (state.full_backup_ready ? 'pill-ok' : 'pill-warn');
+      const mixed = document.getElementById('vault-mixed-warning');
+      mixed.hidden = !state.wallet_encrypted || state.full_backup_ready;
 
       const st = state.standalone || { hd_initialized: false, accounts: [] };
       document.getElementById('sb-fpr').textContent = st.master_fingerprint || '—';
@@ -1060,19 +1079,24 @@
       const lwAvail = Number(pf.available_units ?? lw.reduce((acc, w) => acc + Number(w.available_units ?? w.total_units ?? 0), 0)) / 1e8;
       const lwImm = Number(pf.immature_units ?? 0) / 1e8;
       const lwPendIn = Number(pf.pending_in_units ?? 0) / 1e8;
-      document.getElementById('kpi-local-bal').textContent = lwAvail.toFixed(8);
+      document.getElementById('kpi-local-bal').textContent = localEnabled ? lwAvail.toFixed(8) : '—';
       const balParts = [lw.length + ' local address' + (lw.length === 1 ? '' : 'es')];
-      if (lwImm > 0) balParts.push('Maturing: ' + lwImm.toFixed(4));
-      if (lwPendIn > 0) balParts.push('Pending: +' + lwPendIn.toFixed(4));
+      if (!localEnabled) balParts.push('Local balance unavailable');
+      if (localEnabled && lwImm > 0) balParts.push('Maturing: ' + lwImm.toFixed(4));
+      if (localEnabled && lwPendIn > 0) balParts.push('Pending: +' + lwPendIn.toFixed(4));
       document.getElementById('kpi-local-cnt').textContent = balParts.join(' · ');
 
       // Miner
       const m = state.miner || {};
       document.getElementById('kpi-hashrate').textContent = m.running ? fmtHashrate(m.hashrate_hps) : 'Idle';
-      document.getElementById('kpi-blocks').textContent = (m.blocks_found || 0) + ' blocks mined';
-      document.getElementById('miner-status-pill').textContent = m.running ? ('Mining · ' + fmtHashrate(m.hashrate_hps)) : 'Idle';
+      document.getElementById('kpi-blocks').textContent = (m.blocks_found || 0) + ' blocks saved locally';
+      document.getElementById('miner-status-pill').textContent = !localEnabled ? 'Local mode required' : m.running ? ('Mining · ' + fmtHashrate(m.hashrate_hps)) : 'Idle';
       document.getElementById('miner-status-pill').className = 'pill ' + (m.running ? 'pill-ok' : '');
-      document.getElementById('btn-miner-start').disabled = !!m.running;
+      document.getElementById('btn-miner-start').disabled = !localEnabled || !!m.running;
+      document.getElementById('btn-miner-start').title = localEnabled ? '' : 'Available only in local-node Studio mode';
+      const localSend = document.getElementById('btn-local-send');
+      localSend.disabled = !localEnabled || locked;
+      localSend.title = localEnabled ? '' : 'Use the standalone PSBT flow for your chosen backend';
       document.getElementById('btn-miner-stop').disabled = !m.running;
       const logBox = document.getElementById('miner-logs');
       logBox.innerHTML = (m.logs || []).map(l => '<div>' + esc(l) + '</div>').join('') || '<div style="color:var(--text-tertiary)">No miner activity yet.</div>';
@@ -1088,7 +1112,7 @@
 
       const lwSel = document.getElementById('send-from');
       const prevFrom = lwSel.value;
-      lwSel.innerHTML = lw.map(w => `<option value="${esc(w.address)}">${esc(w.label || 'Wallet')} — ${esc(w.address.slice(0, 18))}… (${esc(w.spendable_formatted || w.total_formatted || '0')})</option>`).join('') || '<option value="">No local wallets</option>';
+      lwSel.innerHTML = lw.map(w => `<option value="${esc(w.address)}">${esc(w.label || 'Wallet')} — ${esc(w.address.slice(0, 18))}… (${esc(localEnabled ? w.spendable_formatted || w.total_formatted || '0' : 'Local balance unavailable')})</option>`).join('') || '<option value="">No local wallets</option>';
       if (prevFrom) lwSel.value = prevFrom;
 
       const minerTo = document.getElementById('miner-to');
@@ -1113,7 +1137,9 @@
               </div>
               <div style="text-align:right;">
                 <div class="mono" style="font-weight:700;">${esc(a.balance?.confirmed_formatted || '0.00000000 COIN')}</div>
-                <div style="font-size:11px;color:var(--text-tertiary);">Spendable: ${esc(a.balance?.spendable_formatted || '0.00000000 COIN')}</div>
+                <div style="font-size:11px;color:var(--text-tertiary);">Verified spendable: ${esc(a.balance?.spendable_formatted || '0.00000000 COIN')}</div>
+                <div style="font-size:11px;color:var(--text-tertiary);">Cached at height #${esc(String(a.balance?.synced_height ?? '—'))}</div>
+                ${a.balance?.availability_complete === false ? `<span class="pill pill-warn">Some outputs unverified; excluded until sync</span>` : ''}
               </div>
             </div>
             ${a.receive_address ? `<div class="addr-box"><span>${esc(a.receive_address)}</span><button class="btn btn-sm" data-copy="${esc(a.receive_address)}">Copy</button></div>` : ''}
@@ -1135,8 +1161,8 @@
                 <span class="pill">${esc(w.address_type || 'SegWit')}</span>
               </div>
               <div style="text-align:right;">
-                <div class="mono" style="font-weight:700;">${esc(w.total_formatted || '0.00000000 COIN')}</div>
-                <div style="font-size:11px;color:var(--text-tertiary);">Spendable: ${esc(w.spendable_formatted || '0.00000000 COIN')}</div>
+                <div class="mono" style="font-weight:700;">${esc(localEnabled ? w.total_formatted || '0.00000000 COIN' : 'Unavailable')}</div>
+                <div style="font-size:11px;color:var(--text-tertiary);">Spendable: ${esc(localEnabled ? w.spendable_formatted || '0.00000000 COIN' : 'Unavailable')}</div>
               </div>
             </div>
             <div class="addr-box"><span>${esc(w.address)}</span><button class="btn btn-sm" data-copy="${esc(w.address)}">Copy</button></div>
@@ -1147,17 +1173,21 @@
 
     async function syncAll() {
       try {
-        await api('/api/sync', 'POST', {});
-        toast('Network synced', 'ok');
+        const res = await api('/api/sync', 'POST', {});
+        toast(res.message || 'Network synced', 'ok');
         refresh();
       } catch (e) { toast(e.message, 'err'); }
     }
     async function syncStandalone() {
       try {
         const res = await api('/api/standalone/sync', 'POST', { gap: 20 });
-        toast('Synced LedgerHQ accounts (' + (res.synced?.length || 0) + ')', 'ok');
+        const restricted = res.synced?.some(a => a.availability_complete === false);
+        const rpcLimited = Boolean(state?.rpc_url);
+        toast((restricted ? 'Synced confirmed balances; some output availability is unverified and excluded.' :
+          'Synced LedgerHQ accounts (' + (res.synced?.length || 0) + ')') +
+          (rpcLimited ? ' RPC scans unspent outputs only; spent-only historical addresses beyond the scan may remain undiscovered.' : ''), restricted || rpcLimited ? 'warn' : 'ok');
         refresh();
-      } catch (e) { toast(e.message, 'err'); }
+      } catch (e) { toast('Sync failed; cached balances not refreshed: ' + e.message, 'err'); }
     }
     async function initStandaloneVault() {
       try {
@@ -1170,12 +1200,13 @@
         const actions = document.getElementById('ov-mnemonic-actions');
         lastDisplayedMnemonic = res.mnemonic || '';
         out.hidden = false;
-        const existingWarn = (res.existing && m) ? 'NOTE: A vault already existed, so your pasted phrase did not overwrite it. Showing your existing seed:\n' : '';
-        out.textContent = existingWarn + 'Master Fingerprint: ' + (res.fingerprint || '-') + '\nBIP-39 Mnemonic (BACK UP OFFLINE):\n' + lastDisplayedMnemonic;
+        out.textContent = res.existing
+          ? 'An existing vault was kept unchanged. Export the standalone seed or restore to a fresh directory.'
+          : 'Master Fingerprint: ' + (res.fingerprint || '-') + '\nBIP-39 Mnemonic (BACK UP OFFLINE):\n' + lastDisplayedMnemonic;
         if (actions) actions.hidden = !lastDisplayedMnemonic;
         if (mnemonicHideTimer) clearTimeout(mnemonicHideTimer);
         mnemonicHideTimer = setTimeout(clearMnemonicDisplay, 60000);
-        toast(res.existing && m ? 'Existing vault kept (not overwritten)' : 'Standalone BIP-39 vault ready', res.existing && m ? 'warn' : 'ok');
+        toast(res.existing ? 'Existing vault kept (not overwritten)' : 'Standalone BIP-39 vault ready', res.existing ? 'warn' : 'ok');
         refresh();
       } catch (e) { toast(e.message, 'err'); }
     }
@@ -1233,7 +1264,7 @@
         const out = document.getElementById('psbt-result');
         out.hidden = false;
         out.textContent = JSON.stringify(res, null, 2);
-        toast('PSBT signed via LedgerHQ APDU engine', 'ok');
+        toast('PSBT signatures added: ' + (res.signatures_added ?? 0), (res.signatures_added ?? 0) > 0 ? 'ok' : 'warn');
       } catch (e) { toast(e.message, 'err'); }
     }
     async function combinePsbts() {
@@ -1254,7 +1285,9 @@
         const out = document.getElementById('psbt-result');
         out.hidden = false;
         out.textContent = JSON.stringify(res, null, 2);
-        toast(broadcast ? ('Broadcast TX: ' + (res.txid || 'ok')) : 'PSBT finalized', 'ok');
+        const result = res.relay_status === 'local_only' ? 'Queued locally' :
+          res.relay_status === 'peer_acknowledged' ? 'Peer acknowledged' : 'Backend acknowledged submission';
+        toast(broadcast ? (result + ' (not confirmed): ' + (res.txid || '')) : 'PSBT finalized', broadcast && res.relay_status === 'local_only' ? 'warn' : 'ok');
         refresh();
       } catch (e) { toast(e.message, 'err'); }
     }
@@ -1317,33 +1350,52 @@
         if (passphrase !== confirmPass) return toast('Passphrases do not match', 'err');
         const body = { passphrase };
         if (alreadyEncrypted) body.current_passphrase = currentPass;
-        await api('/api/wallets/encrypt', 'POST', body);
+        const result = await api('/api/wallets/encrypt', 'POST', body);
         if (curEl) curEl.value = '';
         document.getElementById('enc-pass').value = '';
         document.getElementById('enc-pass-confirm').value = '';
-        toast(alreadyEncrypted ? 'Vault passphrase updated' : 'Vault encrypted with ChaCha20-Poly1305', 'ok');
+        toast(result.warning || (alreadyEncrypted ? 'Both wallet stores encrypted with the new passphrase' : 'Both wallet stores encrypted with ChaCha20-Poly1305'), result.warning ? 'warn' : 'ok');
         refresh();
       } catch (e) { toast(e.message, 'err'); }
     }
+    function saveBackupJson(res, prefix) {
+      const blob = new Blob([JSON.stringify(res, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = prefix + new Date().toISOString().slice(0, 10) + '.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
     async function downloadStudioBackup() {
       try {
+        if (!state?.full_backup_ready) return toast('Encrypt both key stores first', 'err');
+        const passphrase = await promptStudioPassphrase('Enter your vault passphrase to verify both encrypted wallet files.');
+        if (!passphrase) return;
+        const res = await api('/api/standalone/export-backup', 'POST', { passphrase });
+        if (res.format !== 'the-coin-studio-encrypted-backup-v1' ||
+            res.wallet_vault?.format !== 'encrypted' || res.wallets?.format !== 'encrypted' || !res.pair_manifest) {
+          throw new Error('Backend did not return a full encrypted backup');
+        }
+        saveBackupJson(res, 'the-coin-studio-encrypted-backup-');
+        toast('Encrypted backup of both wallet files saved', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function downloadStudioSeed() {
+      try {
+        if (!confirm('Export plaintext standalone seed and public descriptors only? Independent imported keys, the local wallet store, BIP39 passphrase and hardware recovery secrets are not included. Anyone with an unprotected seed can use its keys.')) return;
         const body = {};
-        if (state && state.wallet_encrypted) {
-          const passphrase = await promptStudioPassphrase('Enter your vault passphrase to export the Studio backup JSON.');
+        if (state?.wallet_encrypted) {
+          const passphrase = await promptStudioPassphrase('Enter your vault passphrase to export the standalone seed.');
           if (!passphrase) return;
           body.passphrase = passphrase;
         }
-        const res = await api('/api/standalone/export-backup', 'POST', body);
-        const blob = new Blob([JSON.stringify(res, null, 2)], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'the-coin-studio-backup-' + new Date().toISOString().slice(0, 10) + '.json';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        toast('Saved Studio wallet backup JSON', 'ok');
+        const res = await api('/api/standalone/export-seed', 'POST', body);
+        if (!res.mnemonic || res.format !== 'studio-partial-seed-export-v1') throw new Error('Standalone seed not available');
+        saveBackupJson(res, 'the-coin-studio-seed-only-');
+        toast('Plaintext standalone seed export saved; not a full wallet backup', 'warn');
       } catch (e) { toast(e.message, 'err'); }
     }
     async function loadNetworkSpec() {
@@ -1404,7 +1456,10 @@
           return;
         }
         const res = await api('/api/send', 'POST', { from, to, amount, fee, rbf, memo });
-        toast('Sent! TXID: ' + (res.txid || '').slice(0, 14) + '…', 'ok');
+        const txid = (res.txid || '').slice(0, 14) + '…';
+        if (res.relay_status === 'peer_acknowledged') toast('Peer acknowledged (not confirmed): ' + txid, 'ok');
+        else if (res.relay_status === 'local_only') toast('Queued in local mempool only: ' + txid, 'warn');
+        else toast('Queued locally; no peer acknowledgment: ' + (res.peer_ack || 'unknown'), 'warn');
         refresh();
       } catch (e) { toast(e.message, 'err'); }
     }
@@ -1445,6 +1500,8 @@
     bootstrapAuth().then(() => {
       refresh();
       setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+      setInterval(() => { if (document.hidden && TOKEN) api('/api/heartbeat').catch(() => {}); }, 10000);
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
     });
   </script>
 </body>

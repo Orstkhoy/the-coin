@@ -10,3 +10,6 @@
 *.redb
 wallets.json
 *.json.tmp
+
+# Stable local wallet-directory advisory lock, not source.
+.the-coin-wallet.lock

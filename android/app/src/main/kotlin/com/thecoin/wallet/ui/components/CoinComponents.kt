@@ -3,6 +3,8 @@ package com.thecoin.wallet.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -48,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import com.thecoin.wallet.data.RecoveryScan
 import com.thecoin.wallet.ui.SecretModalState
 import com.thecoin.wallet.ui.theme.LocalCoinPalette
 import com.thecoin.wallet.ui.theme.MonoFont
@@ -243,7 +246,7 @@ fun SecretDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "Keep this completely private and write it down offline. Anyone with it controls your COIN.",
+                    "Keep this completely private and back it up offline. Anyone with the necessary recovery credentials controls your COIN. Clipboard clearing is best effort; copying may leave a secret accessible to other apps.",
                     style = MaterialTheme.typography.bodySmall,
                     color = p.soft,
                 )
@@ -420,7 +423,8 @@ fun VaultPassphraseDialog(
 
 @Composable
 fun ImportRestoreDialog(
-    onRestoreSeed: (mnemonic: String, bip39Passphrase: String, replaceExisting: Boolean, onError: (String) -> Unit) -> Unit,
+    explorerUrl: String,
+    onRestoreSeed: (mnemonic: String, bip39Passphrase: String, replaceExisting: Boolean, minScanIndices: Int, onError: (String) -> Unit) -> Unit,
     onImportKey: (hexKey: String, label: String, typePref: String, onError: (String) -> Unit) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -434,32 +438,39 @@ fun ImportRestoreDialog(
     var typePref by remember { mutableStateOf("AUTO") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var confirmReplace by remember { mutableStateOf(false) }
+    var scanIndices by remember { mutableStateOf(RecoveryScan.DEFAULT_MIN_INDICES.toString()) }
+    var isBusy by remember { mutableStateOf(false) }
+    val minScanIndices = scanIndices.toIntOrNull()?.takeIf { it in 1..RecoveryScan.MAX_INDICES }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isBusy) onDismiss() },
         containerColor = p.card,
         title = { Text("Log In / Restore Wallet", color = p.text, fontWeight = FontWeight.ExtraBold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (modeSeed) {
                         Button(
                             onClick = { modeSeed = true; errorMsg = null; confirmReplace = false },
                             modifier = Modifier.weight(1f),
+                            enabled = !isBusy,
                             colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
                         ) { Text("12/24-Word Seed", fontSize = 12.sp) }
                         OutlinedButton(
                             onClick = { modeSeed = false; errorMsg = null; confirmReplace = false },
                             modifier = Modifier.weight(1f),
+                            enabled = !isBusy,
                         ) { Text("Private Key", fontSize = 12.sp) }
                     } else {
                         OutlinedButton(
                             onClick = { modeSeed = true; errorMsg = null; confirmReplace = false },
                             modifier = Modifier.weight(1f),
+                            enabled = !isBusy,
                         ) { Text("12/24-Word Seed", fontSize = 12.sp) }
                         Button(
                             onClick = { modeSeed = false; errorMsg = null; confirmReplace = false },
                             modifier = Modifier.weight(1f),
+                            enabled = !isBusy,
                             colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentInk),
                         ) { Text("Private Key", fontSize = 12.sp) }
                     }
@@ -478,6 +489,7 @@ fun ImportRestoreDialog(
                 if (modeSeed) {
                     OutlinedTextField(
                         value = mnemonic,
+                        enabled = !isBusy,
                         onValueChange = { mnemonic = it; errorMsg = null; confirmReplace = false },
                         label = { Text("BIP39 Recovery Phrase") },
                         placeholder = { Text("word1 word2 word3 ...") },
@@ -486,6 +498,7 @@ fun ImportRestoreDialog(
                     )
                     OutlinedTextField(
                         value = bip39Passphrase,
+                        enabled = !isBusy,
                         onValueChange = { bip39Passphrase = it; errorMsg = null; confirmReplace = false },
                         label = { Text("BIP-39 Passphrase (optional)") },
                         placeholder = { Text("Leave blank if none was used") },
@@ -496,14 +509,24 @@ fun ImportRestoreDialog(
                     TextButton(onClick = { showPass = !showPass }) {
                         Text(if (showPass) "Hide Passphrase" else "Show Passphrase", color = p.sky, fontSize = 12.sp)
                     }
+                    OutlinedTextField(
+                        value = scanIndices,
+                        enabled = !isBusy,
+                        onValueChange = { scanIndices = it; errorMsg = null; confirmReplace = false },
+                        label = { Text("Minimum indices to scan per type") },
+                        isError = minScanIndices == null,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     Text(
-                        "Automatically scans BIP84 SegWit & BIP44 Legacy addresses on Mainnet (gap limit 20).",
+                        "Scans both external address types via $explorerUrl, sharing addresses only. Increase the scan range (1–${RecoveryScan.MAX_INDICES}) for widely spaced addresses. Funds beyond the scan may remain undiscovered.",
                         style = MaterialTheme.typography.bodySmall,
                         color = p.muted,
                     )
                 } else {
                     OutlinedTextField(
                         value = privHex,
+                        enabled = !isBusy,
                         onValueChange = { privHex = it; errorMsg = null },
                         label = { Text("64-char Hex Private Key") },
                         singleLine = true,
@@ -511,6 +534,7 @@ fun ImportRestoreDialog(
                     )
                     OutlinedTextField(
                         value = label,
+                        enabled = !isBusy,
                         onValueChange = { label = it },
                         label = { Text("Label (optional)") },
                         singleLine = true,
@@ -521,6 +545,7 @@ fun ImportRestoreDialog(
                             val active = typePref == k
                             OutlinedButton(
                                 onClick = { typePref = k },
+                                enabled = !isBusy,
                                 border = BorderStroke(1.dp, if (active) p.accent else p.borderStrong),
                             ) {
                                 Text(lbl, color = if (active) p.accent else p.soft, fontSize = 12.sp)
@@ -533,16 +558,20 @@ fun ImportRestoreDialog(
         confirmButton = {
             Button(
                 onClick = {
+                    isBusy = true
                     if (modeSeed) {
                         val shouldReplace = confirmReplace
-                        onRestoreSeed(mnemonic, bip39Passphrase, shouldReplace) { err ->
+                        val scanCount = minScanIndices ?: run { isBusy = false; return@Button }
+                        onRestoreSeed(mnemonic, bip39Passphrase, shouldReplace, scanCount) { err ->
+                            isBusy = false
                             errorMsg = err
                             confirmReplace = err.contains("Confirm replace", ignoreCase = true)
                         }
                     } else {
-                        onImportKey(privHex, label, typePref) { errorMsg = it }
+                        onImportKey(privHex, label, typePref) { isBusy = false; errorMsg = it }
                     }
                 },
+                enabled = !isBusy && (if (modeSeed) minScanIndices != null && mnemonic.isNotBlank() else privHex.isNotBlank()),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (modeSeed && confirmReplace) p.red else p.accent,
                     contentColor = if (modeSeed && confirmReplace) Color.White else p.accentInk,
@@ -550,6 +579,7 @@ fun ImportRestoreDialog(
             ) {
                 Text(
                     when {
+                        isBusy -> if (modeSeed) "Scanning…" else "Importing…"
                         modeSeed && confirmReplace -> "Replace Existing Seed"
                         modeSeed -> "Log In & Recover"
                         else -> "Import Key"
@@ -559,7 +589,7 @@ fun ImportRestoreDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = p.soft) }
+            TextButton(onClick = onDismiss, enabled = !isBusy) { Text("Cancel", color = p.soft) }
         },
     )
 }

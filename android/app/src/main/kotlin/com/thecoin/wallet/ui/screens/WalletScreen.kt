@@ -2,6 +2,8 @@ package com.thecoin.wallet.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,6 +39,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,6 +60,7 @@ import com.thecoin.wallet.crypto.CoinAddress
 import com.thecoin.wallet.crypto.CoinParams
 import com.thecoin.wallet.crypto.formatCoins
 import com.thecoin.wallet.data.LocalWallet
+import com.thecoin.wallet.data.RecoveryScan
 import com.thecoin.wallet.network.ExplorerClient
 import com.thecoin.wallet.ui.AppUiState
 import com.thecoin.wallet.ui.AppViewModel
@@ -88,7 +92,8 @@ fun WalletScreen(
     onUpdateEndpoints: ((explorerUrl: String, p2pHost: String, p2pPort: Int) -> Unit)? = null,
     onResetEndpoints: (() -> Unit)? = null,
     onQuickCreateWithPassphrase: ((bip39Passphrase: String) -> Unit)? = null,
-    onRestoreSeedWithPassphrase: ((mnemonic: String, bip39Passphrase: String, replaceExisting: Boolean, onError: (String) -> Unit, onSuccess: () -> Unit) -> Unit)? = null,
+    onBackupBip39Passphrase: (() -> Unit)? = null,
+    onRestoreSeedWithPassphrase: ((mnemonic: String, bip39Passphrase: String, replaceExisting: Boolean, minScanIndices: Int, onError: (String) -> Unit, onSuccess: () -> Unit) -> Unit)? = null,
 ) {
     val p = LocalCoinPalette.current
     val port = state.portfolio
@@ -109,14 +114,15 @@ fun WalletScreen(
     val quickCreateWithPassphraseAction: (String) -> Unit = onQuickCreateWithPassphrase ?: { pass ->
         if (pass.isEmpty()) onQuickCreate() else fallbackVm?.quickCreateWallet(bip39Passphrase = pass)
     }
-    val restoreWithPassphraseAction: (String, String, Boolean, (String) -> Unit, () -> Unit) -> Unit =
-        onRestoreSeedWithPassphrase ?: { mnemonic, pass, replaceExisting, onErr, onOk ->
+    val restoreWithPassphraseAction: (String, String, Boolean, Int, (String) -> Unit, () -> Unit) -> Unit =
+        onRestoreSeedWithPassphrase ?: { mnemonic, pass, replaceExisting, minScanIndices, onErr, onOk ->
             fallbackVm?.restoreFromSeed(
                 mnemonic = mnemonic,
                 onError = onErr,
                 onSuccess = onOk,
                 bip39Passphrase = pass,
                 replaceExisting = replaceExisting,
+                minScanIndices = minScanIndices,
             )
         }
 
@@ -143,7 +149,28 @@ fun WalletScreen(
     var showRestorePass by remember { mutableStateOf(false) }
     var restoreError by remember { mutableStateOf<String?>(null) }
     var confirmReplaceSeed by remember { mutableStateOf(false) }
+    var scanIndices by remember { mutableStateOf(RecoveryScan.DEFAULT_MIN_INDICES.toString()) }
+    val minScanIndices = scanIndices.toIntOrNull()?.takeIf { it in 1..RecoveryScan.MAX_INDICES }
+    fun portfolioAmount(units: Long): String = if (state.portfolioVerified) formatCoins(units) else "—"
     var isRestoring by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.isForeground, state.vaultUnlocked) {
+        if (!state.isForeground || !state.vaultUnlocked) {
+            qrWallet = null
+            renameTarget = null
+            deleteTarget = null
+            renameInput = ""
+            showCreateHdDialog = false
+            createBip39Passphrase = ""
+            showCreatePass = false
+            showRestoreHdDialog = false
+            restoreMnemonic = ""
+            restoreBip39Passphrase = ""
+            showRestorePass = false
+            restoreError = null
+            confirmReplaceSeed = false
+        }
+    }
 
     qrWallet?.let { w ->
         AlertDialog(
@@ -234,7 +261,11 @@ fun WalletScreen(
                         color = p.soft,
                     )
                     Text(
-                        "Make sure you have backed up your BIP39 recovery phrase or private key first. This cannot be undone.",
+                        if (w.hdIndex == null) {
+                            "This is an independent private key. The vault's BIP39 phrase does NOT recover it. Export and securely back up this exact private key before deleting. This cannot be undone."
+                        } else {
+                            "Back up this private key, or the matching BIP39 phrase, its optional passphrase and derivation path before deleting. This cannot be undone."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = p.muted,
                     )
@@ -263,7 +294,7 @@ fun WalletScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "Configure custom Explorer HTTPS API and TCP P2P seed endpoints. Defaults to Mainnet v2.",
+                        "Configure the Explorer HTTPS API and TCP P2P seed. Wallet addresses are shared with the selected explorer during balance/history queries; recovery phrases and private keys are never sent. Defaults to Mainnet v2.",
                         style = MaterialTheme.typography.bodySmall,
                         color = p.soft,
                     )
@@ -347,7 +378,7 @@ fun WalletScreen(
         )
     }
 
-    if (showCreateHdDialog) {
+    if (showCreateHdDialog && state.isForeground && state.vaultUnlocked) {
         AlertDialog(
             onDismissRequest = { showCreateHdDialog = false },
             containerColor = p.card,
@@ -396,13 +427,13 @@ fun WalletScreen(
         )
     }
 
-    if (showRestoreHdDialog) {
+    if (showRestoreHdDialog && state.isForeground && state.vaultUnlocked) {
         AlertDialog(
             onDismissRequest = { if (!isRestoring) showRestoreHdDialog = false },
             containerColor = p.card,
             title = { Text("Restore HD Seed", color = p.text, fontWeight = FontWeight.ExtraBold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (restoreError != null) {
                         Box(
                             modifier = Modifier
@@ -416,6 +447,7 @@ fun WalletScreen(
                     }
                     OutlinedTextField(
                         value = restoreMnemonic,
+                        enabled = !isRestoring,
                         onValueChange = { restoreMnemonic = it; restoreError = null; confirmReplaceSeed = false },
                         label = { Text("BIP39 Recovery Phrase") },
                         placeholder = { Text("word1 word2 word3 ...") },
@@ -424,12 +456,27 @@ fun WalletScreen(
                     )
                     OutlinedTextField(
                         value = restoreBip39Passphrase,
+                        enabled = !isRestoring,
                         onValueChange = { restoreBip39Passphrase = it; restoreError = null; confirmReplaceSeed = false },
                         label = { Text("BIP-39 Passphrase (optional)") },
                         placeholder = { Text("Leave blank if none was used") },
                         singleLine = true,
                         visualTransformation = if (showRestorePass) VisualTransformation.None else PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = scanIndices,
+                        enabled = !isRestoring,
+                        onValueChange = { scanIndices = it; restoreError = null; confirmReplaceSeed = false },
+                        label = { Text("Minimum indices to scan per type") },
+                        supportingText = { Text("1–${RecoveryScan.MAX_INDICES}. Increase for older or widely spaced addresses.") },
+                        isError = minScanIndices == null,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        "Scans both SegWit and Legacy indices via ${state.explorerUrl}. Only addresses are shared. Recovery cannot discover unused addresses or funds beyond the scan range; retain your derivation paths.",
+                        style = MaterialTheme.typography.bodySmall, color = p.soft,
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -460,6 +507,7 @@ fun WalletScreen(
                             restoreMnemonic,
                             restoreBip39Passphrase,
                             shouldReplace,
+                            minScanIndices ?: return@Button,
                             { err ->
                                 isRestoring = false
                                 restoreError = err
@@ -475,7 +523,7 @@ fun WalletScreen(
                             },
                         )
                     },
-                    enabled = !isRestoring && restoreMnemonic.trim().isNotEmpty(),
+                    enabled = !isRestoring && minScanIndices != null && restoreMnemonic.trim().isNotEmpty(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (confirmReplaceSeed) p.red else p.accent,
                         contentColor = if (confirmReplaceSeed) Color.White else p.accentInk,
@@ -508,16 +556,21 @@ fun WalletScreen(
         // Hero Balance Breakdown Card
         item {
             CoinCard {
-                Text("AVAILABLE TO SEND NOW", style = MaterialTheme.typography.labelMedium, color = p.muted)
+                Text(if (state.networkOnline) "AVAILABLE TO SEND NOW" else "LAST VERIFIED AVAILABLE", style = MaterialTheme.typography.labelMedium, color = p.muted)
+                if (!state.networkOnline || !state.portfolioVerified) {
+                    Text(if (state.portfolioVerified) "Balances and history may be stale. ${state.networkError.orEmpty()}"
+                        else "Wallet balances have not been verified yet. ${state.networkError.orEmpty()}",
+                        style = MaterialTheme.typography.bodySmall, color = p.amber)
+                }
                 Text(
-                    text = formatCoins(port.availableUnits),
+                    text = portfolioAmount(port.availableUnits),
                     fontFamily = MonoFont,
                     fontWeight = FontWeight.Black,
                     fontSize = 28.sp,
                     color = p.green,
                 )
                 Text(
-                    "Confirmed: ${formatCoins(port.confirmedUnits)} · Projected: ${formatCoins(port.projectedUnits)}",
+                    "Confirmed: ${portfolioAmount(port.confirmedUnits)} · Projected: ${portfolioAmount(port.projectedUnits)}",
                     fontFamily = MonoFont,
                     fontSize = 11.sp,
                     color = p.soft,
@@ -552,7 +605,7 @@ fun WalletScreen(
                     )
                 }
 
-                StackedAllocationBar(
+                if (state.portfolioVerified) StackedAllocationBar(
                     available = port.availableUnits,
                     immature = port.immatureUnits,
                     pendingIn = port.pendingInUnits,
@@ -563,14 +616,14 @@ fun WalletScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     BreakdownTile(
                         title = "AVAILABLE",
-                        value = formatCoins(port.availableUnits),
-                        sub = "${port.matureUtxoCount} mature UTXO(s)",
+                        value = portfolioAmount(port.availableUnits),
+                        sub = if (state.portfolioVerified) "${port.matureUtxoCount} available UTXO(s)" else "Not verified",
                         color = p.green,
                         modifier = Modifier.weight(1f),
                     )
                     BreakdownTile(
                         title = "MATURING",
-                        value = formatCoins(port.immatureUnits),
+                        value = portfolioAmount(port.immatureUnits),
                         sub = if (port.nextMaturityBlocks != null && port.immatureUnits > 0)
                             "Next in ${port.nextMaturityBlocks} blk"
                         else "Maturity: ${state.status.coinbaseMaturity} conf",
@@ -581,14 +634,14 @@ fun WalletScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     BreakdownTile(
                         title = "PENDING IN",
-                        value = "+${formatCoins(port.pendingInUnits)}",
+                        value = if (state.portfolioVerified) "+${formatCoins(port.pendingInUnits)}" else "—",
                         sub = "Unconfirmed mempool",
                         color = p.sky,
                         modifier = Modifier.weight(1f),
                     )
                     BreakdownTile(
                         title = "PENDING OUT",
-                        value = "-${formatCoins(port.pendingOutUnits)}",
+                        value = if (state.portfolioVerified) "-${formatCoins(port.pendingOutUnits)}" else "—",
                         sub = "Reserved inputs",
                         color = p.red,
                         modifier = Modifier.weight(1f),
@@ -608,6 +661,11 @@ fun WalletScreen(
                     } else {
                         OutlinedButton(onClick = onBackupSeed, border = BorderStroke(1.dp, p.borderStrong)) {
                             Text("Backup Seed", fontSize = 12.sp, color = p.text)
+                        }
+                        if (state.hasBip39Passphrase && onBackupBip39Passphrase != null) {
+                            OutlinedButton(onClick = onBackupBip39Passphrase, border = BorderStroke(1.dp, p.borderStrong)) {
+                                Text("Backup BIP39 Passphrase", fontSize = 12.sp, color = p.text)
+                            }
                         }
                         OutlinedButton(
                             onClick = {
@@ -801,21 +859,23 @@ private fun WalletItemCard(
                         fg = if (w.addressType == "SEGWIT") p.sky else p.amber,
                         bg = if (w.addressType == "SEGWIT") p.skyDim else p.amberDim,
                     )
-                    w.derivationPath?.let { path ->
+                    if (w.hdIndex == null) {
+                        StatusPill(text = "Independent key", fg = p.amber, bg = p.amberDim)
+                    } else w.derivationPath?.let { path ->
                         StatusPill(text = path, fg = p.soft, bg = p.elev)
                     }
                 }
             }
             Column(horizontalAlignment = Alignment.End) {
                 Text(
-                    "${formatCoins(b.availableUnits)} avail",
+                    if (item.balanceVerified) "${formatCoins(b.availableUnits)} avail" else "Balance unknown",
                     fontFamily = MonoFont,
                     fontWeight = FontWeight.ExtraBold,
                     fontSize = 13.sp,
                     color = p.green,
                 )
                 Text(
-                    "Confirmed: ${formatCoins(b.confirmedUnits)}",
+                    if (item.balanceVerified) "Confirmed: ${formatCoins(b.confirmedUnits)}" else "Awaiting verified sync",
                     fontFamily = MonoFont,
                     fontSize = 11.sp,
                     color = p.soft,

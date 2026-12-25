@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -55,39 +55,123 @@ const MAX_PEER_FAILURES: u32 = 5;
 /// Periodic background sync interval for fork recovery.
 const FORK_SYNC_INTERVAL_SECS: u64 = 60;
 
-enum RelayJob {
-    Block(Block),
-    Tx(Transaction),
+/// Total retained encoded gossip buffers, including the frame currently fanning out.
+/// The producer lock permits at most one extra temporary serialization buffer.
+const RELAY_BYTES_BUDGET: usize = 32 * 1024 * 1024;
+// Transactions may use at most half the byte budget and all but one job slot.
+// Keep enough room for one full legal wire-frame block even during a tx burst.
+// This reserves admission capacity, not scheduling priority: FIFO order stays
+// unchanged and existing block backlog can still fill the total queue.
+const RELAY_TX_BYTES_BUDGET: usize = RELAY_BYTES_BUDGET - MAX_MESSAGE_BYTES;
+const RELAY_TX_QUEUE_CAPACITY: usize = RELAY_QUEUE_CAPACITY - 1;
+const MAX_RELAY_ACK_BYTES: usize = 8 * 1024;
+
+/// Borrowing the payload preserves the existing serde enum wire format without cloning it.
+#[derive(Serialize)]
+enum BorrowedGossip<'a> {
+    NewBlock(&'a Block),
+    NewTx(&'a Transaction),
+}
+
+#[derive(Default)]
+struct RelayBudget {
+    bytes: AtomicUsize,
+    jobs: AtomicUsize,
+    rejected: AtomicUsize,
+    worker_alive: AtomicBool,
+    producer: Mutex<()>,
+}
+
+struct RelayJob {
+    payload: Vec<u8>,
+    block: bool,
+    budget: Arc<RelayBudget>,
+}
+impl Drop for RelayJob {
+    fn drop(&mut self) {
+        self.budget.bytes.fetch_sub(self.payload.capacity(), Ordering::Relaxed);
+        self.budget.jobs.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Cloneable handle for enqueueing validated blocks or transactions into the P2P relay worker.
 #[derive(Clone)]
 pub struct RelayHandle {
     tx: std::sync::mpsc::SyncSender<RelayJob>,
+    budget: Arc<RelayBudget>,
 }
-
 impl RelayHandle {
-    /// Queue a validated transaction for outbound P2P gossip relay (non-blocking).
-    pub fn relay_tx(&self, tx: Transaction) -> bool {
-        self.tx.try_send(RelayJob::Tx(tx)).is_ok()
+    fn enqueue(&self, msg: BorrowedGossip<'_>, block: bool) -> bool {
+        // Never allow several ingress threads to simultaneously allocate full-size frames.
+        let _producer = lock_unpoisoned(&self.budget.producer);
+        let accepted = (|| {
+            let (job_limit, byte_limit) = if block {
+                (RELAY_QUEUE_CAPACITY, RELAY_BYTES_BUDGET)
+            } else {
+                (RELAY_TX_QUEUE_CAPACITY, RELAY_TX_BYTES_BUDGET)
+            };
+            if self.budget.jobs.load(Ordering::Relaxed) >= job_limit {
+                return None;
+            }
+            let current = self.budget.bytes.load(Ordering::Relaxed);
+            let available = byte_limit.saturating_sub(current);
+            let mut payload = encode_message_limited(&msg, available.min(MAX_MESSAGE_BYTES)).ok()?;
+            payload.shrink_to_fit();
+            let n = payload.capacity();
+            if n > available {
+                return None;
+            }
+            self.budget.bytes.fetch_add(n, Ordering::Relaxed);
+            self.budget.jobs.fetch_add(1, Ordering::Relaxed);
+            // A full or disconnected channel drops the job, releasing both budget reservations.
+            self.tx.try_send(RelayJob {
+                payload, block, budget: Arc::clone(&self.budget),
+            }).ok()
+        })().is_some();
+        if !accepted {
+            self.budget.rejected.fetch_add(1, Ordering::Relaxed);
+        }
+        accepted
     }
 
-    /// Queue a validated block for outbound P2P gossip relay (non-blocking).
-    pub fn relay_block(&self, block: Block) -> bool {
-        self.tx.try_send(RelayJob::Block(block)).is_ok()
+    /// Queue a validated transaction for outbound P2P gossip relay.
+    /// The result describes queue admission only, not peer acceptance.
+    pub fn relay_tx(&self, tx: &Transaction) -> bool {
+        self.enqueue(BorrowedGossip::NewTx(tx), false)
+    }
+
+    /// Queue a validated block for outbound P2P gossip relay.
+    pub fn relay_block(&self, block: &Block) -> bool {
+        self.enqueue(BorrowedGossip::NewBlock(block), true)
+    }
+
+    /// Whether the combined node's relay dispatcher has started and not exited.
+    pub fn worker_alive(&self) -> bool {
+        self.budget.worker_alive.load(Ordering::Acquire)
+    }
+
+    /// Retained allocated payload bytes (including an in-flight job), job count, rejected enqueues.
+    pub fn queue_usage(&self) -> (usize, usize, usize) {
+        (self.budget.bytes.load(Ordering::Relaxed),
+         self.budget.jobs.load(Ordering::Relaxed),
+         self.budget.rejected.load(Ordering::Relaxed))
     }
 }
 
-/// Receiving half of a P2P relay channel, consumed by `run_node_with_state_and_relay`.
+/// Receiving half of a P2P relay channel, consumed by the P2P worker.
 pub struct RelayReceiver {
     rx: std::sync::mpsc::Receiver<RelayJob>,
+    budget: Arc<RelayBudget>,
+}
+struct WorkerGuard(Arc<RelayBudget>);
+impl Drop for WorkerGuard {
+    fn drop(&mut self) { self.0.worker_alive.store(false, Ordering::Release); }
 }
 
-/// Create a bounded `(RelayHandle, RelayReceiver)` pair for wiring co-located services
-/// (such as Explorer `POST /api/tx`) directly into the P2P gossip worker.
 pub fn relay_channel() -> (RelayHandle, RelayReceiver) {
     let (tx, rx) = std::sync::mpsc::sync_channel::<RelayJob>(RELAY_QUEUE_CAPACITY);
-    (RelayHandle { tx }, RelayReceiver { rx })
+    let budget = Arc::new(RelayBudget::default());
+    (RelayHandle { tx, budget: Arc::clone(&budget) }, RelayReceiver { rx, budget })
 }
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -222,11 +306,18 @@ pub enum P2pMessage {
 }
 
 /// Serialize into a hard byte budget, including the JSON container overhead.
-struct Frame(Vec<u8>);
+struct Frame(Vec<u8>, usize);
 impl Write for Frame {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.len() > MAX_MESSAGE_BYTES - self.0.len() {
+        if data.len() > self.1.saturating_sub(self.0.len()) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "message exceeds max size"));
+        }
+        // Cap Vec growth as well as payload length; ordinary Vec doubling can overshoot
+        // MAX_MESSAGE_BYTES when a large serialized element crosses a growth boundary.
+        let needed = self.0.len() + data.len();
+        if needed > self.0.capacity() {
+            let capacity = needed.max(self.0.capacity().saturating_mul(2)).max(256).min(self.1);
+            self.0.reserve_exact(capacity - self.0.len());
         }
         self.0.extend_from_slice(data);
         Ok(data.len())
@@ -234,30 +325,53 @@ impl Write for Frame {
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
-fn bounded_page<'a, T: Clone + Serialize + 'a>(items: impl Iterator<Item = &'a T>, budget: usize) -> Vec<T> {
-    let mut out = Vec::new();
-    let mut used = 32; // larger than either serialized response envelope
+fn encode_page<'a, T: Serialize + 'a>(
+    key: &str, items: impl Iterator<Item = &'a T>, budget: usize,
+) -> Vec<u8> {
+    encode_page_count(key, items, budget).0
+}
+fn encode_page_count<'a, T: Serialize + 'a>(
+    key: &str, items: impl Iterator<Item = &'a T>, budget: usize,
+) -> (Vec<u8>, usize) {
+    let mut frame = Frame(Vec::new(), MAX_MESSAGE_BYTES);
+    let prefix = format!(r#"{{"{key}":["#);
+    frame.write_all(prefix.as_bytes()).expect("fixed response envelope fits");
+    let mut count = 0usize;
     for item in items {
-        let mut frame = Frame(Vec::new());
-        if serde_json::to_writer(&mut frame, item).is_err() { break; }
-        let limit = if out.is_empty() { MAX_MESSAGE_BYTES } else { budget };
-        used += frame.0.len() + 1;
-        if used > limit { break; }
-        out.push(item.clone());
+        let checkpoint = frame.0.len();
+        let limit = if count == 0 { MAX_MESSAGE_BYTES } else { budget };
+        // Reserve room for closing bracket/brace even for one large first element.
+        if (count > 0 && frame.write_all(b",").is_err())
+            || serde_json::to_writer(&mut frame, item).is_err()
+            || frame.0.len().saturating_add(2) > limit {
+            frame.0.truncate(checkpoint);
+            break;
+        }
+        count += 1;
     }
-    out
+    frame.write_all(b"]}").expect("page envelope fits");
+    (frame.0, count)
+}
+
+fn encode_message(msg: &impl Serialize) -> io::Result<Vec<u8>> {
+    encode_message_limited(msg, MAX_MESSAGE_BYTES)
+}
+fn encode_message_limited(msg: &impl Serialize, max: usize) -> io::Result<Vec<u8>> {
+    let mut frame = Frame(Vec::new(), max);
+    serde_json::to_writer(&mut frame, msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(frame.0)
 }
 
 pub fn send_message(stream: &mut TcpStream, msg: &P2pMessage, network: Network) -> io::Result<()> {
-    let magic = network.params().magic;
-    let mut frame = Frame(Vec::new());
-    serde_json::to_writer(&mut frame, msg)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let payload = frame.0;
-    let len = payload.len() as u32;
-    stream.write_all(&magic)?;
-    stream.write_all(&len.to_le_bytes())?;
-    stream.write_all(&payload)?;
+    let payload = encode_message(msg)?;
+    send_payload(stream, &payload, network)
+}
+
+fn send_payload(stream: &mut TcpStream, payload: &[u8], network: Network) -> io::Result<()> {
+    stream.write_all(&network.params().magic)?;
+    stream.write_all(&(payload.len() as u32).to_le_bytes())?;
+    stream.write_all(payload)?;
     stream.flush()
 }
 
@@ -487,7 +601,7 @@ enum TipError {
 }
 
 fn connect_peer_io(peer_addr: &str, read_secs: u64, network: Network) -> Result<TcpStream, String> {
-    let stream = connect_with_timeout_for_network(peer_addr, Duration::from_secs(6), network)
+    let stream = connect_configured_peer(peer_addr, Duration::from_secs(6), network)
         .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(read_secs)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -664,7 +778,7 @@ pub fn sync_mempool_from_peer(peer_addr: &str, chain: &mut Blockchain) -> Result
 /// Legacy whole-chain sync used only for peers that predate `GetTip` / `GetBlocksRange`.
 fn legacy_sync_from_peer(peer_addr: &str, chain: &mut Blockchain) -> Result<bool, String> {
     let net = chain.network;
-    let mut stream = connect_with_timeout_for_network(peer_addr, Duration::from_secs(5), net)
+    let mut stream = connect_configured_peer(peer_addr, Duration::from_secs(5), net)
         .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -688,7 +802,7 @@ fn legacy_sync_from_peer(peer_addr: &str, chain: &mut Blockchain) -> Result<bool
     }
 
     // Step 2: Download full blocks over a fresh connection and verify/adopt via Nakamoto consensus.
-    let mut block_stream = connect_with_timeout_for_network(peer_addr, Duration::from_secs(5), net)
+    let mut block_stream = connect_configured_peer(peer_addr, Duration::from_secs(5), net)
         .map_err(|e| format!("failed to reconnect to peer {peer_addr}: {e}"))?;
     let _ = block_stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = block_stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -708,73 +822,96 @@ fn legacy_sync_from_peer(peer_addr: &str, chain: &mut Blockchain) -> Result<bool
     }
 }
 
-fn broadcast_block_with_timeout(
-    peer_addr: &str,
-    block: &Block,
-    network: Network,
-    connect_timeout: Duration,
-    io_timeout: Duration,
-) -> Result<String, String> {
-    let mut stream = connect_with_timeout_for_network(peer_addr, connect_timeout, network)
-        .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(io_timeout));
-    let _ = stream.set_write_timeout(Some(io_timeout));
-    send_message(&mut stream, &P2pMessage::NewBlock(block.clone()), network)
+/// Only an intentionally configured literal loopback endpoint can bypass the discovery
+/// network's non-routable guard. DNS answers and addresses learned from peers remain filtered.
+fn connect_configured_peer(peer: &str, timeout: Duration, network: Network) -> io::Result<TcpStream> {
+    if let Ok(addr) = peer.parse::<std::net::SocketAddr>() {
+        if addr.ip().is_loopback() {
+            return TcpStream::connect_timeout(&addr, timeout);
+        }
+    }
+    connect_with_timeout_for_network(peer, timeout, network)
+}
+
+#[derive(Debug)]
+enum GossipOutcome {
+    Accepted(String),
+    Rejected(String),
+}
+
+fn write_all_until(stream: &mut TcpStream, mut data: &[u8], deadline: Instant) -> io::Result<()> {
+    while !data.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "relay write deadline exceeded"));
+        }
+        stream.set_write_timeout(Some(remaining))?;
+        let n = stream.write(data)?;
+        if n == 0 { return Err(io::ErrorKind::WriteZero.into()); }
+        data = &data[n..];
+    }
+    Ok(())
+}
+
+fn relay_encoded(
+    peer: &str, payload: &[u8], block: bool, network: Network,
+    connect_timeout: Duration, io_timeout: Duration,
+) -> Result<GossipOutcome, String> {
+    let mut stream = connect_configured_peer(peer, connect_timeout, network)
+        .map_err(|e| format!("failed to connect to peer {peer}: {e}"))?;
+    let write_deadline = Instant::now() + io_timeout;
+    write_all_until(&mut stream, &network.params().magic, write_deadline)
+        .and_then(|_| write_all_until(&mut stream, &(payload.len() as u32).to_le_bytes(), write_deadline))
+        .and_then(|_| write_all_until(&mut stream, payload, write_deadline))
         .map_err(|e| format!("send failed: {e}"))?;
-    match read_message_with_header_timeout(&mut stream, network, io_timeout) {
-        Ok(P2pMessage::Ack(msg)) => Ok(msg),
-        Ok(other) => Ok(format!("{other:?}")),
-        Err(e) => Err(format!("no ack: {e}")),
+    // ACK must be small, with one absolute deadline for its header AND body.
+    let deadline = Instant::now() + io_timeout;
+    let mut header = [0u8; 8];
+    read_exact_with_deadline(&mut stream, &mut header, deadline)
+        .map_err(|e| format!("no ack: {e}"))?;
+    let len = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+    if header[..4] != network.params().magic || len > MAX_RELAY_ACK_BYTES {
+        return Err("invalid peer acknowledgement frame".into());
+    }
+    let mut data = vec![0u8; len];
+    read_exact_with_deadline(&mut stream, &mut data, deadline)
+        .map_err(|e| format!("no ack: {e}"))?;
+    match serde_json::from_slice::<P2pMessage>(&data) {
+        Ok(P2pMessage::Ack(msg)) => {
+            let accepted = if block {
+                matches!(msg.as_str(), "block accepted" | "block already known")
+            } else {
+                matches!(msg.as_str(), "tx accepted" | "tx already known")
+            };
+            if accepted { Ok(GossipOutcome::Accepted(msg)) }
+            else if msg.starts_with("rejected:") { Ok(GossipOutcome::Rejected(msg)) }
+            else { Err("unexpected peer acknowledgement".into()) }
+        }
+        _ => Err("unexpected peer acknowledgement".into()),
+    }
+}
+
+fn broadcast_gossip(
+    peer: &str, msg: BorrowedGossip<'_>, block: bool, network: Network,
+) -> Result<String, String> {
+    let encoded = encode_message(&msg).map_err(|e| e.to_string())?;
+    match relay_encoded(peer, &encoded, block, network, Duration::from_secs(4), Duration::from_secs(5))? {
+        GossipOutcome::Accepted(msg) => Ok(msg),
+        GossipOutcome::Rejected(msg) => Err(msg),
     }
 }
 
 pub fn broadcast_block(peer_addr: &str, block: &Block, network: Network) -> Result<String, String> {
-    broadcast_block_with_timeout(
-        peer_addr,
-        block,
-        network,
-        Duration::from_secs(4),
-        Duration::from_secs(5),
-    )
+    broadcast_gossip(peer_addr, BorrowedGossip::NewBlock(block), true, network)
 }
 
-fn broadcast_tx_with_timeout(
-    peer_addr: &str,
-    tx: &Transaction,
-    network: Network,
-    connect_timeout: Duration,
-    io_timeout: Duration,
-) -> Result<String, String> {
-    let mut stream = connect_with_timeout_for_network(peer_addr, connect_timeout, network)
-        .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(io_timeout));
-    let _ = stream.set_write_timeout(Some(io_timeout));
-    send_message(&mut stream, &P2pMessage::NewTx(tx.clone()), network)
-        .map_err(|e| format!("send failed: {e}"))?;
-    match read_message_with_header_timeout(&mut stream, network, io_timeout) {
-        Ok(P2pMessage::Ack(msg)) => Ok(msg),
-        Ok(other) => Ok(format!("{other:?}")),
-        Err(e) => Err(format!("no ack: {e}")),
-    }
-}
-
-pub fn broadcast_tx(
-    peer_addr: &str,
-    tx: &Transaction,
-    network: Network,
-) -> Result<String, String> {
-    broadcast_tx_with_timeout(
-        peer_addr,
-        tx,
-        network,
-        Duration::from_secs(4),
-        Duration::from_secs(5),
-    )
+pub fn broadcast_tx(peer_addr: &str, tx: &Transaction, network: Network) -> Result<String, String> {
+    broadcast_gossip(peer_addr, BorrowedGossip::NewTx(tx), false, network)
 }
 
 /// Query a seed/peer node for its known peer list (`GetAddr` -> `Addr`).
 pub fn discover_peers(peer_addr: &str, network: Network) -> Result<Vec<String>, String> {
-    let mut stream = connect_with_timeout_for_network(peer_addr, Duration::from_secs(4), network)
+    let mut stream = connect_configured_peer(peer_addr, Duration::from_secs(4), network)
         .map_err(|e| format!("failed to connect to peer {peer_addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -789,6 +926,9 @@ pub fn discover_peers(peer_addr: &str, network: Network) -> Result<Vec<String>, 
 
 /// Run a persistent TCP P2P node with headers-first sync, peer discovery, gossip, and misbehavior ban-scoring.
 pub fn run_node(listen_addr: &str, peers: Vec<String>, storage: Storage) -> Result<(), String> {
+    let _database_guard = if storage.data_dir().join("chain.redb").exists() {
+        Some(storage.hold_chain_database().map_err(|e| e.to_string())?)
+    } else { None };
     let chain = storage
         .load_chain()
         .map_err(|e| format!("failed to load chain: {e}"))?;
@@ -840,34 +980,8 @@ fn sync_shared_state_from_peer(
     if staged.total_chainwork() <= guard.total_chainwork() {
         return Ok(false);
     }
-    guard.adopt_verified(staged.blocks, staged.utxo_set);
-    let _ = storage.save_chain(&guard);
-    Ok(true)
-}
-
-/// Serialize a `P2pMessage` and send it if it fits within `*remaining_budget` bytes.
-/// Returns `Ok(true)` if sent, `Ok(false)` if it would exceed the remaining byte budget.
-fn send_message_within_budget(
-    stream: &mut TcpStream,
-    msg: &P2pMessage,
-    network: Network,
-    remaining_budget: &mut usize,
-) -> io::Result<bool> {
-    let magic = network.params().magic;
-    let mut frame = Frame(Vec::new());
-    serde_json::to_writer(&mut frame, msg)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let payload = frame.0;
-    let total_frame_bytes = payload.len().saturating_add(8);
-    if total_frame_bytes > *remaining_budget {
-        return Ok(false);
-    }
-    let len = payload.len() as u32;
-    stream.write_all(&magic)?;
-    stream.write_all(&len.to_le_bytes())?;
-    stream.write_all(&payload)?;
-    stream.flush()?;
-    *remaining_budget -= total_frame_bytes;
+    guard.adopt_verified_persisted(staged.blocks, staged.utxo_set, |c| storage.save_chain(c))
+        .map_err(|e| format!("failed to persist synced chain: {e}"))?;
     Ok(true)
 }
 
@@ -893,12 +1007,30 @@ pub fn run_node_with_state(
 /// externally shareable `RelayHandle` / `RelayReceiver` pair.
 pub fn run_node_with_state_and_relay(
     listen_addr: &str,
+    peers: Vec<String>,
+    storage: Storage,
+    shared_state: Arc<Mutex<Blockchain>>,
+    relay_handle: RelayHandle,
+    relay_rx: RelayReceiver,
+) -> Result<(), String> {
+    let listener = TcpListener::bind(listen_addr)
+        .map_err(|e| format!("failed to bind {listen_addr}: {e}"))?;
+    run_node_on_listener(listener, None, peers, storage, shared_state, relay_handle, relay_rx)
+}
+
+/// Entry point with listener prebound by the combined service, eliminating false-green startup.
+pub fn run_node_on_listener(
+    listener: TcpListener,
+    advertised_addr: Option<String>,
     mut peers: Vec<String>,
     storage: Storage,
     shared_state: Arc<Mutex<Blockchain>>,
     relay_handle: RelayHandle,
     relay_rx: RelayReceiver,
 ) -> Result<(), String> {
+    let _database_guard = storage.hold_chain_database().map_err(|e| e.to_string())?;
+    let listen_owned = listener.local_addr().map_err(|e| e.to_string())?.to_string();
+    let listen_addr = listen_owned.as_str();
     let network = lock_unpoisoned(&shared_state).network;
     for seed in network.params().default_seeds {
         if !peers.iter().any(|p| p == seed) {
@@ -906,76 +1038,69 @@ pub fn run_node_with_state_and_relay(
         }
     }
 
-    // Discover additional peers from bootstrap peers/seeds.
-    let initial_peers = peers.clone();
-    for peer in &initial_peers {
-        if let Ok(found) = discover_peers(peer, network) {
-            for addr in found {
-                if is_valid_peer_addr(&addr, network)
-                    && addr != listen_addr
-                    && !peers.iter().any(|p| p == &addr)
-                    && peers.len() < MAX_KNOWN_PEERS
-                {
-                    peers.push(addr);
-                }
-            }
-        }
-    }
-
+    peers.retain(|p| p != listen_addr);
+    peers.sort();
+    peers.dedup();
+    peers.truncate(MAX_KNOWN_PEERS);
+    let advertised_addr = match advertised_addr {
+        Some(addr) if is_valid_peer_addr(&addr, network) => Some(addr),
+        Some(_) => return Err("invalid --advertise address; use a routable host:port for public networks".into()),
+        None => Some(listen_addr.to_owned()).filter(|addr| is_valid_peer_addr(addr, network)),
+    };
     let state = shared_state;
     let known_peers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(peers.clone()));
-    let default_seeds: HashSet<String> = network
-        .params()
-        .default_seeds
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
+    // Explicit configured peers and seeds should recover when temporarily offline.
+    let default_seeds: HashSet<String> = peers.iter().cloned().collect();
     {
         let relay_peers = Arc::clone(&known_peers);
-        let relay_rx = relay_rx.rx;
+        let RelayReceiver { rx: relay_rx, budget } = relay_rx;
         thread::spawn(move || {
-            let mut failures: HashMap<String, u32> = HashMap::new();
+            let _guard = WorkerGuard(Arc::clone(&budget));
+            budget.worker_alive.store(true, Ordering::Release);
+            let mut failures: HashMap<String, (u32, Instant)> = HashMap::new();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<(String, bool)>();
+            let workers: Vec<_> = (0..RELAY_PARALLELISM).map(|_| {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(String, Arc<RelayJob>)>(1);
+                let done = done_tx.clone();
+                thread::spawn(move || {
+                    while let Ok((peer, job)) = rx.recv() {
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            relay_encoded(&peer, &job.payload, job.block, network,
+                                RELAY_CONNECT_TIMEOUT, RELAY_IO_TIMEOUT)
+                        }));
+                        let ok = matches!(outcome, Ok(Ok(_)));
+                        drop(job);
+                        if done.send((peer, ok)).is_err() { break; }
+                    }
+                });
+                tx
+            }).collect();
+            drop(done_tx);
             while let Ok(job) = relay_rx.recv() {
-                let targets = lock_unpoisoned(&relay_peers).clone();
-                if targets.is_empty() {
-                    continue;
-                }
+                let job = Arc::new(job);
+                let mut targets = lock_unpoisoned(&relay_peers).clone();
+                failures.retain(|p, _| targets.contains(p));
+                targets.retain(|p| failures.get(p).is_none_or(|(_, resume)| Instant::now() >= *resume));
+                if targets.is_empty() { continue; }
                 let mut evict: Vec<String> = Vec::new();
                 for chunk in targets.chunks(RELAY_PARALLELISM) {
-                    let results: Vec<(String, bool)> = thread::scope(|s| {
-                        let handles: Vec<_> = chunk
-                            .iter()
-                            .map(|peer| {
-                                let peer = peer.clone();
-                                let job_ref = &job;
-                                s.spawn(move || {
-                                    let ok = match job_ref {
-                                        RelayJob::Block(block) => broadcast_block_with_timeout(
-                                            &peer,
-                                            block,
-                                            network,
-                                            RELAY_CONNECT_TIMEOUT,
-                                            RELAY_IO_TIMEOUT,
-                                        )
-                                        .is_ok(),
-                                        RelayJob::Tx(tx) => broadcast_tx_with_timeout(
-                                            &peer,
-                                            tx,
-                                            network,
-                                            RELAY_CONNECT_TIMEOUT,
-                                            RELAY_IO_TIMEOUT,
-                                        )
-                                        .is_ok(),
-                                    };
-                                    (peer, ok)
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().unwrap_or_else(|_| (String::new(), false)))
-                            .collect()
-                    });
+                    let mut pending = 0;
+                    for (peer, worker) in chunk.iter().zip(&workers) {
+                        if worker.send((peer.clone(), Arc::clone(&job))).is_ok() { pending += 1; }
+                        else { eprintln!("[P2P] Relay worker disconnected"); return; }
+                    }
+                    let mut results = Vec::with_capacity(pending);
+                    for _ in 0..pending {
+                        match done_rx.recv_timeout(Duration::from_secs(30)) {
+                            Ok(result) => results.push(result),
+                            Err(_) => {
+                                // A stuck resolver or lost worker must not leave the HTTP
+                                // service advertising a healthy relay indefinitely.
+                                eprintln!("[P2P] Relay worker timed out; mark service unready");
+                                return;
+                            }
+                        }
+                    }
                     for (peer, ok) in results {
                         if peer.is_empty() {
                             continue;
@@ -983,9 +1108,11 @@ pub fn run_node_with_state_and_relay(
                         if ok {
                             failures.remove(&peer);
                         } else {
-                            let count = failures.entry(peer.clone()).or_insert(0);
-                            *count = count.saturating_add(1);
-                            if *count >= MAX_PEER_FAILURES && !default_seeds.contains(&peer) {
+                            let (count, _) = failures.get(&peer).copied().unwrap_or((0, Instant::now()));
+                            let count = count.saturating_add(1);
+                            let delay = 2u64.pow(count.min(6));
+                            failures.insert(peer.clone(), (count, Instant::now() + Duration::from_secs(delay)));
+                            if count >= MAX_PEER_FAILURES && !default_seeds.contains(&peer) {
                                 evict.push(peer);
                             }
                         }
@@ -1013,28 +1140,20 @@ pub fn run_node_with_state_and_relay(
     let mut global_rate_limiter = IpRateLimiter::new(60, MAX_GLOBAL_P2P_CONNS_PER_MIN);
     let storage = Arc::new(storage);
 
-    // Stage initial sync off-lock so Explorer and inbound readers are never blocked by peer I/O.
-    for peer in &peers {
-        match sync_shared_state_from_peer(peer, &state, &storage) {
-            Ok(true) => {
-                let h = lock_unpoisoned(&state).height();
-                println!("[P2P] Synced heavier chain from {peer} (height={h})");
-            }
-            Ok(false) => println!("[P2P] Already up to date with {peer}"),
-            Err(e) => eprintln!("[P2P] Could not sync with {peer}: {e}"),
-        }
-    }
-
     // Periodic & fork-triggered background sync worker for >= 2-block fork recovery.
     let (sync_trigger_tx, sync_trigger_rx) = std::sync::mpsc::sync_channel::<()>(1);
     {
         let sync_state = Arc::clone(&state);
         let sync_storage = Arc::clone(&storage);
         let sync_peers = Arc::clone(&known_peers);
+        let announce = advertised_addr.clone();
+        let own_listen = listen_owned.clone();
         thread::spawn(move || {
             let mut last_sync: Option<Instant> = None;
+            let mut cursor = 0usize;
             loop {
-                match sync_trigger_rx.recv_timeout(Duration::from_secs(FORK_SYNC_INTERVAL_SECS)) {
+                if last_sync.is_some() {
+                    match sync_trigger_rx.recv_timeout(Duration::from_secs(FORK_SYNC_INTERVAL_SECS)) {
                     Ok(()) => {
                         if last_sync.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
                             continue;
@@ -1042,10 +1161,32 @@ pub fn run_node_with_state_and_relay(
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
                 last_sync = Some(Instant::now());
                 let targets = lock_unpoisoned(&sync_peers).clone();
-                for peer in targets {
+                if targets.is_empty() { continue; }
+                let count = targets.len().min(8);
+                let round: Vec<_> = (0..count).map(|i| targets[(cursor + i) % targets.len()].clone()).collect();
+                cursor = (cursor + count) % targets.len();
+                for peer in round {
+                    let net = lock_unpoisoned(&sync_state).network;
+                    // Advertise the actual routable listening endpoint, if configured. Not all
+                    // legacy peers give us Version replies; normal sync remains compatible.
+                    if let Some(ref address) = announce {
+                        if let Ok(mut stream) = connect_configured_peer(&peer, Duration::from_secs(2), net) {
+                            let (height, work) = {
+                                let g = lock_unpoisoned(&sync_state);
+                                (g.height(), g.total_chainwork().to_hex())
+                            };
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let _ = send_message(&mut stream, &P2pMessage::Version {
+                                protocol_version: PROTOCOL_VERSION, height, chainwork_hex: work,
+                                listen_addr: Some(address.clone()),
+                            }, net);
+                            let _ = read_message_with_header_timeout(&mut stream, net, Duration::from_secs(2));
+                        }
+                    }
                     if let Ok(true) =
                         sync_shared_state_from_peer(&peer, &sync_state, &sync_storage)
                     {
@@ -1054,9 +1195,21 @@ pub fn run_node_with_state_and_relay(
                             "[P2P] Fork-recovery sync adopted heavier chain from {peer} (height={h})"
                         );
                     }
-                    let net = lock_unpoisoned(&sync_state).network;
+                    if let Ok(mut txs) = fetch_peer_mempool(&peer, net) {
+                        let mut g = lock_unpoisoned(&sync_state);
+                        txs.retain(|tx| !g.mempool.entries.contains_key(&tx.txid()));
+                        if txs.is_empty() { /* already up to date */ } else {
+                        let before = g.mempool.clone();
+                        if absorb_transactions(&mut g, txs) > 0 {
+                            if let Err(e) = sync_storage.save_mempool(&g) {
+                                g.mempool = before;
+                                eprintln!("[P2P] Failed to persist recovered mempool: {e}");
+                            }
+                        }
+                        }
+                    }
                     if let Ok(mut s) =
-                        connect_with_timeout_for_network(&peer, Duration::from_secs(3), net)
+                        connect_configured_peer(&peer, Duration::from_secs(3), net)
                     {
                         let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
                         let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
@@ -1065,6 +1218,7 @@ pub fn run_node_with_state_and_relay(
                                 let mut kp = lock_unpoisoned(&sync_peers);
                                 for a in addrs {
                                     if is_valid_peer_addr(&a, net)
+                                        && a != own_listen && announce.as_ref() != Some(&a)
                                         && !kp.contains(&a)
                                         && kp.len() < MAX_KNOWN_PEERS
                                     {
@@ -1079,8 +1233,6 @@ pub fn run_node_with_state_and_relay(
         });
     }
 
-    let listener = TcpListener::bind(listen_addr)
-        .map_err(|e| format!("failed to bind {listen_addr}: {e}"))?;
     println!(
         "[P2P] The Coin ({network:?}) node listening on {listen_addr} (height={}, peers={})",
         lock_unpoisoned(&state).height(),
@@ -1088,8 +1240,10 @@ pub fn run_node_with_state_and_relay(
     );
 
     for incoming in listener.incoming() {
-        let Ok(mut stream) = incoming else {
-            continue;
+        let mut stream = match incoming {
+            Ok(stream) => stream,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("failed to accept P2P connection: {e}")),
         };
         let peer_addr_ip = stream.peer_addr().ok().map(|a| a.ip());
         let is_proxy = peer_addr_ip.map(is_proxy_or_internal_ip).unwrap_or(false);
@@ -1161,6 +1315,7 @@ pub fn run_node_with_state_and_relay(
         let relay_handle = relay_handle.clone();
         let sync_trigger_tx = sync_trigger_tx.clone();
         let listen_copy = listen_addr.to_string();
+        let own_advertise = advertised_addr.clone();
 
         thread::spawn(move || {
             let _conn_guard = guard;
@@ -1229,7 +1384,7 @@ pub fn run_node_with_state_and_relay(
                     if let Some(addr) = peer_listen {
                         if is_valid_peer_addr(&addr, network) {
                             let mut kp = lock_unpoisoned(&known_peers);
-                            if addr != listen_copy && !kp.contains(&addr) && kp.len() < MAX_KNOWN_PEERS {
+                            if addr != listen_copy && own_advertise.as_ref() != Some(&addr) && !kp.contains(&addr) && kp.len() < MAX_KNOWN_PEERS {
                                 kp.push(addr);
                             }
                         }
@@ -1245,7 +1400,7 @@ pub fn run_node_with_state_and_relay(
                             protocol_version: PROTOCOL_VERSION,
                             height: our_height,
                             chainwork_hex: work_hex,
-                            listen_addr: Some(listen_copy),
+                            listen_addr: own_advertise.clone(),
                         },
                         network,
                     );
@@ -1256,33 +1411,31 @@ pub fn run_node_with_state_and_relay(
                 }
                 P2pMessage::Pong(_) => {}
                 P2pMessage::GetHeaders { from_height } => {
-                    let (page, total) = {
+                    let (page, count, total) = {
                         let guard = lock_unpoisoned(&state);
                         let start = usize::try_from(from_height).unwrap_or(usize::MAX);
                         let slice = guard.blocks.get(start..).unwrap_or_default();
-                        let page = bounded_page(slice.iter().map(|b| &b.header), MAX_MESSAGE_BYTES);
-                        (page, slice.len())
+                        let (page, count) = encode_page_count("Headers", slice.iter().map(|b| &b.header), MAX_MESSAGE_BYTES);
+                        (page, count, slice.len())
                     };
-                    let response = if page.len() == total {
-                        P2pMessage::Headers(page)
+                    if count == total {
+                        let _ = send_payload(&mut stream, &page, network);
                     } else {
-                        P2pMessage::Ack("use GetBlocksRange".into())
-                    };
-                    let _ = send_message(&mut stream, &response, network);
+                        let _ = send_message(&mut stream, &P2pMessage::Ack("use GetBlocksRange".into()), network);
+                    }
                 }
                 P2pMessage::Headers(_) => {}
                 P2pMessage::GetBlocks => {
-                    let (page, total) = {
+                    let (page, count, total) = {
                         let guard = lock_unpoisoned(&state);
-                        let page = bounded_page(guard.blocks.iter(), MAX_MESSAGE_BYTES);
-                        (page, guard.blocks.len())
+                        let (page, count) = encode_page_count("Blocks", guard.blocks.iter(), MAX_MESSAGE_BYTES);
+                        (page, count, guard.blocks.len())
                     };
-                    let response = if page.len() == total {
-                        P2pMessage::Blocks(page)
+                    if count == total {
+                        let _ = send_payload(&mut stream, &page, network);
                     } else {
-                        P2pMessage::Ack("use GetBlocksRange".into())
-                    };
-                    let _ = send_message(&mut stream, &response, network);
+                        let _ = send_message(&mut stream, &P2pMessage::Ack("use GetBlocksRange".into()), network);
+                    }
                 }
                 P2pMessage::Blocks(_) => {
                     record_misbehavior(20);
@@ -1309,42 +1462,41 @@ pub fn run_node_with_state_and_relay(
                 }
                 P2pMessage::GetData(items) => {
                     let items = dedup_inv_items(items);
-                    // Collect bounded items under lock, then release state.lock() before serializing frames.
-                    let responses: Vec<P2pMessage> = {
+                    // Bound retained serialized frames, not just eventual wire bytes.
+                    let responses = {
                         let guard = lock_unpoisoned(&state);
-                        let mut out = Vec::new();
+                        let mut out: Vec<Vec<u8>> = Vec::new();
                         let mut blocks_added = 0usize;
+                        let mut remaining = MAX_GETDATA_RESPONSE_BYTES;
                         for item in items {
-                            match item {
-                                InvItem::Block(h) => {
-                                    if blocks_added >= MAX_GETDATA_BLOCKS {
-                                        continue;
-                                    }
-                                    if let Some(b) = guard.block_by_hash(&h) {
-                                        out.push(P2pMessage::NewBlock(b.clone()));
-                                        blocks_added += 1;
-                                    }
+                            let msg = match item {
+                                InvItem::Block(h) if blocks_added < MAX_GETDATA_BLOCKS => {
+                                    let Some(block) = guard.block_by_hash(&h) else { continue; };
+                                    blocks_added += 1;
+                                    BorrowedGossip::NewBlock(block)
                                 }
                                 InvItem::Tx(id) => {
-                                    if let Some(e) = guard.mempool.entries.get(&id) {
-                                        out.push(P2pMessage::NewTx(e.tx.clone()));
-                                    }
+                                    let Some(entry) = guard.mempool.entries.get(&id) else { continue; };
+                                    BorrowedGossip::NewTx(&entry.tx)
                                 }
+                                _ => continue,
+                            };
+                            // Encode this one object only and stop before retaining more
+                            // than the response budget (including Vec allocation capacity).
+                            let Ok(mut payload) = encode_message(&msg) else { break; };
+                            if payload.capacity().saturating_add(8) > remaining {
+                                if payload.len().saturating_add(8) > remaining { break; }
+                                payload.shrink_to_fit();
                             }
+                            let cost = payload.capacity().saturating_add(8);
+                            if cost > remaining { break; }
+                            remaining -= cost;
+                            out.push(payload);
                         }
                         out
                     };
-                    let mut remaining_budget = MAX_GETDATA_RESPONSE_BYTES;
-                    for resp in responses {
-                        match send_message_within_budget(
-                            &mut stream,
-                            &resp,
-                            network,
-                            &mut remaining_budget,
-                        ) {
-                            Ok(true) => {}
-                            Ok(false) | Err(_) => break,
-                        }
+                    for payload in responses {
+                        if send_payload(&mut stream, &payload, network).is_err() { break; }
                     }
                 }
                 P2pMessage::GetAddr => {
@@ -1356,6 +1508,7 @@ pub fn run_node_with_state_and_relay(
                     for a in addrs {
                         if is_valid_peer_addr(&a, network)
                             && a != listen_copy
+                            && own_advertise.as_ref() != Some(&a)
                             && !kp.contains(&a)
                             && kp.len() < MAX_KNOWN_PEERS
                         {
@@ -1372,13 +1525,12 @@ pub fn run_node_with_state_and_relay(
                         if guard.block_by_hash(&block_hash_bytes).is_some() {
                             ("block already known".to_string(), false, false)
                         } else {
-                            match guard.append_block(block.clone()) {
+                            match guard.append_block_persisted(block.clone(), |c| storage.save_chain(c)) {
                                 Ok(()) => {
-                                    let _ = storage.save_chain(&guard);
                                     println!("[P2P] Accepted block #{height} ({}...) from {peer_ip}", &hash[..12]);
                                     ("block accepted".to_string(), true, false)
                                 }
-                                Err(e) => {
+                                Err(crate::storage::StorageError::Chain(e)) => {
                                     let is_fork_signal = matches!(
                                         e,
                                         ChainError::InvalidHeight { .. }
@@ -1397,12 +1549,16 @@ pub fn run_node_with_state_and_relay(
                                     eprintln!("[P2P] Rejected block #{height} from {peer_ip}: {e}");
                                     (format!("rejected: {e}"), false, is_fork_signal)
                                 }
+                                Err(e) => {
+                                    eprintln!("[P2P] Failed to persist block #{height}: {e}");
+                                    ("rejected: local storage unavailable".to_string(), false, false)
+                                }
                             }
                         }
                     };
                     let _ = send_message(&mut stream, &P2pMessage::Ack(ack_msg), network);
-                    if should_relay && !relay_handle.relay_block(block) {
-                        eprintln!("[P2P] Relay queue saturated; dropping block #{height} relay");
+                    if should_relay && !relay_handle.relay_block(&block) {
+                        eprintln!("[P2P] Relay queue unavailable; block #{height} committed locally, peers can recover via sync");
                     }
                     if trigger_fork_sync {
                         let _ = sync_trigger_tx.try_send(());
@@ -1416,22 +1572,15 @@ pub fn run_node_with_state_and_relay(
                         if guard.mempool.entries.contains_key(&txid_bytes) {
                             ("tx already known".to_string(), false)
                         } else {
-                            match guard.add_to_mempool(tx.clone()) {
+                            match guard.queue_transaction_persisted_with_id(tx.clone(), |c, id| storage.save_mempool_admission(c, id)) {
                                 Ok((fee, replaced)) => {
-                                    if let Err(e) = storage.save_chain(&guard) {
-                                        eprintln!(
-                                            "[P2P] Warning: failed to persist chain after accepting tx {}: {e}",
-                                            &txid[..12]
-                                        );
-                                    }
                                     println!(
                                         "[P2P] Accepted tx {}... (fee={fee}, rbf_replaced={}) from {peer_ip}",
-                                        &txid[..12],
-                                        replaced.len()
+                                        &txid[..12], replaced.len()
                                     );
                                     ("tx accepted".to_string(), true)
                                 }
-                                Err(e) => {
+                                Err(crate::storage::StorageError::Chain(e)) => {
                                     let is_benign_race = matches!(
                                         e,
                                         ChainError::Mempool(
@@ -1454,13 +1603,17 @@ pub fn run_node_with_state_and_relay(
                                     eprintln!("[P2P] Rejected tx from {peer_ip}: {e}");
                                     (format!("rejected: {e}"), false)
                                 }
+                                Err(e) => {
+                                    eprintln!("[P2P] Failed to persist incoming tx: {e}");
+                                    ("rejected: local storage unavailable".to_string(), false)
+                                }
                             }
                         }
                     };
                     let _ = send_message(&mut stream, &P2pMessage::Ack(ack_msg), network);
-                    if should_relay && !relay_handle.relay_tx(tx) {
+                    if should_relay && !relay_handle.relay_tx(&tx) {
                         eprintln!(
-                            "[P2P] Relay queue saturated; dropping tx {}... relay",
+                            "[P2P] Relay queue unavailable; tx {}... committed locally, peers can recover via mempool sync",
                             &txid[..12]
                         );
                     }
@@ -1480,17 +1633,17 @@ pub fn run_node_with_state_and_relay(
                     let out = {
                         let guard = lock_unpoisoned(&state);
                         let start = usize::try_from(from_height).unwrap_or(usize::MAX);
-                        bounded_page(guard.blocks.get(start..).unwrap_or_default().iter()
+                        encode_page("Blocks", guard.blocks.get(start..).unwrap_or_default().iter()
                             .take((max as usize).min(MAX_RANGE_BLOCKS)), MAX_RESPONSE_BYTES)
                     };
-                    let _ = send_message(&mut stream, &P2pMessage::Blocks(out), network);
+                    let _ = send_payload(&mut stream, &out, network);
                 }
                 P2pMessage::GetMempool => {
                     let out = {
                         let guard = lock_unpoisoned(&state);
-                        bounded_page(guard.mempool.relay_order().into_iter(), MAX_RESPONSE_BYTES)
+                        encode_page("Mempool", guard.mempool.relay_order().into_iter(), MAX_RESPONSE_BYTES)
                     };
-                    let _ = send_message(&mut stream, &P2pMessage::Mempool(out), network);
+                    let _ = send_payload(&mut stream, &out, network);
                 }
                 P2pMessage::Tip { .. } | P2pMessage::Mempool(_) => {}
                 P2pMessage::Ack(_) => {}
@@ -1556,6 +1709,224 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         panic!("test node did not start on {addr}");
+    }
+
+    #[test]
+    fn encoded_page_matches_native_wire_envelope() {
+        let block = Blockchain::init_canonical_genesis(NET).blocks.remove(0);
+        let wire = encode_page("Blocks", [&block].into_iter(), MAX_RESPONSE_BYTES);
+        assert_eq!(wire, serde_json::to_vec(&P2pMessage::Blocks(vec![block])).unwrap());
+        let empty = encode_page("Mempool", std::iter::empty::<&Transaction>(), MAX_RESPONSE_BYTES);
+        assert_eq!(empty, serde_json::to_vec(&P2pMessage::Mempool(vec![])).unwrap());
+    }
+
+    #[test]
+    fn relay_queue_payload_matches_legacy_and_budget_releases() {
+        let block = Blockchain::init_canonical_genesis(NET).blocks.remove(0);
+        let expected = serde_json::to_vec(&P2pMessage::NewBlock(block.clone())).unwrap();
+        let (handle, receiver) = relay_channel();
+        assert!(handle.relay_block(&block));
+        let job = receiver.rx.try_recv().unwrap();
+        assert_eq!(job.payload, expected);
+        let usage = handle.queue_usage();
+        assert_eq!(usage.1, 1); // in flight is counted
+        assert!(usage.0 >= expected.len());
+        drop(job);
+        assert_eq!(handle.queue_usage(), (0, 0, 0));
+        for _ in 0..RELAY_QUEUE_CAPACITY {
+            assert!(handle.relay_block(&block));
+        }
+        assert!(!handle.relay_block(&block));
+        assert!(handle.queue_usage().0 <= RELAY_BYTES_BUDGET);
+        drop(receiver);
+        assert_eq!(handle.queue_usage(), (0, 0, 1));
+        assert!(!handle.relay_block(&block));
+        assert_eq!(handle.queue_usage(), (0, 0, 2));
+    }
+
+    #[test]
+    fn tx_burst_cannot_consume_reserved_block_slot_or_bytes() {
+        let block = Blockchain::init_canonical_genesis(NET).blocks.remove(0);
+        let tx = &block.transactions[0];
+        let (handle, receiver) = relay_channel();
+        // Direct transport fixture only; no coinbase is submitted to a ledger.
+        for _ in 0..RELAY_TX_QUEUE_CAPACITY {
+            assert!(handle.relay_tx(tx));
+        }
+        assert!(!handle.relay_tx(tx));
+        let (bytes, jobs, _) = handle.queue_usage();
+        assert_eq!(jobs, RELAY_QUEUE_CAPACITY - 1);
+        assert!(bytes <= RELAY_BYTES_BUDGET - MAX_MESSAGE_BYTES);
+        assert!(handle.relay_block(&block));
+        assert_eq!(handle.queue_usage().1, RELAY_QUEUE_CAPACITY);
+        drop(receiver);
+        assert_eq!(handle.queue_usage(), (0, 0, 1));
+
+        // Repeat public genesis outputs for a larger transport-only message,
+        // never submit that synthetic transaction to a ledger. Ensure byte
+        // admission (not the job-count cap) reached the transaction reserve.
+        let mut large = tx.clone();
+        let threshold = RELAY_TX_BYTES_BUDGET / RELAY_TX_QUEUE_CAPACITY;
+        while encode_message(&BorrowedGossip::NewTx(&large)).unwrap().len() <= threshold {
+            let more = large.outputs.clone();
+            assert!(!more.is_empty());
+            large.outputs.extend(more);
+        }
+        let (handle, receiver) = relay_channel();
+        let mut accepted = 0;
+        while handle.relay_tx(&large) {
+            accepted += 1;
+            assert!(accepted < RELAY_TX_QUEUE_CAPACITY);
+        }
+        assert!(accepted > 0);
+        let (bytes, jobs, _) = handle.queue_usage();
+        assert_eq!(jobs, accepted);
+        assert!(bytes <= RELAY_BYTES_BUDGET - MAX_MESSAGE_BYTES);
+        let mut large_block = block.clone();
+        large_block.transactions = vec![tx.clone(); 4800];
+        assert!(handle.relay_block(&large_block));
+        assert!(handle.queue_usage().0 <= RELAY_BYTES_BUDGET);
+        drop(receiver);
+        assert_eq!(handle.queue_usage(), (0, 0, 1));
+    }
+
+    #[test]
+    fn relay_queue_byte_bound_rejects_and_recovers() {
+        let mut block = Blockchain::init_canonical_genesis(NET).blocks.remove(0);
+        block.transactions = vec![block.transactions[0].clone(); 4800];
+        let (handle, receiver) = relay_channel();
+        let frame = serde_json::to_vec(&P2pMessage::NewBlock(block.clone())).unwrap();
+        let limit = RELAY_BYTES_BUDGET / frame.len();
+        assert!(limit < RELAY_QUEUE_CAPACITY);
+        for _ in 0..limit { assert!(handle.relay_block(&block)); }
+        assert!(!handle.relay_block(&block));
+        assert!(handle.queue_usage().0 <= RELAY_BYTES_BUDGET);
+        drop(receiver.rx.try_recv().unwrap());
+        assert!(handle.relay_block(&block));
+        drop(receiver);
+        assert_eq!(handle.queue_usage(), (0, 0, 1));
+    }
+
+    #[test]
+    fn relay_timeout_has_one_absolute_ack_deadline() {
+        let block = Blockchain::init_canonical_genesis(NET).blocks.remove(0);
+        let payload = encode_message(&BorrowedGossip::NewBlock(&block)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(matches!(read_message(&mut stream, NET).unwrap(), P2pMessage::NewBlock(_)));
+            thread::sleep(Duration::from_millis(250));
+            let _ = send_message(&mut stream, &P2pMessage::Ack("block accepted".into()), NET);
+        });
+        let start = Instant::now();
+        assert!(relay_encoded(&addr, &payload, true, NET, Duration::from_secs(1), Duration::from_millis(60)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn client_reports_peer_rejection_as_error_without_protocol_change() {
+        let block = Blockchain::init_canonical_genesis(NET).blocks.remove(0);
+        for (ack, success) in [("block accepted", true), ("block already known", true),
+                               ("rejected: stale work", false), ("tx accepted", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let peer = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert!(matches!(read_message(&mut stream, NET).unwrap(), P2pMessage::NewBlock(_)));
+                send_message(&mut stream, &P2pMessage::Ack(ack.into()), NET).unwrap();
+            });
+            assert_eq!(broadcast_block(&addr, &block, NET).is_ok(), success);
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn relay_dispatch_recovers_after_flaky_peer_and_keeps_rejecting_peer() {
+        // Three ordinary loopback mock peers exercise the real relay dispatcher.
+        // Payload is the public genesis fixture, never appended to a mock ledger.
+        let chain = Blockchain::init_canonical_genesis(NET);
+        let block = chain.blocks[0].clone();
+        let storage = temp_storage("relay-flaky");
+        storage.save_chain(&chain).unwrap();
+        let tip = P2pMessage::Tip {
+            height: chain.height(),
+            hash_hex: block.hash_hex(),
+            chainwork_hex: chain.total_chainwork().to_hex(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut peers = Vec::new();
+        let mut mock_threads = Vec::new();
+        let mut seen = Vec::new();
+        // Mode 0: accepts, mode 1: a reachable peer that rejects this block,
+        // mode 2: first connection lost, later connections accept.
+        for mode in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            peers.push(listener.local_addr().unwrap().to_string());
+            let count = Arc::new(AtomicUsize::new(0));
+            seen.push(Arc::clone(&count));
+            let (stop, tip) = (Arc::clone(&stop), tip.clone());
+            mock_threads.push(thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2)); continue;
+                        }
+                        Err(e) => panic!("mock peer accept: {e}"),
+                    };
+                    let msg = match read_message_with_header_timeout(&mut stream, NET, Duration::from_secs(1)) {
+                        Ok(msg) => msg,
+                        Err(_) => continue,
+                    };
+                    let response = match msg {
+                        P2pMessage::NewBlock(_) => {
+                            let n = count.fetch_add(1, Ordering::AcqRel);
+                            if mode == 2 && n == 0 { continue; }
+                            P2pMessage::Ack(if mode == 1 { "rejected: stale work" } else { "block accepted" }.into())
+                        }
+                        P2pMessage::Version { .. } => P2pMessage::VerAck,
+                        P2pMessage::GetTip => tip.clone(),
+                        P2pMessage::GetMempool => P2pMessage::Mempool(vec![]),
+                        P2pMessage::GetAddr => P2pMessage::Addr(vec![]),
+                        _ => P2pMessage::Ack("mock peer".into()),
+                    };
+                    let _ = send_message(&mut stream, &response, NET);
+                }
+            }));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (handle, receiver) = relay_channel();
+        let shared = Arc::new(Mutex::new(chain));
+        let worker_handle = handle.clone();
+        thread::spawn(move || {
+            run_node_on_listener(listener, None, peers, storage, shared, worker_handle, receiver).unwrap();
+        });
+        let wait_until = |predicate: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !predicate() {
+                assert!(Instant::now() < deadline, "relay did not finish in time");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_until(&|| handle.worker_alive());
+        assert!(handle.relay_block(&block));
+        wait_until(&|| handle.queue_usage().1 == 0);
+        assert_eq!(seen.iter().map(|c| c.load(Ordering::Acquire)).collect::<Vec<_>>(), vec![1, 1, 1]);
+        // A valid rejection is not a transport failure: that peer remains in
+        // immediate rotation. A lost connection gets a short backoff.
+        assert!(handle.relay_block(&block));
+        wait_until(&|| handle.queue_usage().1 == 0);
+        assert_eq!(seen.iter().map(|c| c.load(Ordering::Acquire)).collect::<Vec<_>>(), vec![2, 2, 1]);
+        thread::sleep(Duration::from_millis(2100));
+        assert!(handle.relay_block(&block));
+        wait_until(&|| handle.queue_usage().1 == 0);
+        assert_eq!(seen.iter().map(|c| c.load(Ordering::Acquire)).collect::<Vec<_>>(), vec![3, 3, 2]);
+        assert_eq!(handle.queue_usage(), (0, 0, 0));
+        stop.store(true, Ordering::Release);
+        for mock in mock_threads { mock.join().unwrap(); }
     }
 
     #[test]

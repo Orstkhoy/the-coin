@@ -15,10 +15,22 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: "1.100.1"
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Test complete release and promotion gates
+        run: |
+          python3 -B .github/scripts/test_verify_release_assets.py
+          python3 -B .github/scripts/test_release_promotion.py
+          python3 -B .github/scripts/test_release_refs.py
+          python3 -B .github/scripts/test_native_upgrade_report.py
+          python3 .github/scripts/verify_release_identity.py
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
+      - name: Build Linux release binaries
+        run: cargo build --release --locked --bins
+      - name: Smoke exact optimized desktop binaries
+        run: python3 tests/desktop_release_smoke.py
       - name: Run Rust clippy
         run: cargo clippy --workspace --all-targets --locked
       - name: Verify docker-compose.yml CLI flags match the-coin serve --help
@@ -39,6 +51,69 @@ jobs:
               exit 1
             }
           done
+
+  desktop-nonlinux:
+    name: Native desktop QA (${{ matrix.os }} / ${{ matrix.runner_arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            runner_arch: X64
+          - os: macos-latest
+            runner_arch: ARM64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # pinned action
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Require actual target runner architecture
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.runner_arch }}
+        run: test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+      - name: Run native workspace tests
+        run: cargo test --workspace --locked
+      - name: Build native release binaries
+        run: cargo build --release --locked --bins
+      - name: Smoke exact optimized desktop binaries
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1; then python3 tests/desktop_release_smoke.py; else python tests/desktop_release_smoke.py; fi
+
+  docker:
+    name: Container build and non-secret isolated startup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build exact runtime image
+        run: docker build --pull --tag the-coin-ci-local "${GITHUB_WORKSPACE}"
+      - name: Test non-root init and verify without network
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --entrypoint /bin/sh the-coin-ci-local -ec '
+            test "$(id -u)" = 10001
+            the-coin --network regtest --data-dir /data init
+            the-coin --network regtest --data-dir /data verify
+          '
+      - name: Test actual container entrypoint and health without network
+        run: |
+          set -euo pipefail
+          cid=$(docker run --detach --network none the-coin-ci-local --network regtest serve --p2p-listen 127.0.0.1:8333 --web-listen 127.0.0.1:8080)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if docker exec "$cid" curl -fsS http://127.0.0.1:8080/api/health > health.json 2>/dev/null; then
+              jq -e '.ready == true and .mode == "node"' health.json
+              docker exec "$cid" curl -fsS http://127.0.0.1:8080/api/status > status.json
+              jq -e '.height == 0 and .network == "Regtest"' status.json
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$cid"
+          exit 1
 
   android:
     runs-on: ubuntu-latest
@@ -67,14 +142,19 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: mobile/package-lock.json
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # pinned action
+        with:
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: mobile/core
+      - name: Test desktop UI contracts
+        run: node tests/desktop_ui_contracts.js
       - name: Install Mobile dependencies and typecheck
         working-directory: mobile
         run: |
           npm ci
           npm run typecheck
+          npm run test:ui
       - name: Run Mobile Rust core tests
         run: cargo test --locked --manifest-path mobile/core/Cargo.toml

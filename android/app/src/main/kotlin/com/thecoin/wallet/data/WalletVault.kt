@@ -47,7 +47,34 @@ data class VaultData(
     val hdPassphrase: String = "",
     val nextHdIndex: Int = 0,
     val wallets: List<LocalWallet> = emptyList(),
-)
+) {
+    fun matchesHdRoot(mnemonic: String, passphrase: String): Boolean =
+        hdMnemonic != null && Bip39.normalize(hdMnemonic) == Bip39.normalize(mnemonic) &&
+            Bip39.normalizePassphrase(hdPassphrase) == Bip39.normalizePassphrase(passphrase)
+}
+
+// Earlier releases could retain keys derived from a different BIP39 passphrase while
+// replacing the master passphrase. Keep every key, but never label an unrelated key
+// as recoverable from the current seed. This also handles old malformed HD metadata.
+private fun VaultData.reconcileHdOwnership(): VaultData {
+    val master = hdMnemonic?.let { mnemonic ->
+        runCatching { ExtendedKey.fromSeed(Bip39.mnemonicToSeed(Bip39.validate(mnemonic).getOrThrow(), hdPassphrase)) }.getOrNull()
+    }
+    val reconciled = wallets.map { w ->
+        if (w.hdIndex == null && w.derivationPath == null) return@map w
+        val path = w.hdIndex?.takeIf { it in 0 until Int.MAX_VALUE }?.let { "${w.typeEnum().pathPrefix}/$it" }
+        val matches = master != null && path != null && w.derivationPath == path &&
+            w.addressType in listOf("LEGACY", "SEGWIT") && runCatching {
+                val child = master.derivePath(path)
+                child.key32.toHex().equals(w.privateKeyHex, ignoreCase = true) &&
+                    CoinAddress.addressFromPubKey(CryptoUtils.publicKeyCompressed(child.key32), w.typeEnum()) == w.address
+            }.getOrDefault(false)
+        if (matches) w else w.copy(derivationPath = null, hdIndex = null)
+    }
+    val minimumNextIndex = reconciled.mapNotNull { it.hdIndex }.maxOrNull()?.let { it + 1 } ?: 0
+    return copy(wallets = reconciled, nextHdIndex = maxOf(0, nextHdIndex, minimumNextIndex))
+}
+
 
 @Serializable
 private data class EncryptedEnvelope(
@@ -77,6 +104,7 @@ class WalletVault(
     private val allowPlaintextForTest: Boolean = false,
 ) {
     companion object {
+        const val REPLACE_ROOT_WARNING = "A different HD recovery phrase or BIP-39 passphrase is already set. Confirm replace to use the new root. Existing wallet keys will be retained as independent keys; the new phrase will NOT recover them. Export their private keys separately."
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEYSTORE_ALIAS = "the_coin_wallet_vault_aes256_gcm"
         private const val CURRENT_ENVELOPE_VERSION = 1
@@ -93,11 +121,25 @@ class WalletVault(
     @Synchronized
     fun exists(): Boolean = vaultFile.exists()
 
+    /** Distinguish an intentionally empty wallet from an unreadable persisted vault. */
+    private fun readEnvelope(): EncryptedEnvelope {
+        val env = json.decodeFromString<EncryptedEnvelope>(vaultFile.readText())
+        require(!(env.encrypted && env.keystoreEncrypted)) { "Invalid wallet vault envelope: conflicting encryption modes" }
+        if (env.encrypted || env.keystoreEncrypted) {
+            require(env.plain == null && !env.ivHex.isNullOrBlank() && !env.ciphertextHex.isNullOrBlank() &&
+                (!env.encrypted || !env.saltHex.isNullOrBlank())) { "Invalid wallet vault envelope: incomplete encrypted payload" }
+        } else {
+            require(env.plain != null && env.saltHex == null && env.ivHex == null && env.ciphertextHex == null &&
+                env.kdfIterations == null) { "Invalid wallet vault envelope: missing or conflicting plaintext payload" }
+        }
+        return env
+    }
+
     @Synchronized
     fun isEncrypted(): Boolean {
         if (!vaultFile.exists()) return false
         return runCatching {
-            json.decodeFromString<EncryptedEnvelope>(vaultFile.readText()).encrypted
+            readEnvelope().encrypted
         }.getOrDefault(true)
     }
 
@@ -112,22 +154,29 @@ class WalletVault(
             cachedData = empty
             return empty
         }
-        val env = json.decodeFromString<EncryptedEnvelope>(vaultFile.readText())
+        val env = readEnvelope()
         val data = when {
             env.encrypted -> {
                 val pass = cachedPassphrase ?: error("Vault is locked — enter your passphrase to unlock")
                 decrypt(env, pass).data
             }
             env.keystoreEncrypted -> decryptWithKeystore(env)
-            else -> env.plain ?: VaultData()
+            else -> requireNotNull(env.plain) { "Wallet vault payload is missing" }
         }
-        cachedData = data
-        return data
+        val reconciled = data.reconcileHdOwnership()
+        cachedData = reconciled
+        return reconciled
     }
 
     @Synchronized
     fun save(data: VaultData) {
         val pass = cachedPassphrase
+        if (vaultFile.exists()) {
+            val env = readEnvelope()
+            require(!env.encrypted || pass != null) { "Vault is locked — refusing to overwrite it" }
+            // A structurally valid but unreadable Keystore vault is still existing wallet data.
+            if (cachedData == null) load()
+        }
         if (pass != null) {
             saveWithPassphrase(data, pass)
             return
@@ -195,7 +244,7 @@ class WalletVault(
         if (!isEncrypted()) return true
         if (passphrase.isEmpty()) return false
         return runCatching {
-            val env = json.decodeFromString<EncryptedEnvelope>(vaultFile.readText())
+            val env = readEnvelope()
             decrypt(env, passphrase)
             true
         }.getOrDefault(false)
@@ -205,7 +254,7 @@ class WalletVault(
     fun unlock(passphrase: String): VaultData {
         require(passphrase.isNotEmpty()) { "Enter your vault passphrase" }
         if (!isEncrypted()) return load()
-        val env = json.decodeFromString<EncryptedEnvelope>(vaultFile.readText())
+        val env = readEnvelope()
         val iterations = env.kdfIterations ?: LEGACY_PBKDF2_ITERATIONS
         require(iterations in MIN_PBKDF2_ITERATIONS..MAX_PBKDF2_ITERATIONS) {
             "Unsupported vault KDF iteration count: $iterations"
@@ -215,13 +264,14 @@ class WalletVault(
         } catch (_: Exception) {
             error("Wrong passphrase — please check and try again")
         }
-        cachedPassphrase = passphrase
-        cachedData = result.data
-        // Upgrade legacy iteration counts or envelopes created without AAD authentication.
-        if (iterations < CURRENT_PBKDF2_ITERATIONS || !result.usedAad) {
-            saveWithPassphrase(result.data, passphrase)
+        val reconciled = result.data.reconcileHdOwnership()
+        // Complete any required durable migration before exposing the unlocked cache.
+        if (iterations < CURRENT_PBKDF2_ITERATIONS || !result.usedAad || reconciled != result.data) {
+            saveWithPassphrase(reconciled, passphrase)
         }
-        return result.data
+        cachedPassphrase = passphrase
+        cachedData = reconciled
+        return reconciled
     }
 
     @Synchronized
@@ -237,9 +287,14 @@ class WalletVault(
         bip39Passphrase: String = "",
     ): Pair<String, LocalWallet> {
         val current = load()
+        require(current.hdMnemonic == null || bip39Passphrase.isEmpty() ||
+            current.matchesHdRoot(current.hdMnemonic, bip39Passphrase)) {
+            "An HD seed already exists. Restore its recovery phrase to change its BIP-39 passphrase."
+        }
         val phrase = current.hdMnemonic ?: Bip39.generateMnemonic(12)
         val effectivePassphrase = if (current.hdMnemonic == null) bip39Passphrase else current.hdPassphrase
-        val updated = current.copy(hdMnemonic = phrase, hdPassphrase = effectivePassphrase)
+        val updated = current.copy(hdMnemonic = phrase, hdPassphrase = effectivePassphrase,
+            nextHdIndex = if (current.hdMnemonic == null) 0 else current.nextHdIndex)
         val (nextData, wallet) = deriveNext(updated, label, CoinAddress.AddressType.SEGWIT)
         save(nextData)
         return phrase to wallet
@@ -279,27 +334,29 @@ class WalletVault(
         discovered: List<Pair<CoinAddress.AddressType, Int>> = emptyList(),
         bip39Passphrase: String = "",
         replaceExisting: Boolean = false,
+        expectedCurrent: VaultData? = null,
     ): VaultData {
         val normalized = Bip39.validate(mnemonic).getOrThrow()
         val seed = Bip39.mnemonicToSeed(normalized, bip39Passphrase)
         val master = ExtendedKey.fromSeed(seed)
 
         val current = load()
-        val replacingSeed = current.hdMnemonic != null && current.hdMnemonic != normalized
+        require(expectedCurrent == null || current == expectedCurrent) {
+            "The vault changed during recovery. No wallets were changed; try again."
+        }
+        val replacingSeed = current.hdMnemonic != null && !current.matchesHdRoot(normalized, bip39Passphrase)
         if (replacingSeed && !replaceExisting) {
-            throw IllegalStateException(
-                "An HD seed already exists in this vault. Confirm replace to overwrite it.",
-            )
+            throw IllegalStateException(REPLACE_ROOT_WARNING)
         }
 
-        // Preserve non-HD imported wallets when replacing an existing HD seed so two seeds never mix.
-        val baseWallets = if (replacingSeed && replaceExisting) {
-            current.wallets.filter { it.hdIndex == null }
+        // Never discard local keys on seed replacement. Previous HD keys become
+        // independent wallets, which must be backed up individually.
+        val baseWallets = if (replacingSeed) {
+            current.wallets.map { it.copy(derivationPath = null, hdIndex = null) }
         } else {
             current.wallets
         }
-        val existingByAddr = baseWallets.associateBy { it.address }.toMutableMap()
-        val ordered = baseWallets.toMutableList()
+        val ordered = baseWallets.associateBy { it.address }.toMutableMap()
 
         val targets = if (discovered.isEmpty()) {
             listOf(CoinAddress.AddressType.SEGWIT to 0)
@@ -309,23 +366,24 @@ class WalletVault(
 
         var maxIdx = if (replacingSeed && replaceExisting) 0 else current.nextHdIndex
         for ((type, idx) in targets) {
+            require(idx >= 0 && idx < Int.MAX_VALUE) { "Invalid recovery index" }
             val path = "${type.pathPrefix}/$idx"
             val child = master.derivePath(path)
             val pub = CryptoUtils.publicKeyCompressed(child.key32)
             val addr = CoinAddress.addressFromPubKey(pub, type)
-            if (!existingByAddr.containsKey(addr)) {
-                val w = LocalWallet(
-                    label = if (idx == 0 && ordered.isEmpty()) "Main Wallet" else "Recovered ${type.label} #$idx",
-                    address = addr,
-                    addressType = type.name,
-                    privateKeyHex = child.key32.toHex(),
-                    publicKeyHex = pub.toHex(),
-                    derivationPath = path,
-                    hdIndex = idx,
-                )
-                existingByAddr[addr] = w
-                ordered.add(w)
+            val existing = ordered[addr]
+            require(existing == null || existing.privateKeyHex.equals(child.key32.toHex(), ignoreCase = true)) {
+                "Existing wallet key differs from the recovered address. No wallets were changed."
             }
+            ordered[addr] = LocalWallet(
+                label = existing?.label ?: if (idx == 0 && ordered.isEmpty()) "Main Wallet" else "Recovered ${type.label} #$idx",
+                address = addr,
+                addressType = type.name,
+                privateKeyHex = child.key32.toHex(),
+                publicKeyHex = pub.toHex(),
+                derivationPath = path,
+                hdIndex = idx,
+            )
             if (idx + 1 > maxIdx) maxIdx = idx + 1
         }
 
@@ -333,7 +391,7 @@ class WalletVault(
             hdMnemonic = normalized,
             hdPassphrase = bip39Passphrase,
             nextHdIndex = maxIdx,
-            wallets = ordered.sortedWith(compareBy({ it.hdIndex ?: Int.MAX_VALUE }, { it.address })),
+            wallets = ordered.values.sortedWith(compareBy({ it.hdIndex ?: Int.MAX_VALUE }, { it.address })),
         )
         save(next)
         return next
@@ -394,27 +452,44 @@ class WalletVault(
         label: String?,
         type: CoinAddress.AddressType,
     ): Pair<VaultData, LocalWallet> {
-        val phrase = requireNotNull(data.hdMnemonic)
+        val phrase = Bip39.validate(requireNotNull(data.hdMnemonic)).getOrThrow()
+        require(data.nextHdIndex in 0 until Int.MAX_VALUE) { "No further HD indices are available" }
         val master = ExtendedKey.fromSeed(Bip39.mnemonicToSeed(phrase, data.hdPassphrase))
-        val idx = data.nextHdIndex
-        val path = "${type.pathPrefix}/$idx"
-        val child = master.derivePath(path)
-        val pub = CryptoUtils.publicKeyCompressed(child.key32)
-        val addr = CoinAddress.addressFromPubKey(pub, type)
-        val w = LocalWallet(
-            label = label?.trim()?.takeIf { it.isNotEmpty() } ?: "Wallet #${idx + 1}",
-            address = addr,
-            addressType = type.name,
-            privateKeyHex = child.key32.toHex(),
-            publicKeyHex = pub.toHex(),
-            derivationPath = path,
-            hdIndex = idx,
-        )
-        val next = data.copy(
-            nextHdIndex = idx + 1,
-            wallets = (data.wallets + w).sortedWith(compareBy({ it.hdIndex ?: Int.MAX_VALUE }, { it.address })),
-        )
-        return next to w
+        var idx = data.nextHdIndex
+        val wallets = data.wallets.toMutableList()
+        while (idx < Int.MAX_VALUE) {
+            val path = "${type.pathPrefix}/$idx"
+            val child = master.derivePath(path)
+            val pub = CryptoUtils.publicKeyCompressed(child.key32)
+            val addr = CoinAddress.addressFromPubKey(pub, type)
+            val existingIndex = wallets.indexOfFirst { it.address == addr }
+            if (existingIndex >= 0) {
+                // A former root's preserved independent key can belong to this root again.
+                // Reattach correct derivation metadata, but never add a duplicate address.
+                val existing = wallets[existingIndex]
+                require(existing.privateKeyHex.equals(child.key32.toHex(), ignoreCase = true)) {
+                    "Existing wallet key differs from the derived address"
+                }
+                wallets[existingIndex] = existing.copy(derivationPath = path, hdIndex = idx)
+                idx++
+                continue
+            }
+            val w = LocalWallet(
+                label = label?.trim()?.takeIf { it.isNotEmpty() } ?: "Wallet #${idx + 1}",
+                address = addr,
+                addressType = type.name,
+                privateKeyHex = child.key32.toHex(),
+                publicKeyHex = pub.toHex(),
+                derivationPath = path,
+                hdIndex = idx,
+            )
+            val next = data.copy(
+                nextHdIndex = idx + 1,
+                wallets = (wallets + w).sortedWith(compareBy({ it.hdIndex ?: Int.MAX_VALUE }, { it.address })),
+            )
+            return next to w
+        }
+        error("No further HD indices are available")
     }
 
     private fun getOrCreateKeystoreKey(): SecretKey? = runCatching {

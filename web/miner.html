@@ -504,7 +504,7 @@
           <div id="kpi-peak" class="kpi-sub mono">Peak: 0 H/s</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">Blocks Mined (Session)</div>
+          <div class="kpi-label">Blocks Saved Locally (Session)</div>
           <div id="kpi-blocks" class="kpi-val mono">0</div>
           <div id="kpi-earned" class="kpi-sub mono">+0.00000000 COIN</div>
         </div>
@@ -520,14 +520,14 @@
         </div>
       </div>
 
-      <!-- 24h Global Emission Ceiling & 10x Difficulty Throttle Meter -->
+      <!-- Rolling scheduled-subsidy threshold and difficulty multiplier -->
       <div class="card" style="margin-bottom: 18px; padding: 14px 18px;">
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 8px;">
           <div>
-            <strong style="font-size: 0.88rem;">24-Hour Global Emission Ceiling</strong>
-            <span id="emission-meta" class="card-sub mono" style="margin-left: 8px;">Mined 24h: 0.00000000 / 15.00000000 COIN · All-time: 0.00000000 COIN</span>
+            <strong style="font-size: 0.88rem;">24-Hour Scheduled Subsidy Threshold</strong>
+            <span id="emission-meta" class="card-sub mono" style="margin-left: 8px;">Scheduled subsidy: — · Threshold: — · All-time scheduled: —</span>
           </div>
-          <span id="emission-throttle-pill" class="pill pill-green">1x NORMAL SPEED</span>
+          <span id="emission-throttle-pill" class="pill pill-green">1x DIFFICULTY</span>
         </div>
         <div class="balance-bar-track" style="height: 8px;">
           <div id="emission-bar-fill" class="balance-seg-avail" style="width: 0%;"></div>
@@ -886,7 +886,7 @@
             <h2>Synced Blockchain Tip (Latest 20 Blocks)</h2>
             <p class="card-sub">Stored locally in ACID <code>chain.redb</code> and synchronized incrementally with the seed node.</p>
           </div>
-          <span id="blocks-circulating" class="pill mono">0 COIN circulating</span>
+          <span id="blocks-circulating" class="pill mono">0 COIN in UTXOs</span>
         </div>
         <div class="table-wrap">
           <table>
@@ -954,10 +954,12 @@
           <input id="restore-bip39-pass" name="bip39_passphrase" type="password" autocomplete="off"
                  placeholder="Leave blank if your seed does not use a passphrase" />
         </div>
-        <label id="restore-overwrite-wrap" class="check-row" style="display:flex;align-items:flex-start;gap:8px;font-size:0.82rem;color:var(--soft);" hidden>
-          <input id="restore-overwrite-chk" type="checkbox" style="margin-top:2px;width:auto;" />
-          <span>Replace my existing HD seed (make sure you have backed it up first!)</span>
-        </label>
+        <div class="field">
+          <label for="restore-scan-min">Minimum indices to scan (1–10,000)</label>
+          <input id="restore-scan-min" type="number" min="1" max="10000" step="1" value="60" required />
+          <span class="hint">Scans supported SegWit, Taproot and Legacy receive/change paths until 20 unused global indices after the minimum. Increase the range if you previously created many unused addresses. Higher indices can remain undiscovered.</span>
+        </div>
+        <p id="restore-existing-note" style="font-size:0.82rem;color:var(--soft);" hidden>This vault already has a recovery root. Recover using the same phrase and BIP39 passphrase, or start the miner with a fresh --data-dir for a different root. Existing independent keys are preserved.</p>
         <button id="btn-restore-submit" type="submit" class="btn btn-primary">Log In &amp; Recover Balances</button>
       </form>
 
@@ -1255,12 +1257,8 @@
 
       function openImportModal() {
         document.getElementById("import-error").hidden = true;
-        const overwriteWrap = document.getElementById("restore-overwrite-wrap");
-        const overwriteChk = document.getElementById("restore-overwrite-chk");
         const hasHd = Boolean(lastState && lastState.hd_enabled);
-        overwriteWrap.hidden = !hasHd;
-        overwriteChk.checked = false;
-        overwriteChk.required = hasHd;
+        document.getElementById("restore-existing-note").hidden = !hasHd;
         document.getElementById("dlg-import").showModal();
       }
 
@@ -1734,7 +1732,7 @@
         const tbody = document.getElementById("blocks-tbody");
         tbody.textContent = "";
         document.getElementById("blocks-circulating").textContent =
-          `${state.circulating_formatted} (${state.circulating_pct.toFixed(4)}%)`;
+          `${state.circulating_formatted} in UTXOs (${state.circulating_pct.toFixed(4)}% of max)`;
 
         for (const b of state.recent_blocks || []) {
           const tr = document.createElement("tr");
@@ -1831,7 +1829,7 @@
         document.getElementById("kpi-peak").textContent = `Peak: ${formatHashrate(m.peak_hashrate_hps)}`;
         document.getElementById("spark-latest").textContent = formatHashrate(m.hashrate_hps);
         document.getElementById("kpi-blocks").textContent = formatInt(m.blocks_found);
-        document.getElementById("kpi-earned").textContent = `+${m.reward_earned_formatted}`;
+        document.getElementById("kpi-earned").textContent = "Candidate rewards: " + m.reward_earned_formatted;
         document.getElementById("kpi-hashes").textContent = formatInt(m.hashes_total);
         document.getElementById("kpi-target").textContent = `Next: #${formatInt(m.running ? m.target_height : s.height + 1)}`;
         document.getElementById("kpi-diff").textContent = Number(s.difficulty || 1).toFixed(2);
@@ -1842,17 +1840,17 @@
         if (s.emission) {
           const em = s.emission;
           document.getElementById("emission-meta").textContent =
-            `Mined 24h: ${em.mined_24h_formatted} / ${em.ceiling_24h_formatted} (${Number(em.ceiling_pct || 0).toFixed(1)}%) · All-time: ${em.total_mined_formatted}`;
+            `Scheduled 24h: ${em.mined_24h_formatted} / threshold ${em.ceiling_24h_formatted} (${Number(em.ceiling_pct || 0).toFixed(1)}%) · All-time scheduled: ${em.total_mined_formatted}`;
           const fill = document.getElementById("emission-bar-fill");
           fill.style.width = `${Math.min(Number(em.ceiling_pct || 0), 100)}%`;
           fill.className = em.throttled ? "balance-seg-pending-out" : Number(em.ceiling_pct || 0) >= 80 ? "balance-seg-immature" : "balance-seg-avail";
           const emPill = document.getElementById("emission-throttle-pill");
           if (em.throttled) {
             const mins = Math.max(1, Math.ceil((em.cooldown_secs || 0) / 60));
-            emPill.textContent = `${em.throttle_factor}x THROTTLE ACTIVE (~${mins}m cooldown)`;
+            emPill.textContent = `${em.throttle_factor}x DIFFICULTY (~${mins}m tip-time to earliest expiry; not guaranteed release)`;
             emPill.className = "pill pill-red";
           } else {
-            emPill.textContent = "1x NORMAL SPEED";
+            emPill.textContent = "1x DIFFICULTY";
             emPill.className = "pill pill-green";
           }
         }
@@ -1923,7 +1921,10 @@
 
       const lastRenderSigs = { wallets: "", activity: "", blocks: "", logs: "" };
       let pollFailures = 0;
+      let pollInFlight = false;
       async function poll() {
+        if (pollInFlight) return;
+        pollInFlight = true;
         try {
           const state = await api("/api/state");
           pollFailures = 0;
@@ -1935,6 +1936,8 @@
             document.getElementById("disconnected-banner").hidden = false;
           }
           console.error("Poll error:", err);
+        } finally {
+          pollInFlight = false;
         }
       }
 
@@ -2110,7 +2113,7 @@
             payload.passphrase = passphrase;
           }
           const res = await api("/api/wallets/export", "POST", payload);
-          showSecretModal("BIP39 HD Recovery Phrase", res.mnemonic, "Write these 12/24 words down in order and keep them offline.");
+          showSecretModal("BIP39 HD Recovery Phrase", res.mnemonic, "Keep these words and any separate BIP39 passphrase offline. Independent imported and random keys are not recoverable from this phrase; also back up wallets.json securely.");
         } catch (err) {
           toast(err.message, "err");
         }
@@ -2122,12 +2125,12 @@
         if (!secretVal) return;
         const payload = {
           app: "the-coin-miner",
-          version: "0.8.5",
+          version: "0.8.6",
           network: (lastState && lastState.network) || "mainnet",
           exported_at: new Date().toISOString(),
           kind: titleVal,
           secret: secretVal,
-          note: "Keep this file offline and private. Anyone with this secret controls your COIN."
+          note: "Plaintext secret export only, not a complete wallet backup. Keep this file offline and private. A BIP39 passphrase and independent imported/random keys require their own backup; preserve wallets.json securely."
         };
         const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
         const url = URL.createObjectURL(blob);
@@ -2138,7 +2141,7 @@
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
-        toast("Saved wallet backup JSON file", "ok");
+        toast("Saved plaintext secret export (not a full wallet backup)", "warn");
       });
 
       const memoInput = document.getElementById("send-memo");
@@ -2171,16 +2174,12 @@
         errBox.hidden = true;
         const mnemonic = document.getElementById("restore-mnemonic").value.trim();
         const bip39Pass = document.getElementById("restore-bip39-pass").value;
-        const hasHd = Boolean(lastState && lastState.hd_enabled);
-        const replaceExisting = document.getElementById("restore-overwrite-chk").checked;
-        if (hasHd && !replaceExisting) {
-          errBox.textContent = "Please confirm that you want to replace your existing HD seed.";
-          errBox.hidden = false;
-          return;
+        const minScanIndices = Number(document.getElementById("restore-scan-min").value);
+        if (!Number.isInteger(minScanIndices) || minScanIndices < 1 || minScanIndices > 10000) {
+          errBox.textContent = "Enter a scan minimum from 1 to 10,000."; errBox.hidden = false; return;
         }
-        const payload = { mnemonic };
+        const payload = { mnemonic, min_scan_indices: minScanIndices };
         if (bip39Pass) payload.bip39_passphrase = bip39Pass;
-        if (hasHd && replaceExisting) payload.replace_existing = true;
 
         btn.disabled = true;
         try {
@@ -2188,7 +2187,7 @@
           e.target.reset();
           document.getElementById("dlg-import").close();
           toast(
-            `Logged in! Recovered ${res.discovered_count || 0} active address(es) (${res.total_wallets || 1} wallet ready).`,
+            "Recovery scanned " + res.scanned_indices + " indices across supported paths; found " + (res.discovered_count || 0) + " active addresses, " + (res.total_wallets || 0) + " stored. Higher indices may remain undiscovered.",
             "ok"
           );
           await poll();
@@ -2334,7 +2333,7 @@
 
       for (const r of document.querySelectorAll('input[name="fee_preset"]')) {
         r.addEventListener("change", () => {
-          document.getElementById("send-fixed-fee-wrap").hidden = r.value !== "fixed";
+          document.getElementById("send-fixed-fee-wrap").hidden = sweepChk.checked || r.value !== "fixed";
         });
       }
 
@@ -2377,9 +2376,6 @@
       document.getElementById("send-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         const payload = buildSendPayload();
-        if (!confirm(`Sign and broadcast transaction?\n\nTo: ${payload.to}\nAmount: ${payload.amount} COIN\nFee: ${payload.fee} COIN`)) {
-          return;
-        }
         const btn = document.getElementById("btn-send-submit");
         const errBox = document.getElementById("send-error");
         const outBox = document.getElementById("send-result");
@@ -2387,14 +2383,23 @@
         errBox.hidden = true;
         outBox.hidden = true;
         try {
-          const res = await api("/api/send", "POST", payload);
-          const ackLine = res.peer_ack
-            ? `${res.peer_accepted ? "Accepted by peer" : "Peer warning"}: ${res.peer_ack}`
-            : "Queued in local mempool";
-          outBox.textContent =
-            `Broadcasted!\nTXID: ${res.txid}\nSent: ${res.sent_formatted} · Fee: ${res.fee_formatted} (${res.vsize} vB)\n${ackLine}`;
+          const pv = await api("/api/send/preview", "POST", payload);
+          if (!Number.isSafeInteger(pv.sent_units) || !Number.isSafeInteger(pv.fee_units)
+              || !pv.recipient || !pv.sent_formatted || !pv.fee_formatted) {
+            throw new Error("Backend did not provide a complete transaction preview.");
+          }
+          if (!confirm("Sign and submit transaction?\n\nTo: " + pv.recipient + "\nAmount: " + pv.sent_formatted + "\nFee: " + pv.fee_formatted + " (" + pv.fee_rate + " sat/vB)\nTotal: " + pv.total_spend_formatted + "\nFrom: " + payload.from + "\nRBF: " + (payload.rbf ? "Enabled" : "Disabled") + "\nMemo: " + (payload.memo || "(none)"))) return;
+          const res = await api("/api/send", "POST", {
+            ...payload, approved_sent_units: pv.sent_units, approved_fee_units: pv.fee_units, approved_recipient: pv.recipient
+          });
+          const acknowledged = res.relay_status === "peer_acknowledged";
+          const relayLine = acknowledged ? "Peer acknowledged (not confirmed): " + res.peer_ack
+            : res.relay_status === "local_only" ? "Queued in local mempool only"
+            : "Queued locally; no peer acknowledgment: " + (res.peer_ack || "unknown");
+          outBox.textContent = "Transaction queued locally\nTXID: " + res.txid +
+            "\nSent: " + res.sent_formatted + " · Fee: " + res.fee_formatted + " (" + res.vsize + " vB)\n" + relayLine;
           outBox.hidden = false;
-          toast(res.peer_accepted ? "Transaction signed & accepted by network!" : "Signed locally (check peer warning)", res.peer_accepted ? "ok" : "err");
+          toast(acknowledged ? "Peer acknowledged transaction (not confirmed)" : relayLine, acknowledged ? "ok" : "warn");
           await poll();
         } catch (err) {
           errBox.textContent = err.message;
@@ -2407,6 +2412,8 @@
       bootstrapAuth().then(() => {
         poll();
         setInterval(() => { if (!document.hidden) poll(); }, 1000);
+        setInterval(() => { if (document.hidden && token) api("/api/heartbeat").catch(() => {}); }, 10000);
+        document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
       });
     })();
   </script>

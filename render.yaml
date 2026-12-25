@@ -6,7 +6,7 @@ services:
     name: the-coin-mainnet
     runtime: docker
     plan: free
-    healthCheckPath: /api/status
+    healthCheckPath: /api/health
     envVars:
       - key: PORT
         value: "8080"

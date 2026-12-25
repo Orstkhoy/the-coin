@@ -279,8 +279,15 @@ impl WalletStore {
             }
             None => generate_mnemonic(word_count)?,
         };
-        if let Some(ref mut old) = self.hd_mnemonic {
-            old.zeroize();
+        if let Some(existing) = self.hd_mnemonic.as_deref() {
+            if existing.split_whitespace().eq(phrase.split_whitespace())
+                && self.hd_passphrase == bip39_passphrase
+            {
+                return Ok(existing.to_string());
+            }
+            return Err(HdError::Mnemonic(
+                "an HD root already exists; restore a different seed or passphrase in a fresh data directory".into(),
+            ));
         }
         self.hd_passphrase.zeroize();
         self.hd_mnemonic = Some(phrase.clone());
@@ -462,6 +469,24 @@ mod tests {
         assert_eq!(legacy_w.xonly_pubkey_bytes().unwrap(), untweaked);
         let legacy_sig = legacy_w.sign_schnorr(&digest).unwrap();
         assert!(verify_schnorr(&untweaked, &digest, &legacy_sig));
+    }
+
+    #[test]
+    fn hd_restore_refuses_different_root_and_keeps_independent_keys_and_index() {
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let mut store = WalletStore::new();
+        let loose = store.try_create_wallet(None, AddressType::Segwit, Network::Regtest)
+            .unwrap().address.clone();
+        store.init_hd_seed_with_passphrase(Some(phrase.into()), 12, "first").unwrap();
+        let hd = store.derive_next_hd_wallet(None, AddressType::Taproot, Network::Regtest)
+            .unwrap().address.clone();
+        assert!(store.init_hd_seed_with_passphrase(Some(phrase.into()), 12, "other").is_err());
+        assert!(store.init_hd_seed(None, 12).is_err());
+        assert_eq!(store.hd_passphrase, "first");
+        assert_eq!(store.next_hd_index, 1);
+        assert!(store.wallets.contains_key(&loose) && store.wallets.contains_key(&hd));
+        assert_eq!(store.init_hd_seed_with_passphrase(Some(phrase.into()), 12, "first").unwrap(), phrase);
+        assert_eq!(store.next_hd_index, 1);
     }
 
     #[test]

@@ -28,6 +28,7 @@ import {
   inspectTx,
   isDeterministicRejection,
   Snapshot,
+  Submission,
 } from './explorer';
 import { ledger } from './ledger';
 import {
@@ -44,7 +45,16 @@ import {
   Txt,
   useColors,
 } from './ui';
-import { Config, keyFor, read, Receipt, write } from './vault';
+import {
+  addressSyncKey,
+  canSyncAddresses,
+  Config,
+  keyFor,
+  read,
+  Receipt,
+  write,
+} from './vault';
+import packageInfo from '../package.json';
 
 type Journal = { receive: number; change: number; receipts: Receipt[] };
 const initial: Journal = { receive: 0, change: 0, receipts: [] };
@@ -113,6 +123,7 @@ export function Wallet({
   const sendRateEdited = useRef(false);
 
   const [snap, setSnap] = useState<Snapshot>();
+  const [stale, setStale] = useState(false);
   const [reservedOps, setReservedOps] = useState<Set<string>>(new Set());
   const [addr, setAddr] = useState<Address>();
   const [verified, verify] = useState('');
@@ -137,11 +148,12 @@ export function Wallet({
   const [explorer, setExplorer] = useState(config.explorer);
   const [rpc, setRpc] = useState(config.rpc);
   const [rpcAuth, setRpcAuth] = useState(config.rpcAuth ?? '');
-  const [backup, setBackup] = useState('');
+  const [backup, setBackup] = useState<{ label: string; value: string }>();
   const [exportIndex, setExportIndex] = useState('0');
   const [change, setChange] = useState(false);
 
   const [newId, setNewId] = useState('');
+  const [submission, setSubmission] = useState<Submission>();
   const [lookup, setLookup] = useState('');
 
   const net = config.network;
@@ -192,10 +204,26 @@ export function Wallet({
     return reserved;
   };
 
-  const refresh = async () => {
+  const loadSnapshot = async (cfg: Config): Promise<Snapshot> => {
     guard();
-    const snapshot = await discover(config, acct(), fixed, alive);
-    guard();
+    if (!canSyncAddresses(cfg, profile)) {
+      throw new Error('Allow address sync with your configured explorer before using online wallet features.');
+    }
+    // Keep an earlier successful snapshot labeled stale until every local
+    // persistence/derivation step has also completed successfully.
+    setStale(true);
+    try {
+      const snapshot = await discover(cfg, acct(), fixed, alive);
+      guard();
+      return snapshot;
+    } catch (error) {
+      if (alive()) setStale(true);
+      throw error;
+    }
+  };
+
+  const refresh = async (cfg = config) => {
+    const snapshot = await loadSnapshot(cfg);
 
     const old = journal.current;
     const liveOutpoints = new Set(
@@ -221,23 +249,26 @@ export function Wallet({
       keptReceipts.push(entry);
     }
 
-    await save({
+    const next = {
       ...old,
       receive: Math.max(old.receive, snapshot.receive),
       change: Math.max(old.change, snapshot.change),
       receipts: keptReceipts,
-    });
+    };
+    const nextAddress = (await addresses(acct(), false, next.receive))[0];
+    guard();
+    await save(next);
     guard();
 
     setReservedOps(nextReserved);
+    setAddr(nextAddress);
     setSnap(snapshot);
+    setStale(false);
     if (!sendRateEdited.current) {
       setSendRate(String(snapshot.rate));
     }
     setBumpRate((prev) => (prev === '2' ? String(Math.max(snapshot.rate, 2)) : prev));
 
-    // Stop manual rotation before it would hide funds beyond a restoration scan's gap.
-    setAddr((await addresses(acct(), false, journal.current.receive))[0]);
   };
 
   useEffect(() => {
@@ -251,7 +282,7 @@ export function Wallet({
       guard();
       setReservedOps(res);
       setAddr((await addresses(acct(), false, journal.current.receive))[0]);
-      if (config.explorer) {
+      if (canSyncAddresses(config, profile)) {
         await refresh();
       }
     });
@@ -259,7 +290,7 @@ export function Wallet({
 
   const navigate = (s: Screen) => {
     go(s);
-    setBackup('');
+    setBackup(undefined);
     verify('');
     setQr(false);
   };
@@ -270,7 +301,10 @@ export function Wallet({
     }
     const n = journal.current.receive + 1;
     // The highest used index is found from address history, including fully spent outputs.
-    if (!snap || n >= (snap.usedReceive ?? 0) + 20) {
+    if (!snap || stale || !canSyncAddresses(config, profile)) {
+      throw new Error('Refresh the account before reserving another receive address.');
+    }
+    if (n >= snap.usedReceive + 20) {
       throw new Error(
         'Gap limit reached. Use a reserved address and refresh before rotating.',
       );
@@ -287,7 +321,21 @@ export function Wallet({
     setSigned(undefined);
     setQr(false);
     setNewId('');
+    setSubmission(undefined);
     go('Workbench');
+  };
+
+  const approveAddressSync = async () => {
+    if (!config.explorer) throw new Error('Configure an HTTPS explorer first.');
+    const next = { ...config, addressSyncApproved: addressSyncKey(config, profile) };
+    await configure(next);
+    guard();
+    await refresh(next);
+  };
+
+  const pauseAddressSync = async () => {
+    await configure({ ...config, addressSyncApproved: undefined });
+    guard();
   };
 
   const build = async () => {
@@ -297,16 +345,10 @@ export function Wallet({
         'Fee rate must be a whole number of at least 1 unit/vB.',
       );
     }
-    const s = await discover(config, acct(), fixed, alive);
-    guard();
+    const s = await loadSnapshot(config);
 
     const a = acct();
     a.next_change_index = Math.max(a.next_change_index, s.change);
-    if (!fixed && a.next_change_index >= s.usedChange + 20) {
-      throw new Error(
-        'Pending change reservations reached the gap limit. Confirm a payment before requesting more.',
-      );
-    }
 
     const reserved = new Set<string>();
     for (const entry of journal.current.receipts) {
@@ -319,8 +361,11 @@ export function Wallet({
       }
     }
 
+    if (sweep && s.utxos.some(u => !u.availability_known)) {
+      throw new Error('Cannot verify all spendable outputs for Send Max. Update the explorer or wait for pending spends to confirm and sync again.');
+    }
     const utxos = s.utxos.filter(
-      (u) => u.spendable && !reserved.has(`${u.txid}:${u.vout}`),
+      (u) => u.availability_known && u.spendable && !reserved.has(`${u.txid}:${u.vout}`),
     );
     const review = await engine<Review>('build', {
       account: a,
@@ -334,20 +379,48 @@ export function Wallet({
       strategy,
       sweep,
     });
-    const hasChange = !sweep && review.outputs.length > (memo.trim() ? 2 : 1);
+    // The engine appends change after the recipient and optional (untrimmed) memo.
+    const hasChange = !sweep && review.outputs.length > (memo.length ? 2 : 1);
+    if (hasChange && !fixed && a.next_change_index >= s.usedChange + 20) {
+      throw new Error(
+        'Pending change reservations reached the gap limit. Wait for address activity or choose a payment without change.',
+      );
+    }
     guard();
 
-    await save({
+    const next = {
       ...journal.current,
       receive: Math.max(journal.current.receive, s.receive),
-      change: a.next_change_index + (hasChange && !fixed ? 1 : 0),
-    });
+      // Local-only unsigned reviews do not expose an address. Do not consume
+      // the recovery gap until the PSBT leaves this wallet (or is broadcast).
+      change: a.next_change_index,
+    };
+    const nextAddress = (await addresses(acct(), false, next.receive))[0];
+    guard();
+    await save(next);
+    guard();
+    setAddr(nextAddress);
+    verify('');
     setReservedOps(reserved);
     setSnap(s);
+    setStale(false);
     makeDraft({
       review,
       changeIndex: hasChange ? a.next_change_index : undefined,
     });
+  };
+
+  const exposedChange = (d: Draft): number =>
+    !fixed && d.changeIndex !== undefined && d.changeIndex >= 0
+      ? Math.max(journal.current.change, d.changeIndex + 1)
+      : journal.current.change;
+
+  const reserveExposedChange = async (d: Draft) => {
+    const next = exposedChange(d);
+    if (next !== journal.current.change) {
+      await save({ ...journal.current, change: next });
+    }
+    guard();
   };
 
   const sign = async () => {
@@ -355,6 +428,7 @@ export function Wallet({
     const psbt = draft.review.psbt_v0_base64;
     let review: Review;
     if (profile.kind === 'ledger') {
+      await reserveExposedChange(draft);
       review = await ledger<Review>(profile.deviceId!, 'sign', {
         account: acct(),
         psbt,
@@ -381,14 +455,19 @@ export function Wallet({
     const nextReceipts = [receipt, ...recorded];
 
     // Persist before the request. A timeout may happen after a node has accepted the payment.
-    await save({ ...journal.current, receipts: nextReceipts });
+    await save({
+      ...journal.current,
+      change: exposedChange(draft),
+      receipts: nextReceipts,
+    });
     guard();
     const res = await computeReserved(nextReceipts, snap?.activity);
     guard();
     setReservedOps(res);
 
+    let accepted: Submission;
     try {
-      await broadcast(config, signed);
+      accepted = await broadcast(config, signed);
     } catch (err) {
       // Remove unaccepted receipt on deterministic node rejections so UTXOs aren't stranded locked.
       if (isDeterministicRejection(err)) {
@@ -406,11 +485,12 @@ export function Wallet({
 
     guard();
     setNewId(signed.txid);
+    setSubmission(accepted);
     setSigned(undefined);
     setDraft(undefined);
     setSweep(false);
     go('Activity');
-    await refresh();
+    if (canSyncAddresses(config, profile)) await refresh();
   };
 
   const dismissReceipt = async (txid: string) => {
@@ -483,9 +563,11 @@ export function Wallet({
   const activity = snap?.activity || [];
   const spendable = snap
     ? snap.utxos
-        .filter((u) => u.spendable && !reservedOps.has(`${u.txid}:${u.vout}`))
+        .filter((u) => u.availability_known && u.spendable && !reservedOps.has(`${u.txid}:${u.vout}`))
         .reduce((s, u) => s + u.value, 0)
     : 0;
+
+  const availabilityIncomplete = snap?.utxos.some(u => !u.availability_known) ?? false;
 
   const row = (t: (typeof activity)[number]) => (
     <Pressable
@@ -508,7 +590,7 @@ export function Wallet({
         <Txt tone="mono">{coins(t.net_units)} COIN</Txt>
       </Row>
       <Txt tone="muted">
-        {t.confirmed ? 'Confirmed' : 'Pending'} · {t.txid.slice(0, 14)}…
+        {t.confirmed ? 'Confirmed (reported)' : 'Pending (reported)'} · {t.txid.slice(0, 14)}…
       </Txt>
     </Pressable>
   );
@@ -529,8 +611,21 @@ export function Wallet({
         {screen === 'Wallet' && (
           <>
             <Card>
-              <Txt tone="label">SPENDABLE BALANCE</Txt>
-              <Txt tone="big">{snap ? coins(spendable) : '—'}</Txt>
+              <Txt tone="label">EXPLORER SPENDABLE BALANCE</Txt>
+              <Txt tone="big">{snap && !availabilityIncomplete ? coins(spendable) : '—'}</Txt>
+              {availabilityIncomplete && (
+                <Txt tone="muted">
+                  Explorer cannot identify all pending-spend reservations. Known spendable:
+                  {' '}{coins(spendable)} COIN. Update the explorer or wait for confirmation.
+                </Txt>
+              )}
+              {snap && (stale || !canSyncAddresses(config, profile)) && (
+                <Txt tone="muted">
+                  {canSyncAddresses(config, profile)
+                    ? 'Last synced balance · not refreshed'
+                    : 'Last synced balance · address sync paused'}
+                </Txt>
+              )}
               <Txt tone="muted">
                 COIN ·{' '}
                 {profile.kind === 'seed'
@@ -553,7 +648,28 @@ export function Wallet({
                 <Txt>{snap ? `Block ${snap.height}` : 'Awaiting sync'}</Txt>
                 {snap && <Txt tone="mono">{snap.rate} units/vB</Txt>}
               </Row>
-              <Button title="Refresh account" onPress={() => run(refresh)} />
+              {canSyncAddresses(config, profile) ? (
+                <Row>
+                  <Button title="Refresh account" onPress={() => run(refresh)} />
+                  <Button title="Pause address sync" onPress={() => run(pauseAddressSync)} />
+                </Row>
+              ) : (
+                <>
+                  <Txt tone="muted">
+                    Your configured explorer receives your public wallet addresses and can
+                    associate them with one another and your connection. If configured,
+                    the RPC server also receives transaction IDs. No private keys are sent.
+                    Use trusted or self-hosted endpoints for more privacy.
+                  </Txt>
+                  <Txt tone="mono">{config.explorer || 'No explorer configured'}</Txt>
+                  {!!config.rpc && <Txt tone="mono">{config.rpc}</Txt>}
+                  <Button
+                    title="Allow address sync"
+                    disabled={!config.explorer}
+                    onPress={() => run(approveAddressSync)}
+                  />
+                </>
+              )}
             </Card>
 
             <Card>
@@ -644,6 +760,7 @@ export function Wallet({
               <Button
                 title="Max"
                 primary={sweep}
+                disabled={availabilityIncomplete && !sweep}
                 onPress={() => {
                   const next = !sweep;
                   setSweep(next);
@@ -685,10 +802,13 @@ export function Wallet({
               value={memo}
               set={setMemo}
             />
+            {!canSyncAddresses(config, profile) && (
+              <Txt tone="muted">Allow address sync on the Wallet tab before building a payment.</Txt>
+            )}
             <Button
               primary
               title="Review payment"
-              disabled={!to.trim() || (!sweep && !amount.trim())}
+              disabled={!canSyncAddresses(config, profile) || !to.trim() || (!sweep && !amount.trim())}
               onPress={() => run(build)}
             />
           </Card>
@@ -698,7 +818,14 @@ export function Wallet({
           <>
             {!!newId && (
               <Card>
-                <Txt>Submitted to node</Txt>
+                <Txt>Accepted by node · awaiting confirmation</Txt>
+                <Txt tone="muted">
+                  {submission?.relayQueued === true
+                    ? 'Peer relay queued'
+                    : submission?.relayQueued === false
+                      ? 'Locally accepted; peer relay not queued'
+                      : 'Peer relay not verified'}
+                </Txt>
                 <Txt tone="mono" selectable>
                   {newId}
                 </Txt>
@@ -712,7 +839,7 @@ export function Wallet({
               />
               <Row>
                 <Button title="Inspect" onPress={() => inspect(lookup.trim())} />
-                <Button title="Refresh" onPress={() => run(refresh)} />
+                <Button title="Refresh" disabled={!canSyncAddresses(config, profile)} onPress={() => run(refresh)} />
               </Row>
               {detail && (
                 <>
@@ -720,7 +847,7 @@ export function Wallet({
                     {detail.txid}
                   </Txt>
                   <Txt>
-                    {detail.status} · {detail.confirmations} confirmations
+                    {detail.proof === true ? detail.status : 'Explorer reports ' + detail.status} · {detail.confirmations} {detail.proof === true ? '' : 'reported '}confirmations
                   </Txt>
                   {!detail.hexVerified && (
                     <Txt tone="muted">
@@ -762,8 +889,11 @@ export function Wallet({
                         title="Retry broadcast"
                         onPress={() =>
                           run(async () => {
-                            await broadcast(config, r);
-                            await refresh();
+                            const accepted = await broadcast(config, r);
+                            guard();
+                            setNewId(r.txid);
+                            setSubmission(accepted);
+                            if (canSyncAddresses(config, profile)) await refresh();
                           })
                         }
                       />
@@ -881,7 +1011,14 @@ export function Wallet({
                   />
                   <Button
                     title={qr ? 'Hide transfer' : 'Show transfer QR'}
-                    onPress={() => setQr(!qr)}
+                    onPress={() => {
+                      if (qr) return setQr(false);
+                      run(async () => {
+                        // Persist before the QR or Share control exposes the PSBT.
+                        await reserveExposedChange(draft);
+                        setQr(true);
+                      });
+                    }}
                   />
                   {qr && (
                     <Code
@@ -938,7 +1075,12 @@ export function Wallet({
               <Field
                 label="HTTPS JSON-RPC URL (optional)"
                 value={rpc}
-                set={setRpc}
+                set={(value) => {
+                  if (value !== rpc) {
+                    setRpc(value);
+                    setRpcAuth('');
+                  }
+                }}
               />
               <Field
                 label="RPC Basic Auth (user:pass)"
@@ -947,6 +1089,10 @@ export function Wallet({
                 secret
                 placeholder="__cookie__:secret"
               />
+              <Txt tone="muted">
+                Credentials are specific to this RPC URL. If upgrading from a version that
+                stored unbound credentials, enter them again.
+              </Txt>
               <Button
                 title="Verify and save endpoints"
                 onPress={() =>
@@ -957,9 +1103,13 @@ export function Wallet({
                       rpc: rpc.trim() ? endpoint(rpc) : '',
                       rpcAuth: rpcAuth.trim(),
                     };
+                    if (addressSyncKey(next, profile) !== addressSyncKey(config, profile)) {
+                      next.addressSyncApproved = undefined;
+                    }
                     await connect(next);
                     await configure(next);
                     setSnap(undefined);
+                    setStale(false);
                   })
                 }
               />
@@ -978,6 +1128,14 @@ export function Wallet({
             </Card>
             <Card>
               <Txt>Backup and export</Txt>
+              {profile.kind === 'seed' && (
+                <Txt tone="muted">
+                  Restore requires the same recovery words, exact BIP39 passphrase
+                  (if used), address format ({profile.scheme}), account path
+                  ({profile.account.derivation_path ?? 'unknown'}) and network ({net}).
+                  Keep these details securely and separately from public descriptors.
+                </Txt>
+              )}
               <Button
                 title="Share public descriptor"
                 onPress={() =>
@@ -996,13 +1154,28 @@ export function Wallet({
                     run(async () => {
                       const s = await authorize();
                       guard();
-                      setBackup('phrase' in s ? s.phrase : '');
+                      if (!('phrase' in s)) throw new Error('No recovery words stored.');
+                      setBackup({ label: 'Recovery words', value: s.phrase });
                     })
                   }
                 />
               )}
               {profile.kind === 'seed' && (
                 <>
+                  <Button
+                    title="Reveal BIP39 passphrase"
+                    onPress={() =>
+                      run(async () => {
+                        const s = await authorize();
+                        guard();
+                        if (!('phrase' in s)) throw new Error('No seed stored.');
+                        setBackup({
+                          label: 'BIP39 passphrase (exact characters between brackets)',
+                          value: s.passphrase ? '[' + s.passphrase + ']' : 'No passphrase configured.',
+                        });
+                      })
+                    }
+                  />
                   <Field
                     label="Child index for WIF export"
                     value={exportIndex}
@@ -1030,22 +1203,23 @@ export function Wallet({
                       }
                       const s = await authorize();
                       guard();
-                      setBackup(
-                        await engine<string>('exportWif', {
-                          account: acct(),
-                          ...s,
-                          index: Number(exportIndex || 0),
-                          change,
-                        }),
-                      );
+                      const key = await engine<string>('exportWif', {
+                        account: acct(),
+                        ...s,
+                        index: Number(exportIndex || 0),
+                        change,
+                      });
+                      guard();
+                      setBackup({ label: 'Private WIF key', value: key });
                     })
                   }
                 />
               )}
               {!!backup && (
                 <>
-                  <Txt tone="mono">{backup}</Txt>
-                  <Button title="Hide backup" onPress={() => setBackup('')} />
+                  <Txt tone="label">{backup.label}</Txt>
+                  <Txt tone="mono">{backup.value}</Txt>
+                  <Button title="Hide backup" onPress={() => setBackup(undefined)} />
                 </>
               )}
             </Card>
@@ -1056,7 +1230,7 @@ export function Wallet({
                 onboard a different wallet.
               </Txt>
               <Button title="Reset / Switch Wallet" onPress={confirmReset} />
-              <Txt tone="muted">The Coin LedgerHQ Mobile · v0.8.4</Txt>
+              <Txt tone="muted">The Coin LedgerHQ Mobile · v{packageInfo.version}</Txt>
             </Card>
           </>
         )}

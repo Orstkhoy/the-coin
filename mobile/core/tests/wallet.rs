@@ -44,7 +44,7 @@ fn funded(a:&Value,strategy:&str)->(Blockchain,Value){
     let first=addr(a,false,0);
     let (b,_)=chain.mine_block(first["address"].as_str().unwrap()).unwrap();
     let tx=&b.transactions[0];
-    let u=json!({"txid":tx.txid_hex(),"vout":0,"value":tx.outputs[0].value,"height":1,"is_coinbase":true,"spendable":true,
+    let u=json!({"txid":tx.txid_hex(),"vout":0,"value":tx.outputs[0].value,"height":1,"is_coinbase":true,"spendable":true,"availability_known":true,
         "address":first["address"],"is_change":false,"index":0,"raw_tx_hex":tx.to_bitcoin_hex()});
     let review=call(json!({"op":"build","network":"regtest","account":a,"utxos":[u],"recipient":addr(a,false,1)["address"],"amount":"0.02","rate":4,"rbf":true,"memo":"regtest","strategy":strategy}));
     (chain,review)
@@ -88,9 +88,9 @@ fn sweep_spends_entire_balance_without_change_and_mempool_accepts(){
         let (b2,_)=chain.mine_block(a1["address"].as_str().unwrap()).unwrap();
         let tx1=&b1.transactions[0];
         let tx2=&b2.transactions[0];
-        let u0=json!({"txid":tx1.txid_hex(),"vout":0,"value":tx1.outputs[0].value,"height":1,"is_coinbase":true,"spendable":true,
+        let u0=json!({"txid":tx1.txid_hex(),"vout":0,"value":tx1.outputs[0].value,"height":1,"is_coinbase":true,"spendable":true,"availability_known":true,
             "address":a0["address"],"is_change":false,"index":0,"raw_tx_hex":tx1.to_bitcoin_hex()});
-        let u1=json!({"txid":tx2.txid_hex(),"vout":0,"value":tx2.outputs[0].value,"height":2,"is_coinbase":true,"spendable":true,
+        let u1=json!({"txid":tx2.txid_hex(),"vout":0,"value":tx2.outputs[0].value,"height":2,"is_coinbase":true,"spendable":true,"availability_known":true,
             "address":a1["address"],"is_change":false,"index":1,"raw_tx_hex":tx2.to_bitcoin_hex()});
         let total_in=tx1.outputs[0].value+tx2.outputs[0].value;
         let recipient=addr(&a,false,2)["address"].as_str().unwrap().to_string();
@@ -113,7 +113,7 @@ fn sweep_spends_entire_balance_without_change_and_mempool_accepts(){
     let a0=addr(&a,false,0);
     let (b1,_)=chain.mine_block(a0["address"].as_str().unwrap()).unwrap();
     let tx1=&b1.transactions[0];
-    let dust_utxo=json!({"txid":tx1.txid_hex(),"vout":0,"value":600,"height":1,"is_coinbase":true,"spendable":true,
+    let dust_utxo=json!({"txid":tx1.txid_hex(),"vout":0,"value":600,"height":1,"is_coinbase":true,"spendable":true,"availability_known":true,
         "address":a0["address"],"is_change":false,"index":0,"raw_tx_hex":tx1.to_bitcoin_hex()});
     assert!(dispatch(&json!({"op":"build","network":"regtest","account":a,"utxos":[dust_utxo],"recipient":addr(&a,false,1)["address"],"rate":10,"rbf":true,"memo":"","sweep":true})).is_err());
 }
@@ -153,4 +153,22 @@ fn ledger_requests_drive_upstream_transport_and_paranoid_verification(){
     let(mut chain,r)=funded(&a,"CoinSelect");
     let signed=exchange(json!({"command":"sign","account":a,"psbt":r["psbt_v0_base64"]}));
     assert!(chain.add_to_mempool(Transaction::from_bitcoin_hex(finalize(&signed)["hex"].as_str().unwrap()).unwrap()).is_ok());
+}
+
+#[test]
+fn unknown_availability_is_not_eligible_for_mobile_payment_or_sweep() {
+    let a=account("segwit","regtest","");
+    let mut chain=Blockchain::init_canonical_genesis(Network::Regtest);
+    let first=addr(&a,false,0);
+    let (b,_)=chain.mine_block(first["address"].as_str().unwrap()).unwrap();
+    let tx=&b.transactions[0];
+    let u=json!({"txid":tx.txid_hex(),"vout":0,"value":tx.outputs[0].value,"height":1,"is_coinbase":true,"spendable":true,
+        "address":first["address"],"is_change":false,"index":0,"raw_tx_hex":tx.to_bitcoin_hex()});
+    let mut req=json!({"op":"build","network":"regtest","account":a,"utxos":[u],"recipient":addr(&a,false,1)["address"],"amount":"0.02","rate":4,"rbf":true,"memo":"","strategy":"CoinSelect"});
+    // An old cache without availability metadata cannot authorize funding.
+    assert!(dispatch(&req).is_err());
+    req["sweep"]=json!(true);
+    assert!(dispatch(&req).is_err());
+    req["utxos"][0]["availability_known"]=json!(true);
+    assert!(dispatch(&req).is_ok());
 }

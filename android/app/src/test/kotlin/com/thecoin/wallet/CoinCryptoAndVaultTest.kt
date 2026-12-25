@@ -192,8 +192,12 @@ class CoinCryptoAndVaultTest {
 
                 val replaced = vault2.restoreFromMnemonic(otherPhrase, replaceExisting = true)
                 assertEquals(otherPhrase, replaced.hdMnemonic)
-                assertEquals(1, replaced.wallets.size)
-                assertNotEquals(mainWallet.address, replaced.wallets.first().address)
+                assertEquals(2, replaced.wallets.size)
+                assertNotEquals(mainWallet.address, replaced.wallets.first { it.hdIndex != null }.address)
+                val retained = replaced.wallets.first { it.address == mainWallet.address }
+                assertEquals(null, retained.hdIndex)
+                assertEquals(null, retained.derivationPath)
+                assertEquals(mainWallet.privateKeyHex, retained.privateKeyHex)
             }
         } finally {
             dir.deleteRecursively()

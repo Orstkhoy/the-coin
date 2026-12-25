@@ -10,11 +10,14 @@ import com.thecoin.wallet.crypto.CoinAddress
 import com.thecoin.wallet.crypto.CoinParams
 import com.thecoin.wallet.crypto.CryptoUtils
 import com.thecoin.wallet.crypto.ExtendedKey
+import com.thecoin.wallet.crypto.ParentTxVerifier
+import com.thecoin.wallet.crypto.SpendableUtxo
 import com.thecoin.wallet.crypto.TxBuilder
 import com.thecoin.wallet.crypto.formatCoins
 import com.thecoin.wallet.crypto.hexToBytes
 import com.thecoin.wallet.crypto.parseCoins
 import com.thecoin.wallet.data.LocalWallet
+import com.thecoin.wallet.data.RecoveryScan
 import com.thecoin.wallet.data.WalletVault
 import com.thecoin.wallet.miner.CoinMinerEngine
 import com.thecoin.wallet.miner.MinerTelemetry
@@ -37,11 +40,11 @@ import kotlinx.serialization.json.JsonObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.abs
 
 data class WalletWithBalance(
     val wallet: LocalWallet,
     val balance: AddressBalanceDto = AddressBalanceDto(address = wallet.address),
+    val balanceVerified: Boolean = false,
 )
 
 data class PortfolioSummary(
@@ -62,7 +65,25 @@ data class SecretModalState(
     val meta: String,
 )
 
+data class SendDraft(
+    val fromAddress: String,
+    val toAddress: String,
+    val amountText: String,
+    val feeRate: Long,
+    val sweep: Boolean,
+    val rbf: Boolean,
+    val memo: String,
+)
+
+data class PreparedPayment(
+    val draft: SendDraft,
+    val transaction: BuiltTransaction,
+    val explorerUrl: String,
+    val vaultEpoch: Long,
+)
+
 data class AppUiState(
+    val isForeground: Boolean = true,
     val darkTheme: Boolean = true,
     val isRefreshing: Boolean = false,
     val networkOnline: Boolean = false,
@@ -74,13 +95,18 @@ data class AppUiState(
     val vaultEncrypted: Boolean = false,
     val vaultUnlocked: Boolean = true,
     val hdEnabled: Boolean = false,
+    val hasBip39Passphrase: Boolean = false,
     val wallets: List<WalletWithBalance> = emptyList(),
     val portfolio: PortfolioSummary = PortfolioSummary(),
+    val portfolioVerified: Boolean = false,
     val activity: List<ActivityDto> = emptyList(),
     val miner: MinerTelemetry = MinerTelemetry(),
     val selectedPayoutAddress: String = "",
     val sendPreview: BuiltTransaction? = null,
+    val preparedPayment: PreparedPayment? = null,
+    val isPreparingSend: Boolean = false,
     val sendBroadcastTxid: String? = null,
+    val sendBroadcastStatus: String? = null,
     val sendError: String? = null,
     val isSending: Boolean = false,
     val searchResult: JsonObject? = null,
@@ -133,6 +159,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var refreshJob: Job? = null
     private val vaultEpoch = AtomicLong(0L)
     private val isSendingGuard = AtomicBoolean(false)
+    private val lockInProgress = AtomicBoolean(false)
+    private val passwordOperation = AtomicBoolean(false)
+    private val secretGate = SecretRevealGate()
+    private val restoringGuard = AtomicBoolean(false)
+    private var previewJob: Job? = null
+    private var previewRevision = 0L
     private var wasBackgrounded = false
 
     init {
@@ -168,6 +200,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setForeground(active: Boolean) {
+        secretGate.setForeground(active)
+        _ui.value = _ui.value.copy(isForeground = active, secretModal = if (active) _ui.value.secretModal else null)
         if (active) {
             if (wasBackgrounded) {
                 wasBackgrounded = false
@@ -185,6 +219,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             wasBackgrounded = true
             pollingJob?.cancel()
             pollingJob = null
+            if (_ui.value.vaultEncrypted && _ui.value.vaultUnlocked) lockVault()
+            else if (passwordOperation.get()) concealWalletView()
         }
     }
 
@@ -222,6 +258,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (p2pChanged) {
             attachMinerEngine(cleanHost, p2pPort)
         }
+        if (normalizedUrl != _ui.value.explorerUrl) invalidateExplorerSnapshot()
         _ui.value = _ui.value.copy(
             explorerUrl = normalizedUrl,
             p2pHost = cleanHost,
@@ -244,6 +281,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (p2pChanged) {
             attachMinerEngine(CoinParams.DEFAULT_SEED_HOST, CoinParams.DEFAULT_SEED_PORT)
         }
+        if (CoinParams.DEFAULT_EXPLORER_URL != _ui.value.explorerUrl) invalidateExplorerSnapshot()
         _ui.value = _ui.value.copy(
             explorerUrl = CoinParams.DEFAULT_EXPLORER_URL,
             p2pHost = CoinParams.DEFAULT_SEED_HOST,
@@ -253,13 +291,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         refreshAll()
     }
 
+    private fun invalidateExplorerSnapshot() {
+        vaultEpoch.incrementAndGet()
+        refreshJob?.cancel()
+        refreshJob = null
+        clearSendFeedback()
+        _ui.value = _ui.value.copy(
+            wallets = _ui.value.wallets.map { WalletWithBalance(it.wallet) },
+            portfolio = PortfolioSummary(), portfolioVerified = false, activity = emptyList(),
+            networkOnline = false, networkError = "Waiting for verification from the selected explorer",
+        )
+    }
+
     fun clearSnackbar() {
         _ui.value = _ui.value.copy(snackbarMessage = null)
     }
 
     fun dismissSecretModal() {
+        secretGate.invalidate()
         _ui.value = _ui.value.copy(secretModal = null)
     }
+
+    private fun beginSecretReveal(): Long? = secretGate.issue(_ui.value.vaultUnlocked && !lockInProgress.get() && !passwordOperation.get())
+
+    private fun canReveal(ticket: Long, vaultRevision: Long): Boolean =
+        secretGate.permits(ticket, _ui.value.vaultUnlocked && !lockInProgress.get() && !passwordOperation.get()) && vaultEpoch.get() == vaultRevision
 
     fun setPayoutAddress(address: String) {
         prefs.edit().putString("payout_address", address).apply()
@@ -283,6 +339,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun stopMining() = minerEngine.stop()
 
     fun refreshAll(silent: Boolean = false) {
+        if (silent && refreshJob?.isActive == true) return
         refreshJob?.cancel()
         val epochAtStart = vaultEpoch.get()
         refreshJob = viewModelScope.launch {
@@ -290,59 +347,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val status = explorer.fetchStatus()
                 val curWallets = withContext(Dispatchers.IO) {
-                    if (vault.isUnlocked()) vault.load().wallets else emptyList()
+                    if (_ui.value.vaultUnlocked && !lockInProgress.get() && vault.isUnlocked()) vault.load().wallets else emptyList()
                 }
                 if (vaultEpoch.get() != epochAtStart) return@launch
 
-                val enriched = curWallets.map { w ->
-                    val bal = runCatching { explorer.fetchAddressBalance(w.address) }
-                        .getOrDefault(AddressBalanceDto(address = w.address))
-                    WalletWithBalance(w, bal)
-                }
-
-                // Merge & aggregate activity across all local wallets
-                val txById = LinkedHashMap<String, ActivityDto>()
-                for (w in curWallets) {
-                    val txs = runCatching { explorer.fetchAddressTxs(w.address) }.getOrDefault(emptyList())
-                    for (t in txs) {
-                        val existing = txById[t.txid]
-                        if (existing == null) {
-                            txById[t.txid] = t
-                        } else {
-                            val combinedNet = existing.netUnits + t.netUnits
-                            val isSelfTransfer = (existing.kind == "sent" && t.kind == "received") ||
-                                (existing.kind == "received" && t.kind == "sent") ||
-                                existing.kind == "moved" ||
-                                t.kind == "moved"
-                            val combinedKind = when {
-                                isSelfTransfer -> "moved"
-                                existing.kind == "mined" || t.kind == "mined" -> "mined"
-                                combinedNet < 0L -> "sent"
-                                combinedNet > 0L -> "received"
-                                else -> "moved"
-                            }
-                            txById[t.txid] = existing.copy(
-                                kind = combinedKind,
-                                confirmed = existing.confirmed || t.confirmed,
-                                blockHeight = existing.blockHeight ?: t.blockHeight,
-                                timestamp = existing.timestamp ?: t.timestamp,
-                                confirmations = maxOf(existing.confirmations, t.confirmations),
-                                netUnits = combinedNet,
-                                amountUnits = abs(combinedNet),
-                                feeUnits = existing.feeUnits ?: t.feeUnits,
-                                memo = existing.memo ?: t.memo,
-                                maturingIn = existing.maturingIn ?: t.maturingIn,
-                                rbf = existing.rbf || t.rbf,
-                            )
-                        }
-                    }
-                }
-                val mergedActivity = ArrayList(txById.values)
-                mergedActivity.sortWith(
-                    compareBy<ActivityDto> { it.confirmed }
-                        .thenByDescending { it.blockHeight ?: Long.MAX_VALUE }
-                        .thenByDescending { it.timestamp ?: Long.MAX_VALUE },
-                )
+                val snapshot = loadVerifiedWalletSnapshot(curWallets, explorer::fetchAddressBalance, explorer::fetchAddressTxs)
+                val enriched = snapshot.wallets
 
                 if (vaultEpoch.get() != epochAtStart) return@launch
                 val portfolio = aggregatePortfolio(enriched)
@@ -356,7 +366,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     status = status,
                     wallets = enriched,
                     portfolio = portfolio,
-                    activity = mergedActivity.take(100),
+                    portfolioVerified = _ui.value.vaultUnlocked,
+                    activity = snapshot.activity,
                     selectedPayoutAddress = defaultPayout,
                 )
             } catch (e: CancellationException) {
@@ -366,7 +377,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.value = _ui.value.copy(
                     isRefreshing = false,
                     networkOnline = false,
-                    networkError = e.message ?: "Unable to reach Mainnet node",
+                    networkError = "Wallet sync incomplete: ${e.message ?: "Unable to reach Mainnet node"}",
                 )
             }
         }
@@ -375,16 +386,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // --- Wallet & Vault Actions ---
 
     fun quickCreateWallet(bip39Passphrase: String = "") {
+        val ticket = beginSecretReveal() ?: return
         viewModelScope.launch {
             runCatching {
                 withContext(Dispatchers.IO) { vault.createQuickHdWallet("Main Miner", bip39Passphrase) }
             }.onSuccess { (phrase, wallet) ->
                 setPayoutAddress(wallet.address)
                 syncVaultState()
-                val passNote = if (bip39Passphrase.isNotEmpty()) "\nBIP-39 Passphrase: Set (required for recovery)" else ""
+                val revision = vaultEpoch.get()
+                if (!canReveal(ticket, revision)) {
+                    toast("Wallet created. Back up its recovery phrase after unlocking.")
+                    refreshAll()
+                    return@onSuccess
+                }
+                val hasPassphrase = try {
+                    withContext(Dispatchers.IO) { vault.load().hdPassphrase.isNotEmpty() }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    toast("Wallet created. Back up its recovery phrase from Wallet after unlocking.")
+                    return@onSuccess
+                }
+                if (!canReveal(ticket, revision)) {
+                    toast("Wallet created. Back up its recovery phrase after unlocking.")
+                    return@onSuccess
+                }
+                val passNote = if (hasPassphrase) "\nBIP-39 Passphrase: Set (required for recovery)" else ""
                 _ui.value = _ui.value.copy(
                     secretModal = SecretModalState(
-                        title = "Your 12-Word BIP39 Recovery Phrase",
+                        title = "Your ${phrase.split(' ').size}-Word BIP39 Recovery Phrase",
                         secretValue = phrase,
                         meta = "Primary Mining Address:\n${wallet.address}\nPath: ${wallet.derivationPath ?: "m/84'/0'/0'/0/0"}$passNote",
                     ),
@@ -441,11 +471,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         onError: (String) -> Unit,
         onSuccess: () -> Unit,
     ) {
+        val ticket = beginSecretReveal() ?: run { onError("Unlock the vault first"); return }
+        val revision = vaultEpoch.get()
         viewModelScope.launch {
             val valid = withContext(Dispatchers.IO) {
                 vault.verifyPassphrase(passphrase)
             }
-            if (valid) {
+            if (!canReveal(ticket, revision)) {
+                onError("Secret verification interrupted. Reopen the backup action after unlocking.")
+            } else if (valid) {
                 onSuccess()
             } else {
                 onError("Wrong passphrase — please check and try again")
@@ -454,24 +488,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun backupMnemonic() {
+        val ticket = beginSecretReveal() ?: return
+        val revision = vaultEpoch.get()
         viewModelScope.launch {
             runCatching {
                 withContext(Dispatchers.IO) { vault.load() }
             }.onSuccess { data ->
+                if (!canReveal(ticket, revision)) return@onSuccess
                 val phrase = data.hdMnemonic
                 if (phrase.isNullOrBlank()) {
                     toast("No HD seed initialized yet — create a wallet first")
+                } else if (Bip39.validate(phrase).isFailure) {
+                    toast("The stored recovery phrase is invalid. Export each wallet's private key separately.")
                 } else {
                     val passWarning = if (data.hdPassphrase.isNotEmpty()) {
                         "\n\nWARNING: A BIP-39 passphrase is set for this wallet. You must also remember that passphrase to recover your COIN."
                     } else {
                         ""
                     }
+                    val independentCount = data.wallets.count { it.hdIndex == null }
+                    val independentWarning = if (independentCount > 0) {
+                        "\n$independentCount independent wallet key(s) are NOT recoverable from this phrase. Export each separately."
+                    } else ""
                     _ui.value = _ui.value.copy(
                         secretModal = SecretModalState(
                             title = "BIP39 HD Recovery Phrase",
                             secretValue = phrase,
-                            meta = "Write these words down offline in exact order. Anyone with them controls your COIN.$passWarning",
+                            meta = "Write these words down offline in exact order. Record the optional BIP39 passphrase and recovery scan range too (at least ${data.nextHdIndex} indices). Anyone with the matching recovery credentials controls these HD keys.$passWarning$independentWarning",
                         ),
                     )
                 }
@@ -479,14 +522,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun showPrivateKey(wallet: LocalWallet) {
-        _ui.value = _ui.value.copy(
-            secretModal = SecretModalState(
-                title = "Private Key — ${wallet.label}",
-                secretValue = wallet.privateKeyHex,
-                meta = "Address: ${wallet.address}\nType: ${wallet.addressType}${wallet.derivationPath?.let { " · $it" } ?: ""}",
-            ),
-        )
+    fun backupBip39Passphrase() {
+        val ticket = beginSecretReveal() ?: return
+        val revision = vaultEpoch.get()
+        viewModelScope.launch {
+            runCatching { withContext(Dispatchers.IO) { vault.load().hdPassphrase } }.onSuccess { passphrase ->
+                if (!canReveal(ticket, revision)) return@onSuccess
+                if (passphrase.isEmpty()) toast("No BIP39 passphrase is set")
+                else _ui.value = _ui.value.copy(secretModal = SecretModalState(
+                    title = "BIP39 Recovery Passphrase",
+                    secretValue = passphrase,
+                    meta = "Back this up separately from the mnemonic. Exact case and spacing matter. This is not the vault unlock passphrase.",
+                ))
+            }.onFailure { toast("Unlock vault first") }
+        }
+    }
+
+    fun showPrivateKey(address: String) {
+        val ticket = beginSecretReveal() ?: return
+        val revision = vaultEpoch.get()
+        viewModelScope.launch {
+            try {
+                // Resolve from the currently unlocked vault, not a wallet object retained by an old dialog.
+                val wallet = withContext(Dispatchers.IO) { vault.load().wallets.firstOrNull { it.address == address } }
+                    ?: run { toast("Wallet is no longer available"); return@launch }
+                if (!canReveal(ticket, revision)) return@launch
+                _ui.value = _ui.value.copy(
+                    secretModal = SecretModalState(
+                        title = "Private Key — ${wallet.label}",
+                        secretValue = wallet.privateKeyHex,
+                        meta = "Address: ${wallet.address}\nType: ${wallet.addressType}${wallet.derivationPath?.let { " · $it" } ?: ""}",
+                    ),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                toast("Unlock the vault first")
+            }
+        }
     }
 
     fun restoreFromSeed(
@@ -495,57 +568,58 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         onSuccess: () -> Unit,
         bip39Passphrase: String = "",
         replaceExisting: Boolean = false,
+        minScanIndices: Int = RecoveryScan.DEFAULT_MIN_INDICES,
     ) {
+        if (!restoringGuard.compareAndSet(false, true)) {
+            onError("A recovery scan is already running")
+            return
+        }
         viewModelScope.launch {
             try {
                 val normalized = Bip39.validate(mnemonic).getOrThrow()
-                val existingSeed = withContext(Dispatchers.IO) {
-                    if (vault.isUnlocked()) vault.load().hdMnemonic else null
-                }
-                if (existingSeed != null && existingSeed != normalized && !replaceExisting) {
-                    onError("An HD seed already exists in this vault. Confirm replace to overwrite it.")
+                val existing = withContext(Dispatchers.IO) { vault.load() }
+                val sameRoot = existing.matchesHdRoot(normalized, bip39Passphrase)
+                if (existing.hdMnemonic != null && !sameRoot && !replaceExisting) {
+                    onError(WalletVault.REPLACE_ROOT_WARNING)
                     return@launch
                 }
-
-                val master = withContext(Dispatchers.IO) {
-                    ExtendedKey.fromSeed(Bip39.mnemonicToSeed(normalized, bip39Passphrase))
-                }
-                // Scan BIP84 (SegWit) and BIP44 (Legacy) with gap limit 20 against Mainnet Explorer.
-                val discovered = ArrayList<Pair<CoinAddress.AddressType, Int>>()
-                for (type in listOf(CoinAddress.AddressType.SEGWIT, CoinAddress.AddressType.LEGACY)) {
-                    var gap = 0
-                    var idx = 0
-                    while (gap < 20 && idx < 60) {
+                val epochAtStart = vaultEpoch.get()
+                val endpoint = explorer.getBaseUrl()
+                val recoveryExplorer = ExplorerClient(endpoint)
+                val minIndices = maxOf(minScanIndices, if (sameRoot) existing.nextHdIndex else 1)
+                val discovered = withContext(Dispatchers.Default) {
+                    val master = ExtendedKey.fromSeed(Bip39.mnemonicToSeed(normalized, bip39Passphrase))
+                    RecoveryScan.discover(minIndices) { type, idx ->
                         val child = master.derivePath("${type.pathPrefix}/$idx")
                         val pub = CryptoUtils.publicKeyCompressed(child.key32)
                         val addr = CoinAddress.addressFromPubKey(pub, type)
-                        val hasActivity = runCatching {
-                            val bal = explorer.fetchAddressBalance(addr)
-                            bal.confirmedUnits > 0 || bal.pendingInUnits > 0 || explorer.fetchAddressTxs(addr).isNotEmpty()
-                        }.getOrDefault(false)
-                        if (hasActivity) {
-                            discovered.add(type to idx)
-                            gap = 0
-                        } else {
-                            gap++
-                        }
-                        idx++
+                        val bal = recoveryExplorer.fetchAddressBalance(addr)
+                        bal.confirmedUnits > 0 || bal.pendingInUnits > 0 || bal.pendingOutUnits > 0 ||
+                            recoveryExplorer.fetchAddressTxs(addr).isNotEmpty()
                     }
                 }
                 val restored = withContext(Dispatchers.IO) {
+                    require(epochAtStart == vaultEpoch.get() && endpoint == explorer.getBaseUrl()) {
+                        "Wallet or explorer changed during recovery. No wallets were changed; try again."
+                    }
                     vault.restoreFromMnemonic(
                         mnemonic = normalized,
-                        discovered = discovered,
+                        discovered = discovered.active,
                         bip39Passphrase = bip39Passphrase,
                         replaceExisting = replaceExisting,
+                        expectedCurrent = existing,
                     )
                 }
                 syncVaultState()
                 onSuccess()
-                toast("Logged in! Recovered ${discovered.size} active address(es) (${restored.wallets.size} total).")
+                toast("Scanned ${discovered.scannedIndices} indices per type; found ${discovered.active.size} active address(es), ${restored.wallets.size} stored. Addresses beyond the scan may remain undiscovered.")
                 refreshAll()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                onError(e.message ?: "Failed to restore recovery phrase")
+                onError("Recovery incomplete: ${e.message ?: "Unable to verify addresses"}")
+            } finally {
+                restoringGuard.set(false)
             }
         }
     }
@@ -568,12 +642,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     "SEGWIT" -> CoinAddress.AddressType.SEGWIT
                     else -> {
                         val legacyAddr = CoinAddress.addressFromPubKey(pub, CoinAddress.AddressType.LEGACY)
-                        val legacyUsed = runCatching {
-                            val bal = explorer.fetchAddressBalance(legacyAddr)
-                            bal.confirmedUnits > 0 ||
-                                bal.pendingInUnits > 0 ||
-                                runCatching { explorer.fetchAddressTxs(legacyAddr).isNotEmpty() }.getOrDefault(false)
-                        }.getOrDefault(false)
+                        val segwitAddr = CoinAddress.addressFromPubKey(pub, CoinAddress.AddressType.SEGWIT)
+                        suspend fun used(addr: String): Boolean {
+                            val bal = explorer.fetchAddressBalance(addr)
+                            return bal.confirmedUnits > 0 || bal.pendingInUnits > 0 || bal.pendingOutUnits > 0 ||
+                                explorer.fetchAddressTxs(addr).isNotEmpty()
+                        }
+                        val legacyUsed = used(legacyAddr)
+                        val segwitUsed = used(segwitAddr)
+                        require(!(legacyUsed && segwitUsed)) {
+                            "This key has activity in both address types. Select and import each type separately."
+                        }
                         if (legacyUsed) CoinAddress.AddressType.LEGACY else CoinAddress.AddressType.SEGWIT
                     }
                 }
@@ -599,48 +678,108 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             onError("Passphrases do not match — please re-enter both fields.")
             return
         }
+        if (!passwordOperation.compareAndSet(false, true)) { onError("A vault operation is already running"); return }
+        val ticket = secretGate.issue(_ui.value.vaultUnlocked && !lockInProgress.get())
+            ?: run { passwordOperation.set(false); onError("Unlock the vault first"); return }
+        _ui.value = _ui.value.copy(secretModal = null)
         viewModelScope.launch {
-            runCatching {
+            try {
                 withContext(Dispatchers.IO) { vault.encryptWithPassphrase(passphrase) }
-            }.onSuccess {
-                syncVaultState()
+                if (secretGate.permits(ticket, !lockInProgress.get())) syncVaultState(ticket)
+                // syncVaultState contains an asynchronous read. Recheck after it as well:
+                // backgrounding/resuming during this interval must not leave the cache unlocked.
+                if (!secretGate.permits(ticket, !lockInProgress.get())) lockInterruptedPasswordOperation()
                 onSuccess()
-                toast("Vault encrypted with AES-256-GCM + PBKDF2!")
-            }.onFailure { onError(it.message ?: "Encryption failed") }
+                toast(if (_ui.value.vaultUnlocked) "Vault encrypted with AES-256-GCM + PBKDF2!" else "Vault encrypted and locked")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!secretGate.permits(ticket, !lockInProgress.get())) lockInterruptedPasswordOperation()
+                onError(e.message ?: "Encryption failed")
+            } finally { passwordOperation.set(false) }
         }
     }
 
     fun unlockVault(passphrase: String, onError: (String) -> Unit, onSuccess: () -> Unit) {
+        if (lockInProgress.get()) { onError("The vault is still locking; try again shortly"); return }
+        if (!passwordOperation.compareAndSet(false, true)) { onError("A vault operation is already running"); return }
+        val ticket = secretGate.issue(true) ?: run { passwordOperation.set(false); onError("Return to the app to unlock"); return }
         viewModelScope.launch {
-            runCatching {
+            try {
                 withContext(Dispatchers.IO) { vault.unlock(passphrase) }
-            }.onSuccess {
-                syncVaultState()
-                onSuccess()
-                toast("Vault unlocked!")
-                refreshAll()
-            }.onFailure { onError(it.message ?: "Wrong passphrase") }
+                if (secretGate.permits(ticket, !lockInProgress.get())) syncVaultState(ticket)
+                if (_ui.value.vaultUnlocked && secretGate.permits(ticket, !lockInProgress.get())) {
+                    onSuccess()
+                    toast("Vault unlocked!")
+                    refreshAll()
+                } else {
+                    lockInterruptedPasswordOperation()
+                    onError("Unlock interrupted; open the app and unlock again")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!secretGate.permits(ticket, !lockInProgress.get())) lockInterruptedPasswordOperation()
+                onError(e.message ?: "Unlock failed")
+            } finally { passwordOperation.set(false) }
         }
     }
 
+    private fun concealWalletView() {
+        secretGate.invalidate()
+        vaultEpoch.incrementAndGet()
+        refreshJob?.cancel()
+        refreshJob = null
+        clearSendFeedback()
+        _ui.value = _ui.value.concealLockedWallet()
+    }
+
+    private suspend fun lockInterruptedPasswordOperation() {
+        concealWalletView()
+        withContext(Dispatchers.IO) { if (vault.isEncrypted() && vault.isUnlocked()) vault.lock() }
+        syncVaultState()
+    }
+
     fun lockVault() {
+        if (!lockInProgress.compareAndSet(false, true)) return
+        concealWalletView()
         viewModelScope.launch {
-            runCatching {
+            val result = try {
                 withContext(Dispatchers.IO) { vault.lock() }
-            }.onSuccess {
-                vaultEpoch.incrementAndGet()
-                refreshJob?.cancel()
-                refreshJob = null
-                syncVaultState()
-                toast("Vault locked — passphrase cleared from memory")
-            }.onFailure { toast(it.message ?: "Encrypt vault first") }
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e
+            } finally { lockInProgress.set(false) }
+            syncVaultState()
+            if (result == null) toast("Vault locked — passphrase cleared from memory")
+            else toast(result.message ?: "Unable to lock vault")
         }
     }
 
     // --- Send COIN Actions ---
 
     fun clearSendFeedback() {
-        _ui.value = _ui.value.copy(sendError = null, sendBroadcastTxid = null, sendPreview = null)
+        previewRevision++
+        previewJob?.cancel()
+        previewJob = null
+        _ui.value = _ui.value.copy(sendError = null, sendBroadcastTxid = null, sendBroadcastStatus = null,
+            sendPreview = null, preparedPayment = null, isPreparingSend = false)
+    }
+
+    private suspend fun verifyFundingParents(client: ExplorerClient, address: String, selected: List<SpendableUtxo>) {
+        val script = CoinAddress.scriptPubKeyForAddress(address)
+        for ((txid, inputs) in selected.groupBy { it.txidHex.lowercase() }) {
+            try {
+                val raw = client.fetchRawTransaction(txid)
+                withContext(Dispatchers.Default) { ParentTxVerifier.verify(raw, txid, script, inputs) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error("Cannot verify funding transaction ${txid.take(12)}…: ${e.message ?: "parent unavailable"}. No payment was submitted.")
+            }
+        }
     }
 
     fun previewTransaction(
@@ -652,89 +791,102 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         rbf: Boolean,
         memo: String,
     ) {
-        viewModelScope.launch {
-            _ui.value = _ui.value.copy(sendError = null, sendBroadcastTxid = null)
+        if (isSendingGuard.get()) return
+        clearSendFeedback()
+        val revision = previewRevision
+        val epoch = vaultEpoch.get()
+        val endpoint = explorer.getBaseUrl()
+        val draft = SendDraft(fromAddress, toAddress.trim(), amountText.trim(), feeRate, sweep, rbf, memo.trim())
+        previewJob = viewModelScope.launch {
+            _ui.value = _ui.value.copy(isPreparingSend = true)
             try {
                 val entry = _ui.value.wallets.find { it.wallet.address == fromAddress }
                     ?: error("Select a sender wallet")
-                val freshBal = runCatching { explorer.fetchAddressBalance(fromAddress) }.getOrDefault(entry.balance)
-                val amtUnits = if (sweep) 0L else parseCoins(amountText)
+                val client = ExplorerClient(endpoint)
+                val freshBal = client.fetchAddressBalance(fromAddress)
+                val amtUnits = if (sweep) 0L else parseCoins(draft.amountText)
                 val built = withContext(Dispatchers.Default) {
                     TxBuilder.buildAndSign(
                         senderPrivKey32 = entry.wallet.privateKeyHex.hexToBytes(),
                         senderAddress = entry.wallet.address,
                         senderType = entry.wallet.typeEnum(),
-                        utxos = freshBal.utxos.map { it.toSpendable() },
-                        recipientAddress = toAddress.trim(),
+                        utxos = freshBal.fundingUtxos(),
+                        recipientAddress = draft.toAddress,
                         amountUnits = amtUnits,
                         feeRateSatPerVb = feeRate,
                         sweep = sweep,
                         rbf = rbf,
-                        memoUtf8 = memo.ifBlank { null },
+                        memoUtf8 = draft.memo.ifBlank { null },
                     )
                 }
-                _ui.value = _ui.value.copy(sendPreview = built, sendError = null)
+                // No signed payment is approved or exposed until selected parent amounts and scripts
+                // are bound to their native transaction IDs, including legacy P2PKH funding.
+                verifyFundingParents(client, entry.wallet.address, built.selectedInputs)
+                if (revision != previewRevision || epoch != vaultEpoch.get() || endpoint != explorer.getBaseUrl()) return@launch
+                _ui.value = _ui.value.copy(sendPreview = built, sendError = null, isPreparingSend = false,
+                    preparedPayment = PreparedPayment(draft, built, endpoint, epoch))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _ui.value = _ui.value.copy(sendPreview = null, sendError = e.message ?: "Preview failed")
+                if (revision == previewRevision) {
+                    _ui.value = _ui.value.copy(sendPreview = null, preparedPayment = null,
+                        isPreparingSend = false, sendError = e.message ?: "Preview failed")
+                }
             }
         }
     }
 
-    fun signAndBroadcast(
-        fromAddress: String,
-        toAddress: String,
-        amountText: String,
-        feeRate: Long,
-        sweep: Boolean,
-        rbf: Boolean,
-        memo: String,
-    ) {
+    fun signAndBroadcast(approved: PreparedPayment) {
         if (!isSendingGuard.compareAndSet(false, true)) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(isSending = true, sendError = null, sendBroadcastTxid = null)
+            _ui.value = _ui.value.copy(isSending = true, sendError = null, sendBroadcastTxid = null,
+                sendBroadcastStatus = null)
+            var submissionStarted = false
             try {
-                val entry = _ui.value.wallets.find { it.wallet.address == fromAddress }
-                    ?: error("Select a sender wallet")
-                val freshBal = explorer.fetchAddressBalance(fromAddress)
-                val amtUnits = if (sweep) 0L else parseCoins(amountText)
-                val built = withContext(Dispatchers.Default) {
-                    TxBuilder.buildAndSign(
-                        senderPrivKey32 = entry.wallet.privateKeyHex.hexToBytes(),
-                        senderAddress = entry.wallet.address,
-                        senderType = entry.wallet.typeEnum(),
-                        utxos = freshBal.utxos.map { it.toSpendable() },
-                        recipientAddress = toAddress.trim(),
-                        amountUnits = amtUnits,
-                        feeRateSatPerVb = feeRate,
-                        sweep = sweep,
-                        rbf = rbf,
-                        memoUtf8 = memo.ifBlank { null },
-                    )
+                fun stillApproved(): Boolean = _ui.value.preparedPayment == approved &&
+                    _ui.value.vaultUnlocked && approved.vaultEpoch == vaultEpoch.get() &&
+                    approved.explorerUrl == explorer.getBaseUrl() &&
+                    _ui.value.wallets.any { it.wallet.address == approved.draft.fromAddress }
+                require(stillApproved()) { "Payment preview changed; preview and review again" }
+                val client = ExplorerClient(approved.explorerUrl)
+                val built = approved.transaction
+                val fresh = client.fetchAddressBalance(approved.draft.fromAddress).fundingUtxos()
+                require(built.inputsStillAvailable(fresh)) {
+                    "Payment inputs are no longer available. Preview and review again."
                 }
-                val resp = explorer.broadcastRawTx(built.rawHex)
-                if (!resp.txid.equals(built.txidHex, ignoreCase = true)) {
-                    val mismatchMsg =
-                        "Broadcast TXID mismatch! Expected ${built.txidHex.take(16)}..., node returned ${resp.txid.take(16)}..."
-                    _ui.value = _ui.value.copy(
-                        isSending = false,
-                        sendPreview = built,
-                        sendBroadcastTxid = null,
-                        sendError = mismatchMsg,
-                        snackbarMessage = mismatchMsg,
-                    )
-                    refreshAll()
-                    return@launch
+                // Recheck the parent data as well as availability immediately before submission.
+                verifyFundingParents(client, approved.draft.fromAddress, built.selectedInputs)
+                require(stillApproved()) { "Wallet or payment changed; preview and review again" }
+                // Send only the exact signed bytes shown in the confirmation. Do not select
+                // more inputs, recompute a sweep amount, or silently change its fee.
+                submissionStarted = true
+                val resp = client.broadcastRawTx(built.rawHex)
+                require(resp.txid.equals(built.txidHex, ignoreCase = true) && resp.status == "queued") {
+                    "Explorer did not confirm the expected transaction"
+                }
+                val status = when (resp.relayQueued) {
+                    true -> "Accepted by explorer; relay queued. Awaiting confirmation."
+                    false -> "Accepted by explorer locally; peer relay not queued. Awaiting confirmation."
+                    null -> "Accepted by explorer; peer relay not verified. Awaiting confirmation."
                 }
                 _ui.value = _ui.value.copy(
                     isSending = false,
                     sendPreview = built,
+                    preparedPayment = null,
                     sendBroadcastTxid = resp.txid,
+                    sendBroadcastStatus = status,
                     sendError = null,
-                    snackbarMessage = "Sent ${formatCoins(built.sentUnits)}! Verified TXID queued in Mainnet mempool.",
+                    snackbarMessage = status,
                 )
                 refreshAll()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _ui.value = _ui.value.copy(isSending = false, sendError = e.message ?: "Broadcast failed")
+                val error = if (submissionStarted) {
+                    "Submission not verified. Check transaction ${approved.transaction.txidHex} before retrying. ${e.message.orEmpty()}"
+                } else e.message ?: "Broadcast failed"
+                _ui.value = _ui.value.copy(isSending = false, preparedPayment = null, sendPreview = null, sendError = error)
+                if (submissionStarted) refreshAll()
             } finally {
                 isSendingGuard.set(false)
             }
@@ -767,17 +919,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(searchResult = null, searchError = null)
     }
 
-    private suspend fun syncVaultState() {
-        val (encrypted, unlocked, data) = withContext(Dispatchers.IO) {
+    private suspend fun syncVaultState(authorizationTicket: Long? = null) {
+        val epoch = vaultEpoch.incrementAndGet()
+        refreshJob?.cancel()
+        refreshJob = null
+        clearSendFeedback()
+        val background = !secretGate.foreground
+        val (encrypted, unlockedOnDisk, loaded) = withContext(Dispatchers.IO) {
             val enc = vault.isEncrypted()
-            val unl = vault.isUnlocked()
+            if (enc && background && vault.isUnlocked()) vault.lock()
+            val unl = !lockInProgress.get() && vault.isUnlocked()
             val d = if (unl) runCatching { vault.load() }.getOrNull() else null
             Triple(enc, unl, d)
         }
-        val curBalances = _ui.value.wallets.associate { it.wallet.address to it.balance }
+        if (epoch != vaultEpoch.get()) return
+        val authorized = authorizationTicket == null || secretGate.permits(authorizationTicket, true)
+        val unlocked = unlockedOnDisk && loaded != null && !lockInProgress.get() && authorized && (!encrypted || secretGate.foreground)
+        val data = loaded.takeIf { unlocked }
+        if (!unlocked) secretGate.invalidate()
+        val curWallets = _ui.value.wallets.associateBy { it.wallet.address }
         val walletList = data?.wallets?.map { w ->
-            WalletWithBalance(w, curBalances[w.address] ?: AddressBalanceDto(address = w.address))
+            curWallets[w.address]?.copy(wallet = w) ?: WalletWithBalance(w)
         }.orEmpty()
+        val sameAddresses = curWallets.keys == walletList.map { it.wallet.address }.toSet()
         var nextPayout = _ui.value.selectedPayoutAddress
         if (unlocked && nextPayout.isNotBlank() && walletList.none { it.wallet.address == nextPayout }) {
             nextPayout = walletList.firstOrNull()?.wallet?.address.orEmpty()
@@ -786,11 +950,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(
             vaultEncrypted = encrypted,
             vaultUnlocked = unlocked,
+            isRefreshing = false,
             hdEnabled = data?.hdMnemonic != null,
+            hasBip39Passphrase = !data?.hdPassphrase.isNullOrEmpty(),
             wallets = walletList,
             portfolio = if (unlocked) aggregatePortfolio(walletList) else PortfolioSummary(),
-            activity = if (unlocked) _ui.value.activity else emptyList(),
+            portfolioVerified = unlocked && data != null && sameAddresses && _ui.value.portfolioVerified,
+            activity = if (unlocked && sameAddresses) _ui.value.activity else emptyList(),
             selectedPayoutAddress = nextPayout,
+            secretModal = _ui.value.secretModal.takeIf { unlocked && secretGate.foreground },
         )
     }
 
@@ -812,7 +980,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             pin += b.pendingInUnits
             pout += b.pendingOutUnits
             proj += b.projectedUnits
-            matureUtxos += b.utxos.count { it.mature }
+            matureUtxos += b.utxos.count { it.mature && (it.spendable ?: (b.pendingOutUnits == 0L)) }
             val nb = b.nextMaturityBlocks
             if (nb != null && (nextBlocks == null || nb < nextBlocks)) {
                 nextBlocks = nb
@@ -830,6 +998,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         super.onCleared()
         pollingJob?.cancel()
         refreshJob?.cancel()
+        previewJob?.cancel()
         minerTelemetryJob?.cancel()
         if (::minerEngine.isInitialized) {
             minerEngine.stop()

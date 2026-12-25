@@ -4,6 +4,7 @@ import com.thecoin.wallet.crypto.CoinParams
 import com.thecoin.wallet.crypto.SpendableUtxo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Required
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -89,40 +90,75 @@ data class UtxoItemDto(
     val vout: Int,
     @SerialName("value_units") val valueUnits: Long,
     val height: Long,
-    @SerialName("is_coinbase") val isCoinbase: Boolean = false,
-    val mature: Boolean = true,
+    @Required @SerialName("is_coinbase") val isCoinbase: Boolean = false,
+    val mature: Boolean,
     @SerialName("maturing_in") val maturingIn: Long? = null,
-) {
-    fun toSpendable(): SpendableUtxo = SpendableUtxo(txid, vout, valueUnits, mature)
-}
-
-@Serializable
-data class AddressBalanceDto(
-    val address: String = "",
-    val type: String = "",
-    @SerialName("total_units") val confirmedUnits: Long = 0,
-    @SerialName("spendable_units") val spendableUnits: Long = 0,
-    @SerialName("available_units") val availableUnits: Long = 0,
-    @SerialName("immature_units") val immatureUnits: Long = 0,
-    @SerialName("pending_in_units") val pendingInUnits: Long = 0,
-    @SerialName("pending_out_units") val pendingOutUnits: Long = 0,
-    @SerialName("projected_units") val projectedUnits: Long = 0,
-    @SerialName("next_maturity_blocks") val nextMaturityBlocks: Long? = null,
-    @SerialName("next_maturity_amount_formatted") val nextMaturityAmountFormatted: String = "0.00000000 COIN",
-    @SerialName("utxo_count") val utxoCount: Int = 0,
-    val utxos: List<UtxoItemDto> = emptyList(),
+    val spendable: Boolean? = null, // absent on older explorers
 )
 
 @Serializable
+data class AddressBalanceDto(
+    @Required val address: String = "",
+    val type: String = "",
+    @Required @SerialName("total_units") val confirmedUnits: Long = 0,
+    @Required @SerialName("spendable_units") val spendableUnits: Long = 0,
+    @Required @SerialName("available_units") val availableUnits: Long = 0,
+    @Required @SerialName("immature_units") val immatureUnits: Long = 0,
+    @Required @SerialName("pending_in_units") val pendingInUnits: Long = 0,
+    @Required @SerialName("pending_out_units") val pendingOutUnits: Long = 0,
+    @Required @SerialName("projected_units") val projectedUnits: Long = 0,
+    @SerialName("next_maturity_blocks") val nextMaturityBlocks: Long? = null,
+    @SerialName("next_maturity_amount_formatted") val nextMaturityAmountFormatted: String = "0.00000000 COIN",
+    @Required @SerialName("utxo_count") val utxoCount: Int = 0,
+    @Required val utxos: List<UtxoItemDto> = emptyList(),
+) {
+    fun validateSnapshot(requestedAddress: String) {
+        fun sum(items: List<UtxoItemDto>): Long = items.fold(0L) { total, u -> Math.addExact(total, u.valueUnits) }
+        require(address == requestedAddress && utxoCount == utxos.size &&
+            listOf(confirmedUnits, spendableUnits, availableUnits, immatureUnits, pendingInUnits,
+                pendingOutUnits, projectedUnits).all { it >= 0 } &&
+            utxos.all { it.valueUnits > 0 && it.height >= 0 && it.vout >= 0 && it.txid.matches(Regex("[0-9a-fA-F]{64}")) } &&
+            utxos.distinctBy { it.txid.lowercase() to it.vout }.size == utxos.size &&
+            sum(utxos) == confirmedUnits && sum(utxos.filter { it.mature }) == spendableUnits &&
+            confirmedUnits - spendableUnits == immatureUnits && pendingOutUnits <= spendableUnits &&
+            availableUnits == spendableUnits - pendingOutUnits &&
+            projectedUnits == Math.addExact(confirmedUnits - pendingOutUnits, pendingInUnits)) {
+            "Incomplete or inconsistent address balance response"
+        }
+        if (utxos.all { it.spendable != null }) {
+            require(utxos.none { it.spendable == true && !it.mature } &&
+                sum(utxos.filter { it.spendable == true }) == availableUnits) {
+                "Explorer availability does not match the balance response"
+            }
+        }
+    }
+
+    /** Old explorers only identify mature outputs; safely use them when no inputs are reserved. */
+    fun fundingUtxos(): List<SpendableUtxo> {
+        require(pendingOutUnits >= 0 && availableUnits >= 0) { "Invalid balance response" }
+        require(utxos.all { it.valueUnits > 0 && it.vout >= 0 && it.txid.matches(Regex("[0-9a-fA-F]{64}")) } &&
+            utxos.distinctBy { it.txid.lowercase() to it.vout }.size == utxos.size) { "Invalid or duplicate explorer outputs" }
+        if (pendingOutUnits > 0 && utxos.any { it.spendable == null }) {
+            error("Explorer cannot identify pending-spend reservations. Wait for confirmation or update the explorer before sending.")
+        }
+        val eligible = utxos.filter { it.mature && (it.spendable ?: true) }
+        require(eligible.fold(0L) { total, u -> Math.addExact(total, u.valueUnits) } == availableUnits) {
+            "Explorer spendable outputs do not match available balance. Refresh before sending."
+        }
+        return eligible.map { SpendableUtxo(it.txid, it.vout, it.valueUnits, true, it.isCoinbase) }
+    }
+}
+
+@Serializable
 data class ActivityDto(
-    val txid: String = "",
-    val kind: String = "received", // mined, received, sent, moved
-    val confirmed: Boolean = false,
+    @Required val txid: String = "",
+    @Required val kind: String = "received", // mined, received, sent, moved
+    @Required val confirmed: Boolean = false,
     @SerialName("block_height") val blockHeight: Long? = null,
     val timestamp: Long? = null,
-    val confirmations: Long = 0,
-    @SerialName("net_units") val netUnits: Long = 0,
-    @SerialName("amount_units") val amountUnits: Long = 0,
+    @Required val confirmations: Long = 0,
+    @Required @SerialName("net_units") val netUnits: Long = 0,
+    @Required @SerialName("amount_units") val amountUnits: Long = 0,
     @SerialName("fee_units") val feeUnits: Long? = null,
     val counterparty: String? = null,
     val memo: String? = null,
@@ -133,7 +169,8 @@ data class ActivityDto(
 @Serializable
 data class BroadcastResponseDto(
     val txid: String,
-    val status: String = "queued",
+    val status: String,
+    @SerialName("relay_queued") val relayQueued: Boolean? = null,
 )
 
 @Serializable
@@ -174,7 +211,7 @@ class ExplorerClient(
     @Volatile
     private var currentBaseUrl: String = normalizeBaseUrl(baseUrl)
 
-    private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+    private val json = Json { ignoreUnknownKeys = true }
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
@@ -233,15 +270,27 @@ class ExplorerClient(
     }
 
     suspend fun fetchStatus(): NetworkStatusDto = withContext(Dispatchers.IO) {
-        json.decodeFromString(getString("api", "status"))
+        json.decodeFromString<NetworkStatusDto>(getString("api", "status")).also {
+            require(it.network.equals("Mainnet", ignoreCase = true) && it.height >= 0 &&
+                it.bestHash.matches(Regex("[0-9a-fA-F]{64}"))) { "Invalid Mainnet status response" }
+        }
     }
 
     suspend fun fetchAddressBalance(address: String): AddressBalanceDto = withContext(Dispatchers.IO) {
-        json.decodeFromString(getString("api", "balance", address))
+        json.decodeFromString<AddressBalanceDto>(getString("api", "balance", address)).also {
+            it.validateSnapshot(address)
+        }
     }
 
     suspend fun fetchAddressTxs(address: String): List<ActivityDto> = withContext(Dispatchers.IO) {
-        json.decodeFromString(getString("api", "address", address, "txs"))
+        json.decodeFromString<List<ActivityDto>>(getString("api", "address", address, "txs")).also { txs ->
+            require(txs.all { it.txid.matches(Regex("[0-9a-fA-F]{64}")) }) { "Invalid address history response" }
+        }
+    }
+
+    suspend fun fetchRawTransaction(txid: String): String = withContext(Dispatchers.IO) {
+        require(txid.matches(Regex("[0-9a-fA-F]{64}"))) { "Invalid funding parent ID" }
+        getString("api", "tx", txid, "hex").trim()
     }
 
     suspend fun fetchBlock(idOrHeight: String): JsonObject = withContext(Dispatchers.IO) {

@@ -103,10 +103,12 @@ object Bip39 {
         normalized
     }
 
+    fun normalizePassphrase(passphrase: String): String = Normalizer.normalize(passphrase, Normalizer.Form.NFKD)
+
     /** Derive the standard 64-byte BIP-39 master seed using PBKDF2-HMAC-SHA512 (2048 iterations). */
     fun mnemonicToSeed(mnemonic: String, passphrase: String = ""): ByteArray {
         val normalizedMnemonic = Normalizer.normalize(normalize(mnemonic), Normalizer.Form.NFKD)
-        val normalizedPassphrase = Normalizer.normalize(passphrase, Normalizer.Form.NFKD)
+        val normalizedPassphrase = normalizePassphrase(passphrase)
         val salt = ("mnemonic$normalizedPassphrase").toByteArray(Charsets.UTF_8)
         val spec = PBEKeySpec(normalizedMnemonic.toCharArray(), salt, 2048, 512)
         return try {

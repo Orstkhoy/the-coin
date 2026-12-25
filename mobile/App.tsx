@@ -31,11 +31,18 @@ import {
   useColors,
 } from './src/ui';
 
+const isBackground = () => AppState.currentState === 'background';
+
+type Session =
+  | { mode: 'loading' | 'locked' | 'new' }
+  | { mode: 'open'; profile: Profile };
+
 function Shell() {
   const c = useColors();
   const [cfg, setCfg] = useState(defaults);
-  const [profile, setProfile] = useState<Profile>();
-  const [mode, modeSet] = useState<'loading' | 'locked' | 'new'>('loading');
+  const [sessionState, setSession] = useState<Session>({ mode: 'loading' });
+  const { mode } = sessionState;
+  const profile = sessionState.mode === 'open' ? sessionState.profile : undefined;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [revision, rev] = useState(0);
@@ -53,8 +60,7 @@ function Shell() {
     working.current = false;
     setBusy(false);
     setError('');
-    setProfile(undefined);
-    modeSet(stored.current ? 'locked' : 'new');
+    setSession({ mode: stored.current ? 'locked' : 'new' });
     rev((n) => n + 1);
   }, []);
 
@@ -80,11 +86,11 @@ function Shell() {
 
   const openNetwork = async (n: Network) => {
     const storedCfg = await read<Config>('config:' + n);
-    let rpcAuth = await readRpcAuth(n);
+    let rpcAuth = await readRpcAuth(n, storedCfg?.rpc ?? '');
     if (storedCfg && storedCfg.rpcAuth) {
-      if (!rpcAuth) {
+      if (!rpcAuth && storedCfg.rpc) {
         rpcAuth = storedCfg.rpcAuth;
-        await writeRpcAuth(n, rpcAuth);
+        await writeRpcAuth(n, storedCfg.rpc, rpcAuth);
       }
       const { rpcAuth: _legacy, ...sanitized } = storedCfg;
       await write('config:' + n, sanitized);
@@ -124,13 +130,13 @@ function Shell() {
     auth.current = true;
     try {
       const result = await fn();
-      if (token !== epoch.current || AppState.currentState === 'background') {
+      if (token !== epoch.current || isBackground()) {
         throw new Error('Unlock again to continue.');
       }
       return result;
     } finally {
       auth.current = false;
-      if (AppState.currentState === 'background') {
+      if (isBackground()) {
         lock();
       }
     }
@@ -140,16 +146,25 @@ function Shell() {
     (await authenticate(() => unlock(cfg.network))).secret;
 
   const configure = async (next: Config) => {
+    const token = epoch.current;
     const { rpcAuth = '', ...publicCfg } = next;
-    await writeRpcAuth(next.network, rpcAuth);
+    await writeRpcAuth(next.network, next.rpc, rpcAuth);
+    if (token !== epoch.current || current.current.network !== next.network) {
+      throw new Error('Wallet session ended before saving settings.');
+    }
     await write('config:' + next.network, publicCfg);
+    if (token !== epoch.current || current.current.network !== next.network) return;
     setCfg(next);
     current.current = next;
   };
 
   const finish = async (p: Profile, secret: Secret) => {
+    const token = epoch.current;
     if (await exists(p.account.network)) {
       throw new Error('A wallet already exists on this network.');
+    }
+    if (token !== epoch.current || isBackground()) {
+      throw new Error('Unlock again to continue.');
     }
     try {
       await authenticate(() => store(p, secret, cfg.biometric));
@@ -157,23 +172,32 @@ function Shell() {
       // If backgrounding interrupted after store() persisted to Keychain, move to locked state
       // instead of stranding the user on Onboarding.
       if (await exists(p.account.network)) {
-        stored.current = true;
-        setProfile(p);
-        modeSet('locked');
+        if (current.current.network === p.account.network) {
+          stored.current = true;
+          lock();
+        }
         return;
       }
       throw err;
     }
+    if (current.current.network !== p.account.network) return;
     stored.current = true;
-    setProfile(p);
-    modeSet('locked');
+    if (token !== epoch.current || isBackground()) {
+      lock();
+      return;
+    }
+    setSession({ mode: 'open', profile: p });
   };
 
   const resetWallet = async () => {
     await authorize();
+    // Reset includes online permissions/credentials, not just the key store.
+    await configure({ ...cfg, rpcAuth: '', addressSyncApproved: undefined });
     await clearVault(cfg.network);
-    stored.current = false;
-    lock();
+    if (current.current.network === cfg.network) {
+      stored.current = false;
+      lock();
+    }
   };
 
   const session = epoch.current;
@@ -234,7 +258,8 @@ function Shell() {
                       return;
                     }
                     const data = await authenticate(() => unlock(cfg.network));
-                    setProfile(data.profile);
+                    if (!alive()) throw new Error('Unlock again to continue.');
+                    setSession({ mode: 'open', profile: data.profile });
                   })
                 }
               />

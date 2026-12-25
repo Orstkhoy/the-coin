@@ -1,0 +1,182 @@
+name: Publish Reviewed Release
+
+# A tag stages artifacts, but never publishes. Promotion explicitly names one
+# successful tagged build and the exact manifest reviewed by the owner.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Reviewed release tag (vX.Y.Z)
+        required: true
+        type: string
+      source_commit:
+        description: Exact reviewed tagged main commit (40 hex characters)
+        required: true
+        type: string
+      run_id:
+        description: Successful Release Binaries workflow run ID
+        required: true
+        type: string
+      run_attempt:
+        description: Exact staged CI run attempt
+        required: true
+        type: string
+      manifest_sha256:
+        description: SHA-256 of exact reviewed promotion-bundle/manifest.json
+        required: true
+        type: string
+      qa_approved:
+        description: Exact staged assets, signed upgrade and platform QA reviewed and approved
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-publication
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Require explicit reviewed release input and successful original run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.source_commit }}
+          RUN_ID: ${{ inputs.run_id }}
+          ATTEMPT: ${{ inputs.run_attempt }}
+          MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
+          QA_APPROVED: ${{ inputs.qa_approved }}
+          PROMOTION_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$QA_APPROVED" == true ]] || { echo 'Artifact/device QA has not been approved'; exit 1; }
+          [[ "$PROMOTION_REF" == refs/heads/main ]] || { echo 'Promotion must run from reviewed main workflow'; exit 1; }
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ && "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ && "$ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          gh api --method GET "repos/$GITHUB_REPOSITORY/environments/release-publication" > publication-environment.json
+          gh api --method GET "repos/$GITHUB_REPOSITORY/environments/release-publication/deployment-branch-policies?per_page=100" > publication-policies.json
+          python3 .github/scripts/verify_release_environment.py --environment publication-environment.json --policies publication-policies.json --name release-publication --ref refs/heads/main
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > staged-run.json
+          jq -e --arg commit "$COMMIT" --arg attempt "$ATTEMPT" --arg repo "$GITHUB_REPOSITORY" '
+            .status == "completed" and .conclusion == "success" and
+            .head_sha == $commit and (.run_attempt|tostring) == $attempt and
+            (.path|split("@")[0]) == ".github/workflows/release.yml" and
+            .repository.full_name == $repo and (.event == "push" or .event == "workflow_dispatch")
+          ' staged-run.json > /dev/null
+
+  publish:
+    needs: preflight
+    runs-on: ubuntu-latest
+    # The repository owner must configure this environment with an independent
+    # required reviewer; it is separate from the Android signing environment.
+    environment: release-publication
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.source_commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: promotion-${{ inputs.run_id }}-${{ inputs.run_attempt }}
+          path: staged
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.run_id }}
+      - name: Verify the exact reviewed CI manifest, all bytes, and source tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.source_commit }}
+          RUN_ID: ${{ inputs.run_id }}
+          ATTEMPT: ${{ inputs.run_attempt }}
+          MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          gh api --method GET "repos/$GITHUB_REPOSITORY/environments/release-publication" > publication-environment.json
+          gh api --method GET "repos/$GITHUB_REPOSITORY/environments/release-publication/deployment-branch-policies?per_page=100" > publication-policies.json
+          python3 .github/scripts/verify_release_environment.py --environment publication-environment.json --policies publication-policies.json --name release-publication --ref refs/heads/main
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > staged-run.json
+          jq -e --arg commit "$COMMIT" --arg attempt "$ATTEMPT" --arg repo "$GITHUB_REPOSITORY" '
+            .status == "completed" and .conclusion == "success" and
+            .head_sha == $commit and (.run_attempt|tostring) == $attempt and
+            (.path|split("@")[0]) == ".github/workflows/release.yml" and
+            .repository.full_name == $repo
+          ' staged-run.json > /dev/null
+          PREVIOUS=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          python3 .github/scripts/verify_native_upgrade_report.py --report staged/native-android-upgrade.json \
+            --apk staged/assets/the-coin-android.apk --tag "$TAG" --previous-tag "$PREVIOUS" \
+            --source-commit "$COMMIT" --run-id "$RUN_ID" --run-attempt "$ATTEMPT"
+          python3 .github/scripts/release_manifest.py promote \
+            --assets staged/assets --manifest staged/manifest.json \
+            --upgrade-report staged/native-android-upgrade.json \
+            --commit "$COMMIT" --ref "refs/tags/$TAG" --run-id "$RUN_ID" \
+            --attempt "$ATTEMPT" --previous-tag "$PREVIOUS" --expected-sha256 "$MANIFEST_SHA"
+          python3 - "$TAG" << 'PYEOF'
+          import pathlib, re, sys
+          tag = sys.argv[1]
+          version = tag[1:]
+          text = pathlib.Path('CHANGELOG.md').read_text(encoding='utf-8')
+          match = re.search(rf'(?ms)^##\s+\[{re.escape(version)}\][^\n]*\n(.*?)(?=^##\s+|\Z)', text)
+          if not match or not match.group(1).strip():
+              raise SystemExit('Missing reviewed release notes')
+          notes = [f'## The Coin {tag}', match.group(1).strip(),
+                   '### Downloads',
+                   '- Android Native Miner & Wallet: `the-coin-android.apk` (production-signed, API 26+).',
+                   '- Android LedgerHQ wallet: `the-coin-mobile-ledger-android-unsigned.apk` (API 30+, unsigned; requires your own signing key).',
+                   '- Windows x64, macOS arm64, Linux x64: matching node, Wallet and Miner binaries.',
+                   '- Verify downloaded files against the matching `SHA256SUMS-*.txt`.']
+          pathlib.Path('release_notes.md').write_text('\n\n'.join(notes) + '\n', encoding='utf-8')
+          PYEOF
+      - name: Create complete draft, re-download and verify, then publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.source_commit }}
+          RUN_ID: ${{ inputs.run_id }}
+          ATTEMPT: ${{ inputs.run_attempt }}
+          MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          verify_tag_target() {
+            local refs sha main
+            refs=$(git ls-remote --exit-code origin "refs/tags/$TAG" "refs/tags/$TAG^{}" refs/heads/main)
+            sha=$(awk -v plain="refs/tags/$TAG" -v peeled="refs/tags/$TAG^{}" '$2==plain { p=$1 } $2==peeled { a=$1 } END { print (a ? a : p) }' <<< "$refs")
+            main=$(awk '$2=="refs/heads/main" {print $1}' <<< "$refs")
+            test -n "$sha" && test "$sha" = "$COMMIT" && test "$main" = "$COMMIT"
+          }
+          verify_tag_target
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft >/dev/null 2>&1; then
+            echo "Release or draft already exists for $TAG; inspect it rather than overwriting."
+            exit 1
+          fi
+          PREVIOUS=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          python3 .github/scripts/release_manifest.py promote \
+            --assets staged/assets --manifest staged/manifest.json \
+            --upgrade-report staged/native-android-upgrade.json \
+            --commit "$COMMIT" --ref "refs/tags/$TAG" --run-id "$RUN_ID" \
+            --attempt "$ATTEMPT" --previous-tag "$PREVIOUS" --expected-sha256 "$MANIFEST_SHA"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "The Coin $TAG" --notes-file release_notes.md staged/assets/*
+          mkdir staged-remote
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir staged-remote --pattern '*'
+          PREVIOUS=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          python3 .github/scripts/release_manifest.py promote \
+            --assets staged-remote --manifest staged/manifest.json \
+            --upgrade-report staged/native-android-upgrade.json \
+            --commit "$COMMIT" --ref "refs/tags/$TAG" --run-id "$RUN_ID" \
+            --attempt "$ATTEMPT" --previous-tag "$PREVIOUS" --expected-sha256 "$MANIFEST_SHA"
+          verify_tag_target
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
